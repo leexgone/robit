@@ -172,17 +172,29 @@ pub async fn send_message(
     Ok(())
 }
 
-/// Cancel the running Agent in a session.
+/// Cancel the running Agent turn in a session.
+///
+/// 返回 `true` = 确有进行中的回合被中止；`false` = 当前空闲。
+/// 此前该命令只是把一个**永不复位**的 `CancellationToken` 置位（第二次调用起
+/// 完全无效），且信号最终落到回合期间根本不读的 `message_rx`——两个缺陷叠加，
+/// 取消从来没起作用过。现在直接走 Agent 的 `TurnCancel` 句柄。
 #[tauri::command]
 pub async fn cancel(
     state: State<'_, Arc<AppState>>,
     session_id: String,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let agents = state.agents.lock().await;
     if let Some(handle) = agents.get(&session_id) {
-        handle.cancel_token.cancel();
+        // ① 中止正在进行的 LLM 回合（停流 + 不再进下一步 + 不再跑下一批工具）
+        let had_turn = handle.turn_cancel.cancel();
+        // ② 同时取消 async 后台任务（生图那类），沿用既有语义
+        let _ = handle
+            .message_tx
+            .send(FrontendMessage::Cancel)
+            .await;
+        return Ok(had_turn);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Soft-delete a session.
@@ -195,7 +207,8 @@ pub async fn delete_session(
     {
         let agents = state.agents.lock().await;
         if let Some(handle) = agents.get(&session_id) {
-            handle.cancel_token.cancel();
+            handle.turn_cancel.cancel();
+            let _ = handle.message_tx.send(FrontendMessage::Cancel).await;
         }
     }
 
@@ -268,6 +281,31 @@ pub async fn get_config(
     state: State<'_, Arc<AppState>>,
 ) -> Result<ConfigInfo, String> {
     Ok(state.config_info())
+}
+
+/// 读取某会话的上下文自省报告（`/context`）。
+///
+/// 之所以是**独立命令**而不是复用 `send_message`，两个理由都是硬性的：
+/// 1. **不落库**（RFC 拍板 Q5）：`/context` 是对话流的元信息、不是用户发言，
+///    而 `send_message` 会无条件写一条 user 档案行（`commands.rs` 落库段）；
+/// 2. **即时**：`message_rx` 在 `run_turn().await` 期间完全不读，走那条路
+///    要等整个回合结束——用户最想知道用量的时刻恰恰是 Agent 正忙的时刻。
+///
+/// 数据来自 `ContextWatcher`（Agent 每步写入），返回 `None` 表示该会话
+/// 尚未开始（Agent 刚建、还没跑过任何一步）。
+#[tauri::command]
+pub async fn get_context(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<Option<serde_json::Value>, String> {
+    let agents = state.agents.lock().await;
+    let handle = agents
+        .get(&session_id)
+        .ok_or_else(|| format!("Session {} not found", session_id))?;
+    Ok(handle
+        .context
+        .snapshot()
+        .map(|r| serde_json::to_value(&*r).unwrap_or(serde_json::Value::Null)))
 }
 
 /// Read a local image file and return it as a base64 data URL.

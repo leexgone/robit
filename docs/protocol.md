@@ -42,6 +42,10 @@ pub struct ToolCall {
 | `Error(AgentError)` | Agent 运行错误 |
 | `SkillTriggered { name, description }` | 技能被触发（前端可选展示） |
 | `AsyncToolCompleted { task_id, tool_call_id, result }` | 异步后台任务完成（成功/失败/取消）。结果已回灌对话历史并唤醒 LLM，前端可用于更新任务面板 |
+| `ScheduledTaskFired { task_id, title }` | 计划任务触发，包装后的提示词正作为用户回合投递；回合本身仍走常规 TextDelta/ToolCall 帧。不支持调度的前端可忽略 |
+| `ContextInfo { report, mode }` | `/context` 只读自省报告（`Box<ContextReport>`）。**不是模型输出、不写回 history、不占 LLM 往返**，随后必跟一个 `TurnComplete`。不渲染上下文信息的前端可安全忽略 |
+
+**内建命令的处理范式**（详见 [`robit-rfc-context-command.md`](robit-rfc-context-command.md) §5.4）：斜杠命令分三类——**P1 宿主本地处理**（读 agent crate 交出的共享句柄，如 `/model` `/tools` `/skills` `/context`）、**P2 发信号即回**（`/stop` `/cancel`）、**P3 Agent 循环内兜底拦截**（`/exit` `/clear`，以及 `/context` 在宿主原样转发时的兜底）。`message_rx` 只在 `run()` 顶层 `select!` 读取、`run_turn().await` 期间完全不读，因此**不要设计成「发给 Agent 再等回执」**：`/context` 之所以能从 `ContextWatcher` 读，正是为了让它在 Agent 正忙时也即时响应。
 
 ### 前端 → Agent（`FrontendMessage`）
 
@@ -65,6 +69,7 @@ pub struct ToolCall {
 | `skill_triggered` | `name` `description` | `AgentEvent::SkillTriggered` |
 | `async_tool_completed` | `task_id` `tool_call_id` `is_error` | `AgentEvent::AsyncToolCompleted` |
 | `scheduled_task_fired` | `task_id` `title` | `AgentEvent::ScheduledTaskFired`（additive：计划任务触发提示，回合本身走常规帧；见 [`robit-rfc-scheduled-tasks.md`](robit-rfc-scheduled-tasks.md)） |
+| `context_info` | `mode` `report` | `AgentEvent::ContextInfo`（additive：`/context` 只读自省报告。`mode` ∈ `summary`\|`detail`\|`json`；`report` 为 `ContextReport` 原样 JSON——`usage`（三分母 + 占比）、`conversation`（轮次/角色/图片计数）、`breakdown`（九桶，恒等 `usage.estimated_raw_tokens`）、`top_messages`、`compression`、`limits`、`calibration`、`warnings`。宿主也可直接吃 `report` 自绘仪表盘；见 [`robit-rfc-context-command.md`](robit-rfc-context-command.md)） |
 | `confirm_request` | `tool_call_id` `name` `arguments` | 桥内 `request_tool_confirmation` 被调用时推送（非 AgentEvent 投影） |
 | `turn_complete` | — | `AgentEvent::TurnComplete` |
 | `error` | `message` | `AgentEvent::Error`（Display 文案） |

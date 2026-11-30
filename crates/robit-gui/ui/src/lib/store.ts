@@ -4,6 +4,7 @@ import type {
   MessageData,
   ConfigInfo,
   ToolCallInfo,
+  ContextReport,
 } from "./types";
 
 interface AppStore {
@@ -41,6 +42,12 @@ interface AppStore {
   // Schedule management panel visibility
   schedulePanelOpen: boolean;
 
+  /**
+   * 每个会话最近一次的上下文快照（`/context` 数据源，状态栏常驻指示器用）。
+   * 由后端 `ContextWatcher` 在每个 agent step 结束后写入，故回合进行中也在更新。
+   */
+  context: Record<string, ContextReport>;
+
   // Actions
   setSessions: (sessions: SessionInfo[]) => void;
   setActiveSession: (id: string | null) => void;
@@ -64,6 +71,7 @@ interface AppStore {
   setConfig: (config: ConfigInfo) => void;
   setSidebarWidth: (width: number) => void;
   toggleSchedulePanel: () => void;
+  setContext: (sessionId: string, report: ContextReport) => void;
   addSession: (session: SessionInfo) => void;
   removeSession: (sessionId: string) => void;
   updateSessionTitle: (sessionId: string, title: string) => void;
@@ -82,6 +90,7 @@ export const useStore = create<AppStore>((set, get) => ({
   config: null,
   sidebarWidth: Number(localStorage.getItem("sidebarWidth") || 220),
   schedulePanelOpen: false,
+  context: {},
 
   setSessions: (sessions) => set({ sessions }),
 
@@ -247,6 +256,20 @@ export const useStore = create<AppStore>((set, get) => ({
 
   toggleSchedulePanel: () =>
     set((state) => ({ schedulePanelOpen: !state.schedulePanelOpen })),
+
+  setContext: (sessionId, report) =>
+    set((state) => {
+      const current = state.context[sessionId];
+      // 同一个数就别触发重渲染（状态栏每条 delta 都在跑）
+      if (
+        current &&
+        current.usage.prompt_tokens === report.usage.prompt_tokens &&
+        current.generated_at === report.generated_at
+      ) {
+        return {};
+      }
+      return { context: { ...state.context, [sessionId]: report } };
+    }),
 
   addSession: (session) =>
     set((state) => ({

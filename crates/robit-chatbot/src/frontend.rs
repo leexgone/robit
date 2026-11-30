@@ -554,6 +554,20 @@ impl Frontend for ChatbotFrontend {
                     self.chat_id, name
                 );
             }
+            AgentEvent::ContextInfo { ref report, mode } => {
+                // 兜底路径（范式 P3）：主路径是 Manager 层本地读 ContextWatcher
+                // 直接回复，不进 Agent。这里只服务「宿主把 `/context` 原样
+                // 转发进来」的场景。先 flush 已在流式的回合文本，避免报告
+                // 与回复混成一条消息。
+                self.flush_buffer().await;
+                let text = report.render(mode);
+                if let Err(e) = self.platform_sender.send(&self.chat_id, &text).await {
+                    tracing::warn!(
+                        "[chatbot] failed to send context report: chat_id='{}', error={}",
+                        self.chat_id, e
+                    );
+                }
+            }
             AgentEvent::AsyncToolCompleted {
                 task_id,
                 tool_call_id,

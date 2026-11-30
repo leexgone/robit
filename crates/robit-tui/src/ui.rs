@@ -149,6 +149,22 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
         ),
     ];
 
+    // 常驻上下文占用（读 Agent 每步写入的快照，Agent 忙时照样最新）。
+    // 未就绪（首条消息前）时整段省略，而不是显示 0% 误导用户。
+    if let Some(report) = app.context.snapshot() {
+        let color = match report.level() {
+            robit_agent::WarnLevel::Normal => Color::Green,
+            robit_agent::WarnLevel::Notice => STATUS_FG,
+            robit_agent::WarnLevel::Warning => Color::Yellow,
+            robit_agent::WarnLevel::Critical => Color::Red,
+        };
+        spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            report.render_compact(),
+            Style::default().fg(color),
+        ));
+    }
+
     // Scroll mode indicator at the right edge
     if app.scroll_mode {
         spans.push(Span::styled(

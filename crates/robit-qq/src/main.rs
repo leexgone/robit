@@ -92,35 +92,31 @@ async fn main() {
 
     tracing::info!("robit-qq bot is running");
 
-    // 6. Run with graceful shutdown on Ctrl+C.
-    // All spawned tasks (WebSocket heartbeat, dispatch, cleanup loop, agent
-    // tasks) share the same level-triggered token. On Ctrl+C we cancel it, then
-    // keep awaiting the pinned manager future so it can finish the current
-    // event and drain in-flight Agent turns instead of being dropped. A second
-    // Ctrl+C forces an immediate exit.
-    let manager_fut = manager.run(shutdown.clone());
-    tokio::pin!(manager_fut);
+    // 6. Run with graceful shutdown.
+    //
+    // 终止请求由 `spawn_shutdown_watch` 统一收口，它同时监听三处：
+    //   · 真实控制台的 Ctrl+C（Windows console control event / Unix SIGINT）
+    //   · **伪终端里被编码成 0x03 字节的 Ctrl+C**（VS Code、GUI 内嵌终端面板等
+    //     ConPTY 场景）——此前只靠 ctrl_c() 的宿主在这些终端里 Ctrl+C 完全无反应，
+    //     因为 ConPTY 不产生 control event，而 bot 又不读 stdin，那个字节无人消费。
+    //   · Unix SIGTERM（systemd / docker stop）
+    // 第一次请求 → cancel token，走优雅收尾；第二次 → `process::exit`。
+    //
+    // 原来的两级 select 里，「A second Ctrl+C forces an immediate exit」只是注释：
+    // 那个分支只 `warn!` 了一句就往下走同一条收尾路径，**整个文件没有一处
+    // `process::exit`**（除了开头锁失败），逃生门并不存在。现在它是真的。
+    //
+    // 所有 spawn 出来的任务（WebSocket 心跳、dispatch、cleanup loop、agent）
+    // 共享同一个 level-triggered token，取消后被逐个唤醒退出；`manager.run` 内部的
+    // `drain_agents` 负责给在途回合有限窗口，超时则取消回合、再超时则 abort，
+    // 保证不会出现「主流程走完了但还有活任务，Runtime drop 永远等不到」。
+    let shutdown_watch = robit_chatbot::spawn_shutdown_watch(shutdown.clone());
 
-    tokio::select! {
-        result = &mut manager_fut => {
-            if let Err(e) = result {
-                tracing::error!("ChatbotManager error: {}", e);
-            }
-        }
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("Received Ctrl+C, shutting down gracefully...");
-            shutdown.cancel();
-            tokio::select! {
-                result = &mut manager_fut => {
-                    if let Err(e) = result {
-                        tracing::error!("ChatbotManager error during shutdown: {}", e);
-                    }
-                }
-                _ = tokio::signal::ctrl_c() => {
-                    tracing::warn!("Second Ctrl+C received; exiting immediately");
-                }
-            }
-        }
+    let result = manager.run(shutdown.clone()).await;
+    shutdown_watch.abort();
+
+    if let Err(e) = result {
+        tracing::error!("ChatbotManager error: {}", e);
     }
 
     // Give background tasks a moment to flush (SQLite WAL, etc.)

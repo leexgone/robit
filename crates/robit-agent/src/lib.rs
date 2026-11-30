@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod bootstrap;
+pub mod cancel;
 pub mod context;
 pub mod datetime;
 pub mod error;
@@ -26,6 +27,10 @@ pub use bootstrap::{
     bootstrap, bootstrap_with, create_tools_from_config, create_tools_from_config_with,
     filter_skills_by_config, load_all_skills, load_all_skills_with, log_skill_errors,
     BootstrapOptions, BootstrapResult,
+};
+pub use cancel::TurnCancel;
+pub use context::{
+    ContextMode, ContextReport, ContextWatcher, ReportMeta, WarnLevel, WindowSource,
 };
 pub use error::AgentError;
 pub use event::{AgentEvent, FrontendMessage, MediaAttachment, SessionId};

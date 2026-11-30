@@ -80,6 +80,18 @@
 - [ ] 代码高亮（引入 `syntect`）
 - [x] Token 校准计数（API `usage.prompt_tokens` 回填 + 增量估算，零新依赖）
 - [ ] `/model` 指令完善（支持 `provider/model` 和 `model_id` 切换）
+- [ ] `/context` 上下文自省指令（用量 / 窗口占比 / 结构分解 / Top-N 归因 / 压缩状态）——设计见 [`robit-rfc-context-command.md`](robit-rfc-context-command.md)
+- [x] **`Ctrl+D` / `/stop` / GUI 取消失效修复**（2026-11-30，随 `/context` P1 一并落地）：此前三个前端的"停止"全部无效——`FrontendMessage::Cancel` 经 `message_rx` 投递，而该通道只在 `run()` 顶层 `select!` 读取，`run_turn().await` 期间完全不读（`agent.rs:456`/`:576`），取消信号排在队尾，最长等整个回合（`max_iterations = 20` 步）。且 Agent 内没有回合级 `CancellationToken`（唯一 token 属于 per-async-task），流式收集循环也无中断检查点，即普通流式回合**根本没有可取消的对象**。
+  - 修法：新增 `robit_agent::TurnCancel`（`Arc<Mutex<CancellationToken>>` + `active` 标记，取消即装填新 token，可反复使用），走**共享句柄**而非消息通道——与 `ContextWatcher` 同范式。检查点：step 边界 + 逐 chunk（只读标志位后主动 `break`，不对 `stream.next()` 做 select，避免 reqwest SSE 非 cancel-safe 丢帧）。
+  - 取消归档语义：保留已流出正文入 history（界面与模型看到的一致），**丢弃未执行的 tool_calls**（悬空 tool_calls 会让服务商判后续请求非法，会话直接卡死）。
+  - 接线：TUI `Ctrl+D`、GUI 新增停止按钮（`cancel` 命令此前**在 React 里零调用点**，是彻底的死代码）、Bot `/stop`；三处回显改为如实区分"已停止回合"与"当前没有进行中的回合"。
+  - **仍未解决（诚实边界）**：不杀正在执行的同步工具进程。`ToolContext::cancel_token` 无任何工具轮询、`bash` 无 kill 路径，故取消发生在一批工具执行中时该批会跑完才停。进程级工具中断需另做 → 见下条待办。
+- [ ] **进程级工具中断（取消能真正掐断正在跑的命令）**——上一条遗留的口子，2026-11-30 记账。
+  - **现状**：`TurnCancel` 已能停 LLM 流与后续步骤，但**停不了已开跑的同步工具**。`ToolContext::cancel_token`（`tool/mod.rs:211`）在 `tool/*.rs` 里**零处轮询**（`is_cancelled` / `cancelled()` 均无命中），等于挂了个没人看的令牌。
+  - **根因锚点**：`bash` 用的是 `timeout(..., cmd.output())`（`tool/bash.rs:98`）。`output()` 内部持有并消费 `Child`，**调用方拿不到子进程句柄**，因此即使想 kill 也无从下手——这是"没有 kill 路径"的结构性原因，不是漏写一行。
+  - **要做的事**：① `bash` 改 `spawn()` 保留 `Child`，把 `child.wait()` 与 `ctx.cancel_token.cancelled()` 一起 select，取消时 `child.kill()` 并回收；② 其余长耗时工具（`read` 大文件、`grep`/`find` 大目录、`generate_image` 轮询）按需轮询 token；③ 取消后工具结果的归档语义要与回合取消对齐（已执行部分如何回填、避免悬空 `tool_calls`）。
+  - **Windows 难点（设计时必须先定）**：`bash` 走 `cmd /c`（`bash.rs:178`），杀父进程**不会**连带杀孙子进程。需要 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）或 `taskkill /T /F`，否则"取消"后编译/测试进程仍在后台跑。Unix 侧对应进程组 `killpg`。
+  - **验收**：跑一条长命令（如 `cargo build`）期间触发取消，断言子进程树在有限时间内消失、且会话仍能正常接下一轮（不留悬空 `tool_calls`）。
 - [ ] 对话历史持久化（保存到 `~/.robit/sessions/`）
 - [ ] 多会话管理完善
 

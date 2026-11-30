@@ -8,6 +8,67 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`/context` 上下文自省指令**（设计见 [`robit-rfc-context-command.md`](docs/robit-rfc-context-command.md)）。回答「上下文用了多少、还能撑多久、谁把它撑爆了」：窗口占比、三个分母（`context_window` / `available_tokens` / `truncation_threshold`）、九桶结构分解、Top-N 最大消息归因、摘要段与压缩状态、剩余可撑轮数。
+  - **robit-agent**：`context.rs` 目录化为 `context/`（`mod.rs` + 新 `report.rs`，外部路径 `robit_agent::context::*` 零变化）。新增只读数据模型 `ContextReport` 全族（`#[non_exhaustive]` + `Serialize`）与**全仓库唯一产出点** `ContextManager::build_report()`、**唯一渲染实现** `ContextReport::render()/render_compact()/render_bar()`（中文文案，`json` 模式字段名 snake_case）。三条硬约束入单测：主数复用 `estimate_context_tokens()`（与截断判断同源）、九桶之和恒等 `estimate_messages_tokens()`、校准态与启发态显式区分（后者标注 `≈` 与 1.3× 安全系数）。新增 `ContextWatcher`（`Arc<Mutex<Option<Arc<ContextReport>>>>`，沿用 `TaskRegistry` 的共享快照纪律：临界区不 `.await`），Agent 在开局、每步 LLM 调用后（校准更新与图片降级之后）、截断/压缩落定后、`/clear` 后刷新；宿主经新 builder `Agent::context_watcher()` 取句柄。新增事件 `AgentEvent::ContextInfo { report, mode }`（additive，只读、不写回 history、不占 LLM 往返）。`Agent::build_report()` 公开供兜底路径复用。新增 `MAX_AGENT_LOOP_ITERATIONS` 常量（原 `run_agent_loop` 内裸字面量 20，报告需引用作分母）。会话级新增压缩/截断计数。
+  - **robit（TUI）**：`App` 持 `ContextWatcher`，`/context [summary|detail|json]` 走**本地读快照**主路径（范式 P1，与 `/skills` 读 `Arc<SkillRegistry>` 同构）——**不经 `message_rx`，故 Agent 正忙时照样 0ms 响应**；`AgentEvent::ContextInfo` 作为兜底臂。StatusBar 新增常驻占用指示器（`ctx 79.7% 52.3k/65.5k ⚠`），按告警分级着色（绿/默认/黄/红）。
+  - **robit-gui**：`UiEvent::ContextInfo { session_id, mode, report }`，`report` 透传 `serde_json::Value` 而非重抄 DTO——agent 侧加字段不需要 GUI 跟改。
+  - **robit-chatbot**：`ChatbotFrontend` 新增 `ContextInfo` 臂（先 flush 流式缓冲再作为独立消息发出）。
+  - **robit-web**：`WebEvent::ContextInfo { mode, report }` wire 帧 + golden 测试（additive，不认识该 `type` 的客户端自动忽略）。
+  - 测试：21 条 report 单测（恒等式、口径同源、轮次定义、图片 live/降级区分、Top-N 排序与字符边界、告警边界、三分母、中文渲染、JSON schema、`ContextWatcher` 读写）+ 4 条 agent 层用例（`/context` 不触达 LLM、连发三条后 `rounds`/`messages` 不变即不入 history、`/clear` 后报告仍可用、`parse_context_command` 边界含 `/contextxyz` 不被误吞）。
+- **`/context` P1：GUI 与 Bot 也走本地读快照主路径**。P0 只有 Agent 兜底拦截，而兜底路径有两个硬缺陷：`route_user_input` / `send_message` 会把命令写成一条 user 档案行（违反 Q5「命令不落库」），且回合忙时要排队到回合结束。
+  - **robit-chatbot**：`AgentHandle` 新增 `context: ContextWatcher` 与 `turn_cancel`（`spawn_session_agent` 返回值随之扩到 5 元组，唯一调用点同步）；Manager 命令拦截链插入 `/context` → 读快照 → `platform_sender` 直接回复。新增 4 条测试：报告渲染到位、**档案行数恒为 0**、无快照回「尚未就绪」、未识别子命令列用法。
+  - **robit-gui**：`AgentHandle` 存 `ContextWatcher`；新增 `get_context(session_id) -> Option<Value>` Tauri command（独立命令，绕开 `send_message` 的无条件落库）。React 侧：新组件 `ContextCard`（进度条、三分母卡片、剩余可撑轮数、八桶结构分解带占比条、Top-5 归因带工具名与 🖼 标记、告警色块，`ContextReport` 类型声明在 `types.ts`，Rust 侧 `#[non_exhaustive]` 加字段不影响前端编译）；`MessageData.context` 为**仅本地注入**字段，绝不入库；`StatusBar` 常驻 `ContextMeter`（分段着色 + hover 明细，无快照时整段省略而非显示 0%）；回合进行中每 2s 拉一次快照，让占比是活的。
+- **依赖收口**：`wiremock` 从 `robit-ai` 内的硬编码 `"0.6"` 提到 `[workspace.dependencies]`——`robit-agent` 的回合取消测试是第二个消费方，再抄一遍版本号会造成漂移。顺带对齐 `docs/roadmap.md` 的「Workspace 依赖统一管理」方向。
+
+### Fixed
+
+- **Bot 在嵌入式终端里 Ctrl+C 完全无反应（`robit-qq` / `robit-wechat`）**。`cargo run -p robit-qq` 跑在 GUI 内嵌终端（VS Code、DSH 终端面板等 ConPTY / xterm.js 宿主）里时，按 Ctrl+C 后进程存活、持有目录锁、日志里**一条 `Received Ctrl+C` 都没有**——信号压根没进进程。
+  - **根因**：`tokio::signal::ctrl_c()` 依赖 Windows 的 **console control event**（`SetConsoleCtrlHandler`），该机制只在真实控制台里存在。伪终端下终端模拟器把 Ctrl+C 编码成**字节 `0x03` (ETX)** 写进 pty 输入流，不产生 control event；而 bot 的 run 路径**从不读 stdin**，那个字节无人消费。对照实证：同一终端里 TUI 版 `robit` 能正常退出，因为它从 stdin 读 crossterm 按键事件（`KeyCode::Char('c') + CONTROL`）——同终端、两种机制、两种结果。
+  - **robit-chatbot / 新增 `shutdown` 模块**：`spawn_shutdown_watch(token)` 同时监听三个终止来源——console control event、**stdin 里的 `0x03` / `0x1c` 字节**、Unix `SIGTERM`（systemd / docker stop）。第一次请求 → `token.cancel()` 走优雅收尾；第二次 → `std::process::exit(1)` 真强退。
+  - **EOF 绝不当作 Ctrl+C**：很多启动方式把 stdin 重定向到 `NUL` / `/dev/null`（服务化、CI、部分 `cargo run` 包装），此时读 stdin 立刻 EOF；若误判为终止请求，bot 会在启动瞬间自杀。该边界有专门测试。
+  - 接线：两个 bot 的 `main.rs` 嵌套 `select!` 全部替换为「起 watch + `manager.run().await`」；`robit-chatbot` 的 tokio 依赖加 `signal` feature。
+  - 测试：`shutdown.rs` 7 条（ETX 检出、`0x1c` 与混合输入检出、EOF/普通输入不触发、无信号时不自行取消、watch 初始未取消、中断字节集合精确）。`scan_for_intr` 抽成对任意 `AsyncRead` 生效，使正解路径能脱离真实 stdin 单测。
+
+- **上一条修复自身引入的挂死：stdin 监听用 `tokio::io::stdin()` 导致进程优雅收尾后仍不退出**（同日跟进修复，实测复现并证伪）。现象：独立 PowerShell 里第一次 Ctrl+C **日志完整走完**（`Received shutdown request` → `Agent stopped` → `bot has stopped` → `Deleted lock file`，全程 203ms），但进程不退出；第二次 Ctrl+C 才以 `process::exit(1)` 退出（非零码，即用户看到的"错误退出"）。
+  - **机理**：`tokio::io::stdin()` 把读派进 runtime 的 **blocking 线程池**，阻塞在 `ReadFile` 上的线程**无法被 `JoinHandle::abort()` 取消**。async main 正常返回后 `#[tokio::main]` 丢 Runtime，按文档「*blocks until all spawned work has been stopped … this implementation waits forever*」无限等待。第二次 Ctrl+C 之所以能退，是因为 `abort()` 同样停不掉那个任务、`ctrl_c` 监听器仍在，计数走到 2 触发强退分支。
+  - **修法**：字节扫描改跑在 `std::thread`（detach）上，经 `CancellationToken` 跨线程置位。它不是 runtime task，`Runtime::drop` 不会等它，进程正常返回时由 OS 终止。代价是无法主动停止（持续持有 stdin 读），故必须在其它 stdin 消费者之后启动（robit-wechat 扫码登录读配对码在前，顺序天然满足）。
+  - **可复现证据**：新增 `crates/robit-chatbot/examples/shutdown_probe.rs` + `probe_harness.ps1`（.NET Process 持有 stdin 写端、不写不关）。三模式对照实测：默认（OS 线程）**EXITED 371ms** / `--no-watch` **EXITED 374ms** / `--tokio-stdin`（复现旧写法）**HUNG**。
+  - 顺带移除 `cancel_on_shutdown_request`（只覆盖两条通道的半成品 API，易误用）；`scan_for_intr` 改为对 `std::io::Read` 泛型，字节通道测试转为同步、更快也更直接。新增回归守卫 `watch_does_not_leave_runtime_blocking_work`（计时判据，局限已在注释里写明：stdin 恰为 EOF 时抓不到回归，权威判据仍是探针）。
+
+- **字节通道用电平触发的 `CancellationToken` 传信号，导致一次 Ctrl+C 被计成两次、优雅收尾走不到**（同日第二次跟进，由端到端探针抓出）。`CancellationToken` 一旦 cancel 就**永不复位**，监听循环下一轮立刻又命中同一信号 → 判为「第二次请求」直接 `process::exit(1)`。真实控制台不受影响（`ctrl_c()` 每轮重建 future、等新事件），所以**只在伪终端字节通道上发作**——即 DSH / VS Code 内嵌终端那条路径，PS 里测不出来。
+  - 改用 `mpsc::unbounded_channel`：每个中断字节事件一条消息，天然一次性语义；扫描线程检出后**继续扫描**（第二次按键仍要能收到），EOF/读错则结束且不发信号。
+  - 端到端实测（`examples/intr_harness.ps1`，往 stdin 写 `0x03`）：按一次 → `SOURCE=stdin_byte` / `GRACEFUL_DONE` / **exit 0**；收尾停留期间按第二次 → **exit 1** 强退。修复前同样输入是「一个字节 → second shutdown request → exit 1」。
+  - 新增回归测试 `one_intr_byte_yields_exactly_one_request`（直接锁住这个 bug 形状）与 `two_separate_presses_yield_two_events`（逐字节 reader 模拟两次独立按键）。
+- **终止请求来源现在记进日志**（`ShutdownSource`：`ctrl_c_event` / `stdin_byte` / `sigterm`），并新增 `ShutdownWatch::last_source()`。此前「按了 Ctrl+C 没反应」无法分清是通道没命中还是别处卡住；现在日志里 `source=` 一眼可判。配套新增诊断探针 `examples/intr_probe.rs`：在目标终端里跑它按一次 Ctrl+C，即打印命中的通道；**若什么都不打印且进程不退，说明该终端根本没把按键转发进来**（例如 GUI 把 Ctrl+C 当「复制」吞掉），那属终端宿主侧行为，不是本仓库能修的。
+
+- **Bot 关闭时「等在途回合」只脱钩不停止，导致进程退不掉**。`drain_agents` 原实现是 `timeout(grace, async { for t in tasks { t.await } })`——超时一到整个 async block 被 drop，**里面的 `JoinHandle` 跟着被 drop，而 drop JoinHandle 只是脱钩、任务照跑**，日志写着 "abandoning in-flight turns" 却什么都没停。之后 `#[tokio::main]` 丢 Runtime，按 tokio 文档「*blocks until all spawned work has been stopped … this implementation waits forever*」，进程永远退不掉。同时 `AgentHandle { message_tx, task, session_id, .. }` 那个 `..` 字面上把 `turn_cancel` 丢了，压根没有取消手段。
+  - 改为**三级升级**：① 关输入 + 等 `SHUTDOWN_GRACE`(15s) 让在途回合自然跑完；② 超时 → 对每个会话 `turn_cancel.cancel()`（复用本次新增的回合取消），再等 `CANCEL_GRACE`(5s)；③ 仍活的 → `JoinHandle::abort()` 硬停。全程用 `is_finished()` 轮询而非「在可被丢弃的 future 里 await」，保证 JoinHandle 始终可 abort。
+  - `grace` / `cancel_grace` 提为参数，使升级链路可在测试里用毫秒级窗口真实走一遍（两条新测试合计 0.5s，而非睡满 20s）。
+
+- **注释承诺的「第二次 Ctrl+C 立即退出」并不存在**。`robit-qq` 与 `robit-wechat` 的 main.rs 里那个分支只 `tracing::warn!` 一句就继续走同一条收尾路径，**全文件没有任何 `process::exit`**。现在由 `spawn_shutdown_watch` 第二级真正实现。
+
+- **出站 HTTP 全无超时（2026-11-25 事故的同类漏网路径）**。`platform.rs:141` 的 `reqwest::Client::new()`（token 刷新、发消息、媒体上传）与 `media.rs` 两处下载客户端都是裸构造。挂起点尤其致命：`handle_message` 是在主循环 `select!` 的**臂内部**被 await 的，一旦卡住整个循环不再轮询 `shutdown` 分支，优雅关闭无从触发。
+  - QQ API（小 body 短请求）：`connect_timeout=10s` + `timeout=30s` + `pool_idle_timeout=15s` + `tcp_keepalive=30s`。
+  - 媒体下载（上限 20MB）：`connect_timeout=10s` + **`read_timeout=90s`** 而非总超时——慢速网络下大文件合法地会超过任何固定总时限，总超时会误杀正常下载；卡死的特征是**读空闲**，read_timeout 正打在这一点上。
+  - builder 失败退化为默认客户端并 warn，不 panic。
+- **回合取消在三个前端全部形同虚设（TUI `Ctrl+D` / GUI 停止 / Bot `/stop`）**。取消此前只有一条路：发 `FrontendMessage::Cancel`。而 `message_rx` 只在 `Agent::run()` 顶层 `select!` 读取、`run_turn().await` 期间完全不读（`agent.rs:456`/`:576`），信号排在队尾，最长等整个回合（`MAX_AGENT_LOOP_ITERATIONS = 20` 步）才被取走；同时 Agent 内唯一的 `CancellationToken` 属于 per-async-task（生图类），流式收集循环（`:743+`）无任何中断检查点——**普通流式回合根本没有可取消的对象**，三处"已停止"回显都是假的。
+  - **robit-agent / 新增 `TurnCancel`**（`src/cancel.rs`）：`Arc<Mutex<CancellationToken>>` + `active` 标记。取消走**共享句柄**而非消息通道（与 `ContextWatcher` 同范式：Agent 写、宿主读，不排队不往返）。`cancel()` 先取消旧 token 再装填新的——顺序至关重要，`CancellationToken` 被 drop 不会自我取消，若直接覆盖，持有旧快照的回合永远读不到（这个错误在写测试时被抓到）；也因此可反复使用、空闲时误按不会把会话永久打死。接线：`Agent::turn_cancel()`。
+  - **检查点**：① step 边界（不再发起下一次 LLM 调用、不再执行下一批工具）；② 逐 chunk（长生成的主要耗时段，一次原子读）。刻意**不对 `stream.next()` 做 `select!`**——reqwest SSE 非严格 cancel-safe，被 select 掉一次可能丢帧，这里只读标志位后主动 `break`。
+  - **取消归档语义**：已流出正文保留入 `history`（否则界面显示的内容与模型下次看到的上下文不一致）；**未执行的 tool_calls 一律丢弃**（assistant 带 tool_calls 而无配对 tool 结果会被服务商判为非法请求，会话从此卡死）；半途流的 `usage` 不可信，校准锚主动作废。
+  - **robit（TUI）**：`Ctrl+D` 改为 `TurnCancel::cancel()` + 仍发 `Cancel` 清后台任务（此前只发后者，等于空操作）。
+  - **robit-gui**：`AgentHandle.cancel_token` 换成 `TurnCancel`——旧字段每会话只创建一次、`cancelled()` 触发一次后 watcher 任务即退出，即**取消在一个会话里只能用一次**；且 `cancel` 命令**在 React 侧零调用点**（UI 没有停止按钮），整条链路是彻底的死代码。现补输入区停止按钮（busy 时替换发送按钮、destructive 配色），命令返回 `bool` 让 UI 能区分「已停止」与「无进行中回合」。
+  - **robit-chatbot**：`/stop` 改走 `TurnCancel`；回显不再无脑承诺"已发送停止信号"，空闲时如实说"当前没有进行中的回合，已请求取消后台任务"。`/help` 条目同步为「中止当前回合（正在执行的那一批工具会跑完）」。
+  - **仍未解决（诚实边界）**：不杀正在执行的同步工具进程。`ToolContext::cancel_token` 无任何工具轮询（`tool/*.rs` 里 `is_cancelled` 零命中）、`bash` 无 kill 路径，故取消落在一批工具执行中时该批会跑完才停。进程级工具中断另做。
+  - 测试：`cancel.rs` 5 条单测（含「空闲取消不污染下一回合」回归——正是旧 bug 形状的守卫）；`agent.rs` 端到端 `cancel_interrupts_turn_at_step_boundary` 用 wiremock SSE + 慢工具，在工具批次执行期间下刀，断言**服务商只被请求 1 次**（不取消则必然发起第 2 轮回填工具结果）且收到取消提示 + `TurnComplete`。
+- **上下文管理 / `legacy_truncate` 轮次口径与渐进压缩路径不一致**：`legacy_truncate` 的 `round_starts` 此前收集**所有** `User` 消息，而摘要段与丢弃提示同样是 `User` 变体（`make_summary_placeholder` / `make_discard_notice` 构造）。后果是 `progressive_compression = false` 时摘要段会被当成「一轮」被 drain 掉（压缩成果被误删，随后又重新生成公告形成反复），且公告里的「保留最近 N 轮」虚高。现对齐 `try_new_segment` 的既有口径，补 `is_summary_segment` / `is_discard_notice` 两个排除条件；`/context` 的 `rounds` 字段自此在两条路径下含义一致。
+- **TUI 状态栏 / `/context` 报告的角色计数**：新增计数时遗漏 `system_messages += 1`，会出现「system 0 条」却同时报告 system prompt 占 258 tokens 的自相矛盾；已补并加断言（各角色计数之和 == 消息总数）锁住回归。
+
+### Changed
+
+- **上下文管理 / 模块结构**：`crates/robit-agent/src/context.rs` 拆为 `context/mod.rs` + `context/report.rs`（前者已 1583 行）。`mod.rs` 末尾统一 re-export，`robit_agent::context::*` 全部既有路径不变（含跨 crate 引用的 `DEFAULT_MAX_MEDIA_BYTES`）。仅两处私有函数因跨子模块使用提为 `pub(crate)`：`estimate_message_content_tokens`、`truncate_str`（后者同时被 report 的消息预览复用，避免第二套 UTF-8 边界安全截断逻辑）。
+
 ### Removed
 
 - **仓库结构 / 删除 `examples/` 验证工程**：移除 `examples/robit-chat`（阶段 1 的 LLM API 层 REPL 验证）与 `examples/robit-agent`（阶段 2 的 stdin/stdout Agent 前端，包名 `robit-agent-cli`）。两者本是早期阶段的验收脚手架，能力现已被 `robit`（TUI）、`robit-gui`、Bot 平台前端与 `robit-web` 宿主完整覆盖；且长期只是跟随性维护负担——历史上每次内部 API 演进（`Agent::new` / `with_history` 加参、`AgentEvent` 穷举 match 新增臂、memory 设置参数等）都要连带改这两个 leaf 工程。根 `Cargo.toml` 的 workspace 成员同步移除，`Cargo.lock` 已重新解析（`robit-chat` / `robit-agent-cli` 条目消失）；二者均为 `publish = false`，CI 与 `release.yml` 从未构建，无发布与产物影响。`CLAUDE.md`、`README.md`、`README.cn.md`、`docs/architecture.md` 的相关表述同步更新，`docs/roadmap.md` 阶段 1/2 的验证命令改写为历史说明。

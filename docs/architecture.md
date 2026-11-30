@@ -792,11 +792,68 @@ TurnComplete → 输入区域恢复可用
 | ---- | ---- |
 | `/exit` | 退出程序 |
 | `/clear` | 清空对话历史 |
+| `/context [summary\|detail\|json]` | 显示当前上下文自省报告（用量、窗口占比、结构分解、Top-N 归因、压缩状态） |
 | `/model <provider/model>` | 切换模型 |
 | `/tools` | 显示已启用的工具列表 |
 | `/skills` | 显示可用技能列表 |
 
 技能定义的 `triggers` 也以斜杠命令触发，由 Agent 处理（注入技能内容后交给 LLM）。
+
+### 命令的三条处理范式
+
+内建命令优先于技能 `triggers`（`/context` 与同名 trigger 冲突时命令胜出）。仓库按「命令要不要改会话状态」分三条链路：
+
+| 范式 | 适用 | 数据从哪来 | 例子 |
+| ---- | ---- | ---------- | ---- |
+| **P1 宿主本地处理** | 只读自省类 | agent crate 交给前端的共享句柄（`Arc<SkillRegistry>`、`ContextWatcher`） | `/model`、`/tools`、`/skills`、`/context`、Bot 的 `/help` `/list` `/schedule` |
+| **P2 发信号即回** | 控制类，不等执行结果 | `TurnCancel` 共享句柄（回合取消）/ `message_rx`（后台任务取消） | Bot 的 `/stop`、`/cancel` |
+| **P3 Agent 循环内兜底拦截** | 必须改会话状态，或宿主可能把原样文本转发进来 | Agent 内部 | `/exit`、`/clear`、`/context`（兜底） |
+
+**不存在「发给 Agent 然后等回执」的范式**：`message_rx` 只在 `run()` 的顶层 `select!` 读取，`run_turn().await` 期间完全不读，等待回执等于无期限排队（详见 [`robit-rfc-context-command.md`](robit-rfc-context-command.md) §5.4–§5.5）。
+
+### 回合取消
+
+「停止当前执行」同样走**共享句柄**而非消息通道：`Agent::turn_cancel()` 返回 `TurnCancel`（`robit-agent::cancel`），宿主随时 `cancel()` 即可中断进行中的回合，不排队、不等回合跑完。
+
+- **检查点**：① step 边界（不再发起下一次 LLM 调用、不再执行下一批工具）；② 逐 chunk（一次原子读）。不对 `stream.next()` 做 `select!`——reqwest SSE 非严格 cancel-safe，被 select 掉一次可能丢帧。
+- **归档语义**：已流出正文保留入 `history`（界面与模型看到的一致）；**未执行的 tool_calls 一律丢弃**——assistant 带 tool_calls 而无配对 tool 结果会被服务商判为非法请求，会话从此卡死。
+- **可反复使用**：`cancel()` 先取消旧 token 再装填新的，因此空闲时误按不会把会话永久打死（`CancellationToken` 被 drop 不会自我取消，顺序写反就退化成本来要修的空操作）。
+- **边界**：不杀正在执行的同步工具进程。`ToolContext::cancel_token` 目前无工具轮询、`bash` 无 kill 路径，取消落在一批工具执行中时该批会跑完才停。
+- 接线：TUI `Ctrl+D`、GUI 输入区停止按钮、Bot `/stop`。`FrontendMessage::Cancel` 的原有语义（取消 async 后台任务）保持不变，两者并行触发。
+
+### Bot 终止请求（Ctrl+C / SIGTERM）
+
+Bot 宿主不能用 `tokio::signal::ctrl_c()` 一条通道了事：它依赖 Windows 的 **console control event**，只在真实控制台里存在。在 ConPTY / xterm.js 类内嵌终端（VS Code 集成终端、各类 GUI 的终端面板）里，Ctrl+C 被终端编码成**字节 `0x03` (ETX)** 写进 pty 输入流，不产生 control event——而 bot 的 run 路径不读 stdin，于是那个字节无人消费，表现为「按 Ctrl+C 毫无反应、进程也还活着、日志里一条关闭痕迹都没有」。
+
+统一入口：`robit_chatbot::spawn_shutdown_watch(token)`，同时监听
+
+| 来源 | 适用场景 |
+|---|---|
+| console control event（`ctrl_c`） | 真实控制台：Windows Terminal、cmd、SSH 交互 |
+| stdin 字节 `0x03` / `0x1c` | 伪终端：VS Code、GUI 内嵌面板、tmux |
+| `SIGTERM`（仅 Unix） | systemd / `docker stop` / `kill` |
+
+两级语义：第一次请求 `cancel()` token 走优雅收尾，第二次 `std::process::exit(1)` 强退。**EOF 不等于终止请求**——stdin 常被重定向到 `NUL` / `/dev/null`（服务化、CI），误判会让 bot 启动瞬间自杀。
+
+**字节通道必须跑在独立 OS 线程上，不能用 `tokio::io::stdin()`**：后者把读派进 runtime 的 blocking 线程池，而阻塞在 `ReadFile` 上的线程无法被 `abort()` 取消。后果极隐蔽——优雅收尾全部跑完、日志打到最后一行、锁也释放了，async main 正常返回，然后 `Runtime::drop` 按文档「waits forever」无限等待，进程就是不退。改用 `std::thread`（detach）后它不是 runtime task，drop 不等它，进程返回时由 OS 终止。可复现判据：`crates/robit-chatbot/examples/shutdown_probe.rs` + `probe_harness.ps1` 的三模式对照（OS 线程 EXITED / 不起监听 EXITED / `--tokio-stdin` HUNG）。
+
+**字节信号必须用 mpsc，不能用 `CancellationToken`**：后者电平触发且永不复位，第一次命中后监听循环下一轮会立刻再命中同一信号，被误判为「第二次请求」而直接强退——优雅收尾走不到。该缺陷只在伪终端字节通道上发作（真实控制台的 `ctrl_c()` 每轮重建 future、等新事件），所以独立 PowerShell 里测不出来。判据：`examples/intr_harness.ps1`（按一次应 exit 0，收尾期间按第二次应 exit 1）。
+
+**来源可诊断**：日志里 `source=ctrl_c_event|stdin_byte|sigterm` 标明命中通道。排查「按了没反应」时先看这一项；也可在目标终端里跑 `cargo run -p robit-chatbot --example intr_probe` 按一次 Ctrl+C 直接看输出。若什么都不打印且进程不退，说明终端宿主没把按键转发进来（如 GUI 把 Ctrl+C 当「复制」），属宿主侧行为。
+
+配套的退出保证（缺一不可，否则仍会退不掉）：
+
+- 出站 HTTP 一律带超时（QQ API 总超时 30s；媒体下载用 `read_timeout` 而非总超时，避免误杀大文件慢速下载）。原因：`handle_message` 在主循环 `select!` 的**臂内部**被 await，卡住即整个循环不再轮询 `shutdown` 分支。
+- `drain_agents` 三级升级：等宽限 → `turn_cancel.cancel()` 中止回合 → `JoinHandle::abort()` 硬停。**不能**在可被丢弃的 future 里 await JoinHandle——超时后 future 被 drop、Handle 随之被 drop，那只是脱钩，任务继续跑；而 tokio 文档明确 Runtime drop「blocks until all spawned work has been stopped … waits forever」。
+
+### `/context` 自省报告
+
+上下文数据（`session.history`、API 校准锚、`ContextManager` 阈值、模型窗口）只有 Agent 同时握有，因此报告的**唯一产出点是 `robit-agent` 的 `ContextManager::build_report()`**，**唯一渲染实现是 `ContextReport::render()`**，前端只读不调度——避免 TUI/GUI/Bot 三处各写一套算法与文案。
+
+- **口径同源**：报告主数 `usage.prompt_tokens` 直接复用 `estimate_context_tokens()`，与 `maybe_truncate()` 的触发判断是同一个数；分桶之和恒等于 `estimate_messages_tokens()`（残差由 `structure_overhead` 吸收）。
+- **三个分母同时给出**：`context_window`（直觉占比）/ `available_tokens`（输入硬上限）/ `truncation_threshold`（真正的告警线，默认窗口的 70%）。
+- **新鲜度**：Agent 在每步 LLM 调用后（校准更新、图片降级之后）刷新快照，故 `/context` 显示的永远是最近一次真实请求的上下文形态。
+- **估算可信度显式化**：有 API 锚时标注「校准值」，无锚时标注「≈ 估算值（含 1.3× 安全系数）」——启发式数字是**保守上界**而非账单值。
 
 ### 对话历史持久化
 

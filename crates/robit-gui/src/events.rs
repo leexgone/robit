@@ -87,6 +87,17 @@ pub enum UiEvent {
         task_id: String,
         title: String,
     },
+    /// `/context` 只读自省报告（Agent 侧兜底拦截的回执；主路径是前端直接调
+    /// `get_context` command 读快照，见 commands.rs）。
+    ///
+    /// `report` 透传 `ContextReport` 的 JSON 原样，而非在 GUI 侧重抄一遍 DTO：
+    /// agent 侧 `#[non_exhaustive]` + `Serialize` 加字段时这里无需跟改，
+    /// React 只声明用到的字段（`ui/src/lib/types.ts`）。
+    ContextInfo {
+        session_id: String,
+        mode: String,
+        report: serde_json::Value,
+    },
 }
 
 /// Non-sensitive configuration exposed to the frontend.

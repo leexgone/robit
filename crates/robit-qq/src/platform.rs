@@ -138,7 +138,22 @@ impl QqPlatformAdapter {
     /// reconnects on gateway rotations (roughly every ~30 min) without
     /// dropping the adapter or the agents held by the `ChatbotManager`.
     pub async fn connect(config: QqConfig, shutdown: CancellationToken) -> Result<Arc<Self>> {
-        let http = reqwest::Client::new();
+        // 出站 HTTP **必须带超时**：原先是裸 `reqwest::Client::new()`，全文件零处
+        // `.timeout(`。access token 刷新与发消息一旦摊上半开 TCP 或网关静默丢包，
+        // 就会永久挂在 `send()` 上——而调用点在 `handle_message` 里，主循环因此不再
+        // 轮询 shutdown 分支，Ctrl+C 也救不回来。与 2026-11-25 给 LLM 客户端补的
+        // 超时同构（那次只修了 robit-ai，平台侧同类路径漏了）。
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            // QQ API 都是小 body 的短请求，30s 总超时足够且能真正兜住挂死。
+            .timeout(std::time::Duration::from_secs(30))
+            .pool_idle_timeout(std::time::Duration::from_secs(15))
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|e| {
+                warn!("QQ: cannot build timeout-configured client ({}), using default", e);
+                reqwest::Client::new()
+            });
         let caps = PlatformCaps::qq();
         let (event_tx, event_rx) = mpsc::channel::<PlatformEvent>(256);
 
