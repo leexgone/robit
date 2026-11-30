@@ -143,7 +143,7 @@ supports_tools = true
 
 [app]
 log_level = "INFO"
-max_steps = 10
+max_steps = 10                        # 单回合 LLM 调用步数上限（默认 20；0 视为未配置）。与 [app.context] max_tool_calls_per_turn（回合内工具调用总数，默认 30）是两套独立闸门
 enabled_tools = ["read", "bash", "edit", "write", "grep", "find", "ls"]
 auto_approve = false
 global_storage = false  # true 时 GUI 会话存储到 ~/.robit/memory/robit.db

@@ -195,7 +195,7 @@ name = "DALL-E 3"
 log_level = "DEBUG"
 log_file = true                        # 可选，是否写入日志文件（默认 false）。启用后写入 .robit/logs/robit-YYYY-MM-DD.log（按本地日期轮转，时间戳为本地时间）
 log_retention_days = 14                # 可选，历史日志保留天数（默认 14）。启动时删除超过 N 天的 robit-*.log；0 表示禁用清理（保留全部）
-max_steps = 10
+max_steps = 20                         # 可选，单回合 LLM 调用步数上限（默认 20；0 视为未配置）。一步 = 一次调用 + 它那批工具。与 [app.context] max_tool_calls_per_turn（回合内工具调用总数，默认 30）是两套独立闸门：每步只调 1 个工具时先撞步数。触顶不是错误——回合以「回复继续」提示收尾并记 warn 日志，不再显示 ❌ Error: Agent internal error: Max iterations reached (20)
 enabled_tools = ["read", "bash", "edit", "write", "grep", "find", "ls"]  # 可选，工具白名单。不配置时启用所有工具；只控制通用工具（bash/write/edit/ls/find/grep/generate_image/read_image），系统工具（read/load_skill/search_history/query_task、记忆工具及 schedule_* 工具）始终注册，不受白名单影响；记忆工具另受 memory_mode 约束，schedule_* 另受 [app.schedule] enabled 约束
 auto_approve = false                   # 可选，是否自动批准所有工具调用（默认 false）
 global_storage = false                 # 可选，是否使用全局会话存储 ~/.robit/memory/robit.db（默认 false，使用 cwd/.robit/memory/robit.db）

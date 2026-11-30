@@ -1199,6 +1199,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         let agent = agent.with_retry_settings(robit_agent::RetrySettings::from_config(
             self.config.app.as_ref().and_then(|a| a.retry.as_ref()),
         ));
+        // Per-turn LLM step cap from [app] max_steps (default 20 when absent).
+        // 触顶时回合以提示收尾而非报内部错误；上限同时打进 "Agent started" 日志，
+        // 远端（NAS/服务器）排查「Max iterations」类问题时能直接看到生效值。
+        let agent = agent.with_max_steps(self.config.app.as_ref().and_then(|a| a.max_steps));
         // Attach the scheduled-task handle bound to this chat/session so the
         // schedule_* tools create tasks owned by (source, namespace, chat_id).
         let agent = match &self.schedule {

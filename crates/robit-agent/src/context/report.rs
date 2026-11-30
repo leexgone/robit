@@ -169,6 +169,8 @@ pub struct ConversationStats {
     pub has_discard_notice: bool,
     /// 本回合已消耗的 agent step
     pub steps_this_turn: usize,
+    /// 单回合步数上限，来自 `[app] max_steps`（未配置时 20）。
+    /// 与 `Agent` 的闸门同源，配置改完报告和实际行为不会两边说话。
     pub max_steps: usize,
     pub tool_calls_this_turn: usize,
 }

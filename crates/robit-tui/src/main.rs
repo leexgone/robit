@@ -151,7 +151,10 @@ fn main() -> Result<()> {
     )
     .with_retry_settings(robit_agent::RetrySettings::from_config(
         config.app.as_ref().and_then(|a| a.retry.as_ref()),
-    ));
+    ))
+    // 单回合 step 上限来自 [app] max_steps（未配置时默认 20）。此前这个配置项
+    // 被解析但从未接线，改它无效——见 CHANGELOG。
+    .with_max_steps(config.app.as_ref().and_then(|a| a.max_steps));
 
     // 上下文自省快照句柄必须在 agent 被 move 进 spawn 之前取走。
     // Agent 每步写入，App 侧只读（见 robit-rfc-context-command.md §5.4）。

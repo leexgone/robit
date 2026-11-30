@@ -147,6 +147,10 @@ pub struct Agent {
     /// Retry + timeout policy for LLM calls (`[app.retry]`; defaults apply
     /// when the host does not call [`Agent::with_retry_settings`]).
     retry: RetrySettings,
+    /// 单回合 step 上限（`[app] max_steps`，未配置时取
+    /// [`DEFAULT_MAX_LOOP_ITERATIONS`]）。主循环、技能循环与 `/context` 报告
+    /// 分母都读这一个字段，所以配置生效是一致的。
+    max_loop_iterations: usize,
     /// 上下文自省快照句柄（`/context`）。Agent 每步写入，宿主经
     /// [`Agent::context_watcher`] 取句柄后随时读——不排队、不往返。
     /// 设计见 `docs/robit-rfc-context-command.md` §5.4（范式 P1）。
@@ -175,9 +179,16 @@ struct PendingTask {
     tool_name: String,
 }
 
-/// 单个回合内 `run_agent_loop` 的最大 step 数（安全上限）。
-/// 提为常量供 `/context` 报告分母使用（原先是循环内裸字面量，报告拿不到）。
-pub const MAX_AGENT_LOOP_ITERATIONS: usize = 20;
+/// 单个回合内 `run_agent_loop` 的最大 step 数（安全上限的默认值）。
+///
+/// 宿主可用 `[app] max_steps` 覆盖（[`Agent::with_max_steps`]）。这里曾经是不可
+/// 配置的裸字面量：`[app] max_steps` 自 Phase 2 起就被反序列化、被文档推荐，
+/// 却没有任何读取点，配置形同废纸。
+///
+/// 注意这是**回合内 LLM 调用轮数**，与 `[app.context] max_tool_calls_per_turn`
+/// （回合内工具调用总数）是两套独立闸门：每步只调一个工具时先撞这里（20 次调用
+/// 远不到 30），每步并行调多个工具时才可能先撞那边。
+pub const DEFAULT_MAX_LOOP_ITERATIONS: usize = 20;
 
 /// Schedule discipline appended to the system prompt by [`Agent::with_schedule`].
 const SCHEDULE_PROMPT_SECTION: &str = "\
@@ -255,6 +266,7 @@ impl Agent {
             turn_tool_calls: 0,
             compression_count: 0,
             truncation_count: 0,
+            max_loop_iterations: DEFAULT_MAX_LOOP_ITERATIONS,
             turn_cancel: TurnCancel::new(),
             turn_token: CancellationToken::new(),
         }
@@ -267,6 +279,34 @@ impl Agent {
     pub fn with_retry_settings(mut self, settings: RetrySettings) -> Self {
         self.retry = settings;
         self
+    }
+
+    /// 用 `[app] max_steps` 覆盖单回合的 step 上限（builder 风格，同
+    /// [`Agent::with_retry_settings`]）。宿主传
+    /// `config.app.as_ref().and_then(|a| a.max_steps)`。
+    ///
+    /// `None` 与 `Some(0)` 都落回 [`DEFAULT_MAX_LOOP_ITERATIONS`]：`0` 会让循环体
+    /// 一次都不执行（等于「不许调用 LLM」），几乎肯定是笔误而非有意，故按未配置
+    /// 处理并留一条 warn。**不**把 `0` 解释成「无限」——想要事实上不封顶，
+    /// 请显式配一个大数。
+    pub fn with_max_steps(mut self, max_steps: Option<usize>) -> Self {
+        self.max_loop_iterations = match max_steps {
+            None => DEFAULT_MAX_LOOP_ITERATIONS,
+            Some(0) => {
+                tracing::warn!(
+                    "[app] max_steps = 0 would run zero LLM steps; using default {}",
+                    DEFAULT_MAX_LOOP_ITERATIONS
+                );
+                DEFAULT_MAX_LOOP_ITERATIONS
+            }
+            Some(n) => n,
+        };
+        self
+    }
+
+    /// 当前生效的单回合 step 上限。
+    pub fn max_loop_iterations(&self) -> usize {
+        self.max_loop_iterations
     }
 
     /// Attach the scheduled-task handle (builder-style, no signature churn).
@@ -400,6 +440,7 @@ impl Agent {
             turn_tool_calls: 0,
             compression_count: 0,
             truncation_count: 0,
+            max_loop_iterations: DEFAULT_MAX_LOOP_ITERATIONS,
             turn_cancel: TurnCancel::new(),
             turn_token: CancellationToken::new(),
         }
@@ -447,7 +488,7 @@ impl Agent {
             model: self.llm_client.model(),
             model_max_output_tokens: self.llm_client.resolved().max_tokens.map(|v| v as usize),
             steps_this_turn: self.turn_steps,
-            max_steps: MAX_AGENT_LOOP_ITERATIONS,
+            max_steps: self.max_loop_iterations,
             tool_calls_this_turn: self.turn_tool_calls,
             compressions_this_session: Some(self.compression_count),
             truncations_this_session: Some(self.truncation_count),
@@ -468,7 +509,13 @@ impl Agent {
     /// Run the agent's main event loop. Takes ownership of the message receiver.
     /// Returns when the channel is closed or user types /exit.
     pub async fn run(mut self, mut message_rx: mpsc::Receiver<FrontendMessage>) {
-        tracing::info!("Agent started, session: {}", self.default_session_id);
+        // 上限打进日志：触顶只发前端事件，旧版本这里一行日志都没有，远端部署
+        // 事后无从判断当时生效的到底是几步（尤其 [app] max_steps 刚接线的过渡期）。
+        tracing::info!(
+            "Agent started, session: {}, max_steps per turn = {}",
+            self.default_session_id,
+            self.max_loop_iterations
+        );
 
         // Handle pending compression from with_history initialization.
         // May need multiple compression rounds for long histories.
@@ -732,7 +779,7 @@ impl Agent {
 
     async fn run_agent_loop_inner(&mut self, session_id: &SessionId) {
         let max_tool_calls = self.context_manager.max_tool_calls_per_turn;
-        let max_iterations = MAX_AGENT_LOOP_ITERATIONS;
+        let max_iterations = self.max_loop_iterations;
         let mut total_tool_calls = 0usize;
         // 回合进度归零：`/context` 报告的 steps_this_turn / tool_calls_this_turn
         // 从这里开始计量，run_one_step 内的快照刷新读取它。
@@ -812,13 +859,30 @@ impl Agent {
             }
         }
 
-        // Safety limit
+        // 触顶：这是设计好的安全闸门，不是故障。旧实现在这里发 `AgentEvent::Error`，
+        // 各前端一律渲染成「❌ Error: Agent internal error: Max iterations reached (20)」，
+        // 用户以为出了 bug，其实只是步数用完、且最后那批工具结果都已写进历史。
+        // 改成像上面 `max_tool_calls_per_turn` 分支那样正常收尾：提示 + TurnComplete。
+        //
+        // 这个分支此前**一行日志都不打**（只有前端事件），远端部署（NAS/服务器）
+        // 事后完全无从查起，因此补 warn：步数、工具调用数、会话、上限来源都要可见。
+        tracing::warn!(
+            "Iteration limit reached: {} step(s), {} tool call(s) in session {} \
+             (limit from [app] max_steps); ending turn with a hint instead of an error",
+            max_iterations,
+            total_tool_calls,
+            session_id
+        );
         let _ = self
             .frontend
-            .on_event(AgentEvent::Error(AgentError::InternalError(
-                format!("Max iterations reached ({})", max_iterations),
+            .on_event(AgentEvent::TextDelta(format!(
+                "\n\n[已达单回合步数上限（{} 步、{} 次工具调用），本回合先停在这里。回复「继续」即可接着做，或把任务拆成几步。]\n",
+                max_iterations, total_tool_calls
             )))
             .await;
+        self.turn_steps = max_iterations;
+        self.turn_tool_calls = total_tool_calls;
+        self.refresh_context_snapshot();
         let _ = self.frontend.on_event(AgentEvent::TurnComplete).await;
     }
 
@@ -1698,8 +1762,8 @@ impl Agent {
             ));
         }
 
-        // Run the agentic loop
-        let max_iterations = 20;
+        // Run the agentic loop（上限与主循环同源，此前这里是第二份裸字面量 20）
+        let max_iterations = self.max_loop_iterations;
         let mut completed = false;
         for iteration in 0..max_iterations {
             match self.run_one_step(&session_id).await {
@@ -1721,12 +1785,22 @@ impl Agent {
         }
 
         if !completed {
+            // 与主循环同步：触顶不是内部错误，且此前同样没有任何日志。
+            tracing::warn!(
+                "Skill iteration limit reached: {} step(s) in session {} \
+                 (limit from [app] max_steps)",
+                max_iterations,
+                session_id
+            );
             let _ = self
                 .frontend
-                .on_event(AgentEvent::Error(AgentError::InternalError(
-                    format!("Max iterations reached ({})", max_iterations),
+                .on_event(AgentEvent::TextDelta(format!(
+                    "\n\n[技能回合已达步数上限（{} 步），先停在这里。回复「继续」可接着执行。]\n",
+                    max_iterations
                 )))
                 .await;
+            self.turn_steps = max_iterations;
+            self.refresh_context_snapshot();
         }
 
         let _ = self.frontend.on_event(AgentEvent::TurnComplete).await;
@@ -2763,6 +2837,230 @@ mod tests {
         // 快照随之更新，`/context` 与真实状态一致
         let snap = watcher.snapshot().expect("取消后应仍有快照");
         assert_eq!(snap.conversation.rounds, 1);
+
+        drop(msg_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+
+    // ========================================================================
+    // 单回合步数上限（[app] max_steps）
+    // ========================================================================
+
+    /// 配置解析：`None` / `Some(0)` 落回默认 20，正数原样生效。
+    /// `0` 刻意**不**解释成「无限」——那会让循环体一次都不执行，等于回合空转，
+    /// 几乎肯定是笔误而非意图。
+    #[test]
+    fn max_steps_falls_back_to_default_when_absent_or_zero() {
+        let base = || agent_with(text_llm_client());
+        assert_eq!(base().max_loop_iterations(), DEFAULT_MAX_LOOP_ITERATIONS);
+        assert_eq!(base().with_max_steps(None).max_loop_iterations(), DEFAULT_MAX_LOOP_ITERATIONS);
+        assert_eq!(base().with_max_steps(Some(0)).max_loop_iterations(), DEFAULT_MAX_LOOP_ITERATIONS);
+        assert_eq!(base().with_max_steps(Some(7)).max_loop_iterations(), 7);
+    }
+
+    /// `/context` 的步数分母跟着配置走。旧实现这里读的是硬编码常量，
+    /// 宿主改了配置、报告仍在说 20，两边对不上。
+    #[test]
+    fn report_max_steps_follows_configured_cap() {
+        let agent = agent_with(text_llm_client()).with_max_steps(Some(6));
+        let report = agent.build_report();
+        assert_eq!(report.conversation.max_steps, 6);
+        assert_eq!(report.conversation.steps_this_turn, 0);
+    }
+
+    /// 一个「永远只要求调用工具」的 mock 服务商，用来把回合逼到步数上限。
+    /// 返回的 SSE 与取消测试同构，只是工具名换成会立刻成功的 `slow_tool`。
+    fn sse_one_tool_call() -> String {
+        concat!(
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"slow_tool\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        )
+        .to_string()
+    }
+
+    async fn spawn_capped_agent(
+        server_uri: String,
+        max_steps: Option<usize>,
+        skills: Vec<crate::skill::Skill>,
+    ) -> (
+        mpsc::Sender<FrontendMessage>,
+        mpsc::UnboundedReceiver<AgentEvent>,
+        ContextWatcher,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let mut tools = ToolRegistry::new();
+        tools.register(SlowTool {
+            started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let agent = Agent::new(
+            mock_llm_client(server_uri),
+            Arc::new(tools),
+            Arc::new(SkillRegistry::new(skills, &[])),
+            Arc::new(ChannelFrontend { tx }),
+            None,
+            Some(65536),
+            PathBuf::from("."),
+            true,
+            HashMap::new(),
+            MemorySettings {
+                mode: MemoryMode::Off,
+                dir: PathBuf::from("."),
+            },
+            None,
+        )
+        .with_max_steps(max_steps);
+        let watcher = agent.context_watcher();
+        let (msg_tx, msg_rx) = mpsc::channel::<FrontendMessage>(8);
+        let handle = tokio::spawn(async move { agent.run(msg_rx).await });
+        (msg_tx, rx, watcher, handle)
+    }
+
+    /// 从事件流里收集到 TurnComplete 为止的分类结果（带超时，防旧缺陷式挂起）。
+    async fn drain_until_complete(
+        rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
+    ) -> (Vec<String>, Vec<String>, bool) {
+        let mut hints: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut saw_complete = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+                Ok(Some(AgentEvent::TextDelta(t))) => {
+                    if t.contains("步数上限") {
+                        hints.push(t);
+                    }
+                }
+                Ok(Some(AgentEvent::Error(e))) => errors.push(e.to_string()),
+                Ok(Some(AgentEvent::TurnComplete)) => {
+                    saw_complete = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        (hints, errors, saw_complete)
+    }
+
+    /// 端到端：触顶必须以**提示 + TurnComplete** 收尾，而不是内部错误。
+    ///
+    /// 旧行为是发 `AgentEvent::Error(InternalError("Max iterations reached (20)"))`，
+    /// 各前端一律渲染成「❌ Error: Agent internal error: …」，用户以为出了故障；
+    /// 实际上只是步数用完，且最后那批工具结果都已写进历史。
+    #[tokio::test]
+    async fn iteration_cap_ends_turn_with_hint_not_error() {
+        use std::sync::atomic::Ordering;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let hits_for_mock = Arc::clone(&hits);
+        let body = sse_one_tool_call();
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_: &wiremock::Request| {
+                hits_for_mock.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body.clone())
+            })
+            .mount(&server)
+            .await;
+
+        // 每步 1 次工具调用：3 步共 3 次，远低于 max_tool_calls_per_turn 默认 30，
+        // 确保撞的是**步数**闸门而不是工具数闸门。
+        let (msg_tx, mut rx, watcher, handle) =
+            spawn_capped_agent(server.uri(), Some(3), vec![]).await;
+        msg_tx
+            .send(FrontendMessage::UserInput {
+                text: "一直做下去".into(),
+                attachments: vec![],
+            })
+            .await
+            .unwrap();
+
+        let (hints, errors, saw_complete) = drain_until_complete(&mut rx).await;
+        assert!(
+            errors.is_empty(),
+            "触顶是安全闸门，不得再发 Error 事件：{errors:?}"
+        );
+        assert_eq!(hints.len(), 1, "应恰好一条触顶提示，实际 {hints:?}");
+        assert!(hints[0].contains("回复「继续」"), "提示要告诉用户下一步怎么办");
+        assert!(saw_complete, "触顶后必须发 TurnComplete 释放会话循环");
+
+        // 核心断言：LLM 恰好被请求 3 次——配置的上限真的生效（旧代码写死 20，
+        // 且 `[app] max_steps` 从来没被读过）。
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "[app] max_steps 未生效");
+
+        // 回合计数随之落定，`/context` 不会停在触顶前的旧值。
+        let snap = watcher.snapshot().expect("触顶后应仍有快照");
+        assert_eq!(snap.conversation.max_steps, 3);
+        assert_eq!(snap.conversation.steps_this_turn, 3);
+
+        drop(msg_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+
+    /// 技能回合（`run_skill_turn`）此前有**第二份裸字面量 20**，与主循环各走各的。
+    /// 现在两处同源：配置改成 2，技能路径也必须在 2 步收尾。
+    #[tokio::test]
+    async fn skill_turn_shares_the_configured_step_cap() {
+        use std::sync::atomic::Ordering;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let hits_for_mock = Arc::clone(&hits);
+        let body = sse_one_tool_call();
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_: &wiremock::Request| {
+                hits_for_mock.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body.clone())
+            })
+            .mount(&server)
+            .await;
+
+        let skill = crate::skill::Skill {
+            frontmatter: crate::skill::SkillFrontmatter {
+                name: "loop-skill".into(),
+                description: "Keeps calling tools".into(),
+                version: "1.0.0".into(),
+                triggers: vec!["/go".into()],
+                tools_required: vec![],
+                enabled: true,
+            },
+            content: "do the thing".into(),
+            source_path: PathBuf::from("test.md"),
+        };
+
+        let (msg_tx, mut rx, _watcher, handle) =
+            spawn_capped_agent(server.uri(), Some(2), vec![skill]).await;
+        msg_tx
+            .send(FrontendMessage::UserInput {
+                text: "/go".into(),
+                attachments: vec![],
+            })
+            .await
+            .unwrap();
+
+        let (hints, errors, saw_complete) = drain_until_complete(&mut rx).await;
+        assert!(errors.is_empty(), "技能回合触顶同样不该报内部错误：{errors:?}");
+        assert_eq!(hints.len(), 1, "技能回合应有触顶提示，实际 {hints:?}");
+        assert!(saw_complete);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "技能回合应复用 [app] max_steps"
+        );
 
         drop(msg_tx);
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;

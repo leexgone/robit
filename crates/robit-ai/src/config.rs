@@ -204,6 +204,15 @@ pub struct AppConfig {
     /// files older than this are deleted. `None` = default 14 days; `Some(0)`
     /// disables cleanup (keep all). Only `robit-*.log` files are touched.
     pub log_retention_days: Option<u32>,
+    /// 单个回合内的 LLM 调用步数上限（默认 20，见 `robit-agent` 的
+    /// `DEFAULT_MAX_LOOP_ITERATIONS`）。一步 = 一次 LLM 调用 + 执行它要的那批工具。
+    ///
+    /// 与 `ContextConfig::max_tool_calls_per_turn`（回合内**工具调用总数**，默认 30）
+    /// 是两套独立闸门：每步只调一个工具时先撞这里，每步并行调多个工具时才可能先撞那边。
+    /// `0` 视为未配置（0 步等于不许调用 LLM，几乎肯定是笔误）。
+    ///
+    /// 历史注脚：本字段自 Phase 2 起就被解析、被 README 推荐，却**没有任何读取点**，
+    /// 改它不产生任何效果；现已由 `Agent::with_max_steps` 接线（见 CHANGELOG）。
     pub max_steps: Option<usize>,
     pub enabled_tools: Option<Vec<String>>,
     pub enabled_skills: Option<Vec<String>>,

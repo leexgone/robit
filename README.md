@@ -162,7 +162,7 @@ supports_tools = true
 
 [app]
 log_level = "INFO"
-max_steps = 10
+max_steps = 10                        # per-turn LLM step cap (default 20; 0 = unset). Separate gate from [app.context] max_tool_calls_per_turn (tool calls per turn, default 30)
 enabled_tools = ["read", "bash", "edit", "write", "grep", "find", "ls"]
 auto_approve = false
 global_storage = false  # true stores GUI sessions in ~/.robit/memory/robit.db
