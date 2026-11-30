@@ -80,6 +80,8 @@
 - [ ] 代码高亮（引入 `syntect`）
 - [x] Token 校准计数（API `usage.prompt_tokens` 回填 + 增量估算，零新依赖）
 - [ ] `/model` 指令完善（支持 `provider/model` 和 `model_id` 切换）
+- [ ] `/context` 上下文自省指令（用量 / 窗口占比 / 结构分解 / Top-N 归因 / 压缩状态）——设计见 [`robit-rfc-context-command.md`](robit-rfc-context-command.md)
+- [ ] **`Ctrl+D` / `/stop` 回合取消失效（现网缺陷）**：`FrontendMessage::Cancel` 经 `message_rx` 投递，而该通道只在顶层 `select!` 被读取（`agent.rs:456`），`run_turn().await`（`:576`）期间完全不读——取消信号排在队尾，最长等整个回合（`max_iterations = 20` 步）才被处理。且 Agent 内唯一的 `CancellationToken` 属于 per-async-task（`:150`、`:1103-1144`），流式收集循环（`:743-900`）无中断检查点，即普通流式回合**根本没有可取消的对象**。影响面：TUI `Ctrl+D`（注释已声明 "cancel the in-flight operation"，`robit-tui/src/main.rs:403-408`）、Bot `/stop`（`robit-chatbot/src/manager.rs:638-651`，回"已发送停止信号"但实际不生效）。修法需引入回合级 `CancellationToken` + 流式循环收口点；与 `/context` RFC §5.4/§5.5 讨论的"回合内插队通道"是同一处改动，建议一并设计、分 PR 落地
 - [ ] 对话历史持久化（保存到 `~/.robit/sessions/`）
 - [ ] 多会话管理完善
 
