@@ -135,6 +135,23 @@ pub enum AgentEvent {
     /// turn itself streams via the usual TextDelta/ToolCall events. Frontends
     /// without schedule support may safely ignore this event.
     ScheduledTaskFired { task_id: String, title: String },
+
+    /// `/context` 的只读回执（自省报告）。
+    ///
+    /// 由 `Agent::build_report` 产出——全仓库唯一的报告生成点；`mode` 是命令
+    /// 携带的展示粒度，前端可直接用 `report.render(mode)`，也可取字段自绘。
+    ///
+    /// 注意这是**兜底路径**：主路径是宿主本地读 `ContextWatcher` 快照
+    /// （0ms、不经 `message_rx`，见 RFC §5.4）。本事件只服务「宿主把
+    /// `/context` 原样文本转发进来」的场景（GUI 现状、旧客户端）。
+    ///
+    /// 契约：报告不是模型输出，**不会写回 `session.history`**，也不占用
+    /// 一次 LLM 往返；随后必定跟一个 `TurnComplete`。前端不渲染上下文信息
+    /// 时可安全忽略本事件。
+    ContextInfo {
+        report: Box<crate::context::ContextReport>,
+        mode: crate::context::ContextMode,
+    },
 }
 
 /// Messages sent from Frontend to Agent.

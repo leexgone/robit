@@ -8,6 +8,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`/context` 上下文自省指令**（设计见 [`robit-rfc-context-command.md`](docs/robit-rfc-context-command.md)）。回答「上下文用了多少、还能撑多久、谁把它撑爆了」：窗口占比、三个分母（`context_window` / `available_tokens` / `truncation_threshold`）、九桶结构分解、Top-N 最大消息归因、摘要段与压缩状态、剩余可撑轮数。
+  - **robit-agent**：`context.rs` 目录化为 `context/`（`mod.rs` + 新 `report.rs`，外部路径 `robit_agent::context::*` 零变化）。新增只读数据模型 `ContextReport` 全族（`#[non_exhaustive]` + `Serialize`）与**全仓库唯一产出点** `ContextManager::build_report()`、**唯一渲染实现** `ContextReport::render()/render_compact()/render_bar()`（中文文案，`json` 模式字段名 snake_case）。三条硬约束入单测：主数复用 `estimate_context_tokens()`（与截断判断同源）、九桶之和恒等 `estimate_messages_tokens()`、校准态与启发态显式区分（后者标注 `≈` 与 1.3× 安全系数）。新增 `ContextWatcher`（`Arc<Mutex<Option<Arc<ContextReport>>>>`，沿用 `TaskRegistry` 的共享快照纪律：临界区不 `.await`），Agent 在开局、每步 LLM 调用后（校准更新与图片降级之后）、截断/压缩落定后、`/clear` 后刷新；宿主经新 builder `Agent::context_watcher()` 取句柄。新增事件 `AgentEvent::ContextInfo { report, mode }`（additive，只读、不写回 history、不占 LLM 往返）。`Agent::build_report()` 公开供兜底路径复用。新增 `MAX_AGENT_LOOP_ITERATIONS` 常量（原 `run_agent_loop` 内裸字面量 20，报告需引用作分母）。会话级新增压缩/截断计数。
+  - **robit（TUI）**：`App` 持 `ContextWatcher`，`/context [summary|detail|json]` 走**本地读快照**主路径（范式 P1，与 `/skills` 读 `Arc<SkillRegistry>` 同构）——**不经 `message_rx`，故 Agent 正忙时照样 0ms 响应**；`AgentEvent::ContextInfo` 作为兜底臂。StatusBar 新增常驻占用指示器（`ctx 79.7% 52.3k/65.5k ⚠`），按告警分级着色（绿/默认/黄/红）。
+  - **robit-gui**：`UiEvent::ContextInfo { session_id, mode, report }`，`report` 透传 `serde_json::Value` 而非重抄 DTO——agent 侧加字段不需要 GUI 跟改。React 侧迷你指示器与 `ContextCard` 留待 P1。
+  - **robit-chatbot**：`ChatbotFrontend` 新增 `ContextInfo` 臂（先 flush 流式缓冲再作为独立消息发出）。
+  - **robit-web**：`WebEvent::ContextInfo { mode, report }` wire 帧 + golden 测试（additive，不认识该 `type` 的客户端自动忽略）。
+  - 测试：21 条 report 单测（恒等式、口径同源、轮次定义、图片 live/降级区分、Top-N 排序与字符边界、告警边界、三分母、中文渲染、JSON schema、`ContextWatcher` 读写）+ 4 条 agent 层用例（`/context` 不触达 LLM、连发三条后 `rounds`/`messages` 不变即不入 history、`/clear` 后报告仍可用、`parse_context_command` 边界含 `/contextxyz` 不被误吞）。
+- **`docs/roadmap.md` 体验优化节新增两项**：`/context` 指令条目；以及 **`Ctrl+D` / `/stop` 回合取消失效**的现网缺陷记账——`FrontendMessage::Cancel` 经 `message_rx` 投递而该通道在 `run_turn().await` 期间完全不读，且 Agent 无回合级 `CancellationToken`、流式收集循环无中断检查点，导致取消信号最长要等整个回合（20 步）。本 RFC 不修，独立记账。
+
+### Fixed
+
+- **上下文管理 / `legacy_truncate` 轮次口径与渐进压缩路径不一致**：`legacy_truncate` 的 `round_starts` 此前收集**所有** `User` 消息，而摘要段与丢弃提示同样是 `User` 变体（`make_summary_placeholder` / `make_discard_notice` 构造）。后果是 `progressive_compression = false` 时摘要段会被当成「一轮」被 drain 掉（压缩成果被误删，随后又重新生成公告形成反复），且公告里的「保留最近 N 轮」虚高。现对齐 `try_new_segment` 的既有口径，补 `is_summary_segment` / `is_discard_notice` 两个排除条件；`/context` 的 `rounds` 字段自此在两条路径下含义一致。
+- **TUI 状态栏 / `/context` 报告的角色计数**：新增计数时遗漏 `system_messages += 1`，会出现「system 0 条」却同时报告 system prompt 占 258 tokens 的自相矛盾；已补并加断言（各角色计数之和 == 消息总数）锁住回归。
+
+### Changed
+
+- **上下文管理 / 模块结构**：`crates/robit-agent/src/context.rs` 拆为 `context/mod.rs` + `context/report.rs`（前者已 1583 行）。`mod.rs` 末尾统一 re-export，`robit_agent::context::*` 全部既有路径不变（含跨 crate 引用的 `DEFAULT_MAX_MEDIA_BYTES`）。仅两处私有函数因跨子模块使用提为 `pub(crate)`：`estimate_message_content_tokens`、`truncate_str`（后者同时被 report 的消息预览复用，避免第二套 UTF-8 边界安全截断逻辑）。
+
 ### Removed
 
 - **仓库结构 / 删除 `examples/` 验证工程**：移除 `examples/robit-chat`（阶段 1 的 LLM API 层 REPL 验证）与 `examples/robit-agent`（阶段 2 的 stdin/stdout Agent 前端，包名 `robit-agent-cli`）。两者本是早期阶段的验收脚手架，能力现已被 `robit`（TUI）、`robit-gui`、Bot 平台前端与 `robit-web` 宿主完整覆盖；且长期只是跟随性维护负担——历史上每次内部 API 演进（`Agent::new` / `with_history` 加参、`AgentEvent` 穷举 match 新增臂、memory 设置参数等）都要连带改这两个 leaf 工程。根 `Cargo.toml` 的 workspace 成员同步移除，`Cargo.lock` 已重新解析（`robit-chat` / `robit-agent-cli` 条目消失）；二者均为 `publish = false`，CI 与 `release.yml` 从未构建，无发布与产物影响。`CLAUDE.md`、`README.md`、`README.cn.md`、`docs/architecture.md` 的相关表述同步更新，`docs/roadmap.md` 阶段 1/2 的验证命令改写为历史说明。

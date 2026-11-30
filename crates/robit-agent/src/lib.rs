@@ -27,6 +27,9 @@ pub use bootstrap::{
     filter_skills_by_config, load_all_skills, load_all_skills_with, log_skill_errors,
     BootstrapOptions, BootstrapResult,
 };
+pub use context::{
+    ContextMode, ContextReport, ContextWatcher, ReportMeta, WarnLevel, WindowSource,
+};
 pub use error::AgentError;
 pub use event::{AgentEvent, FrontendMessage, MediaAttachment, SessionId};
 pub use image_gen::{GeneratedImage, ImageGenClient, ImageGenError, ImageGenErrorInfo, ImageGenRequest};

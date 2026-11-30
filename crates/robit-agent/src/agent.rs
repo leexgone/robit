@@ -23,7 +23,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use crate::context::{ContextManager, TruncationAction, TruncationResult};
+use crate::context::{
+    ContextManager, ContextMode, ContextReport, ContextWatcher, ReportMeta, TruncationAction,
+    TruncationResult,
+};
 use crate::error::{AgentError, Result};
 use crate::event::{new_session_id, AgentEvent, FrontendMessage, MediaAttachment, SessionId};
 use crate::frontend::Frontend;
@@ -143,6 +146,18 @@ pub struct Agent {
     /// Retry + timeout policy for LLM calls (`[app.retry]`; defaults apply
     /// when the host does not call [`Agent::with_retry_settings`]).
     retry: RetrySettings,
+    /// 上下文自省快照句柄（`/context`）。Agent 每步写入，宿主经
+    /// [`Agent::context_watcher`] 取句柄后随时读——不排队、不往返。
+    /// 设计见 `docs/robit-rfc-context-command.md` §5.4（范式 P1）。
+    context_watcher: ContextWatcher,
+    /// 当前回合已完成的 agent step（`run_agent_loop` 的 iteration）。
+    turn_steps: usize,
+    /// 当前回合已累计的工具调用数。
+    turn_tool_calls: usize,
+    /// 本会话累计摘要压缩次数（`/context` 的 compressions_this_session）。
+    compression_count: usize,
+    /// 本会话累计截断/丢弃次数（含不需压缩的 discard）。
+    truncation_count: usize,
 }
 
 /// Bookkeeping for one in-flight async task.
@@ -150,6 +165,10 @@ struct PendingTask {
     cancel: CancellationToken,
     tool_name: String,
 }
+
+/// 单个回合内 `run_agent_loop` 的最大 step 数（安全上限）。
+/// 提为常量供 `/context` 报告分母使用（原先是循环内裸字面量，报告拿不到）。
+pub const MAX_AGENT_LOOP_ITERATIONS: usize = 20;
 
 /// Schedule discipline appended to the system prompt by [`Agent::with_schedule`].
 const SCHEDULE_PROMPT_SECTION: &str = "\
@@ -222,6 +241,11 @@ impl Agent {
             memory_dir: memory.dir.clone(),
             schedule: None,
             retry: RetrySettings::default(),
+            context_watcher: ContextWatcher::new(),
+            turn_steps: 0,
+            turn_tool_calls: 0,
+            compression_count: 0,
+            truncation_count: 0,
         }
     }
 
@@ -360,7 +384,61 @@ impl Agent {
             memory_dir: memory.dir.clone(),
             schedule: None,
             retry: RetrySettings::default(),
+            context_watcher: ContextWatcher::new(),
+            turn_steps: 0,
+            turn_tool_calls: 0,
+            compression_count: 0,
+            truncation_count: 0,
         }
+    }
+
+    /// 取上下文自省快照句柄（`/context`）。宿主应在构造 Agent 后立刻取走：
+    /// TUI 存进 `App`、GUI 存进 `AgentHandle`、Bot 存进 per-chat 记录。
+    ///
+    /// 这是 `/context` 的**主路径**（范式 P1，与 `/skills` 读
+    /// `Arc<SkillRegistry>` 同构）：前端本地读快照、本地渲染，不经
+    /// `message_rx`——后者在 `run_turn().await` 期间完全不读，走它必然排队
+    /// （见 RFC §5.5）。
+    pub fn context_watcher(&self) -> ContextWatcher {
+        self.context_watcher.clone()
+    }
+
+    /// 现算一份当前会话的自省报告（不写快照）。
+    ///
+    /// **全仓库唯一的报告产出点**（D2）：`/context` 兜底拦截路径与快照刷新
+    /// 都走这里，因此两条路永不给出两个数字。
+    pub fn build_report(&self) -> ContextReport {
+        let empty: Vec<ChatCompletionRequestMessage> = Vec::new();
+        let session = self.sessions.get(&self.default_session_id);
+        let (history, last_known, snapshot) = match session {
+            Some(s) => (
+                s.history.as_slice(),
+                s.last_known_prompt_tokens,
+                s.snapshot_message_count,
+            ),
+            None => (empty.as_slice(), None, 0),
+        };
+        let meta = ReportMeta {
+            session_id: self.default_session_id.clone(),
+            model: self.llm_client.model(),
+            model_max_output_tokens: self.llm_client.resolved().max_tokens.map(|v| v as usize),
+            steps_this_turn: self.turn_steps,
+            max_steps: MAX_AGENT_LOOP_ITERATIONS,
+            tool_calls_this_turn: self.turn_tool_calls,
+            compressions_this_session: Some(self.compression_count),
+            truncations_this_session: Some(self.truncation_count),
+            generated_at: chrono::Utc::now().timestamp_millis(),
+        };
+        self.context_manager
+            .build_report(history, last_known, snapshot, &meta)
+    }
+
+    /// 立即重算并写回快照。Agent 在 history 形态刚变完的时刻调用
+    /// （LLM 调用后校准更新处、压缩落定处、回合启动处），
+    /// 保证宿主读到的始终是「最近一次真实请求的上下文形态」。
+    pub fn refresh_context_snapshot(&mut self) {
+        let report = self.build_report();
+        self.context_watcher.update(report);
     }
 
     /// Run the agent's main event loop. Takes ownership of the message receiver.
@@ -443,6 +521,11 @@ impl Agent {
             tracing::debug!("No pending compression needed");
         }
 
+        // 开局先写一份快照：会话尚未调用过 LLM 时 `/context` 也应可用
+        // （报告此时只含 system prompt，rounds=0）——否则宿主读到 None，
+        // 用户看到「信息不可用」而非「上下文几乎是空的」（RFC §9-T8）。
+        self.refresh_context_snapshot();
+
         // Take done_rx out of self so the select! loop can borrow it without
         // borrowing all of `self` (which would conflict with the &mut self
         // calls made inside the message branch).
@@ -468,6 +551,37 @@ impl Agent {
                                         "\n[Conversation history cleared]\n".to_string(),
                                     ))
                                     .await;
+                                let _ = self.frontend.on_event(AgentEvent::TurnComplete).await;
+                                continue;
+                            }
+                            // `/context` 兜底路径（范式 P3，与 /clear 同处同性质）。
+                            // 主路径是宿主本地读 ContextWatcher（0ms，RFC §5.4）；
+                            // 这里只服务「宿主把原样文本转发进来」的场景，
+                            // 保证它既不入 history、也不进模型、也不花一次 LLM 往返。
+                            if let Some(arg) = parse_context_command(&text) {
+                                match ContextMode::parse(&arg) {
+                                    Some(mode) => {
+                                        let report = self.build_report();
+                                        let _ = self
+                                            .frontend
+                                            .on_event(AgentEvent::ContextInfo {
+                                                report: Box::new(report),
+                                                mode,
+                                            })
+                                            .await;
+                                    }
+                                    // 未识别子命令：列出用法，不报「未知命令」了事
+                                    None => {
+                                        let _ = self
+                                            .frontend
+                                            .on_event(AgentEvent::TextDelta(format!(
+                                                "\n未识别的 /context 子命令：{}\n用法：{}\n",
+                                                arg,
+                                                ContextMode::usage()
+                                            )))
+                                            .await;
+                                    }
+                                }
                                 let _ = self.frontend.on_event(AgentEvent::TurnComplete).await;
                                 continue;
                             }
@@ -581,15 +695,28 @@ impl Agent {
     /// Shared by user-input turns and async-task-completion reinjection.
     async fn run_agent_loop(&mut self, session_id: &SessionId) {
         let max_tool_calls = self.context_manager.max_tool_calls_per_turn;
-        let max_iterations = 20;
+        let max_iterations = MAX_AGENT_LOOP_ITERATIONS;
         let mut total_tool_calls = 0usize;
+        // 回合进度归零：`/context` 报告的 steps_this_turn / tool_calls_this_turn
+        // 从这里开始计量，run_one_step 内的快照刷新读取它。
+        self.turn_steps = 0;
+        self.turn_tool_calls = 0;
         for iteration in 0..max_iterations {
+            self.turn_steps = iteration;
+            self.turn_tool_calls = total_tool_calls;
             match self.run_one_step(session_id).await {
                 Ok(0) => {
+                    // 快照刷新放在 step 返回处而非 run_one_step 内部：
+                    // 那里 `session` 的 &mut borrow 仍存活（后面还要追加
+                    // assistant/tool 消息），内部调用会撞借用检查；而此处
+                    // history 已含本步全部内容（含校准更新与图片降级），
+                    // 新鲜度反而更好。
+                    self.refresh_context_snapshot();
                     let _ = self.frontend.on_event(AgentEvent::TurnComplete).await;
                     return;
                 }
                 Ok(tool_call_count) => {
+                    self.refresh_context_snapshot();
                     total_tool_calls += tool_call_count;
 
                     // Check against per-turn tool call limit
@@ -659,6 +786,7 @@ impl Agent {
             // Truncation changed history — invalidate calibration
             session.last_known_prompt_tokens = None;
             session.snapshot_message_count = 0;
+            self.compression_count += 1;
 
             tracing::info!(
                 "Compression completed: action={:?}, removed_rounds={}",
@@ -673,6 +801,13 @@ impl Agent {
                 "Context truncated without compression: {} messages removed",
                 truncation_result.messages_removed
             );
+        }
+        // 截断计数（含压缩那一路）：`/context` 报告用它说明本会话已砍过几次历史。
+        // 字段级借用与 `session`（借自 self.sessions）互不冲突，可直接自增。
+        // 这里不调 refresh_context_snapshot()——它要 &mut self，会与仍存活的
+        // session 借用打架；run_agent_loop 在 step 返回处的刷新已覆盖此状态。
+        if truncation_result.messages_removed > 0 {
+            self.truncation_count += 1;
         }
 
         // Build tool schemas. Only sent when the model supports function
@@ -1251,7 +1386,18 @@ impl Agent {
     fn clear_session(&mut self) {
         if let Some(session) = self.sessions.get_mut(&self.default_session_id) {
             session.history.truncate(1);
+            // 校准锚显式归零。注意这**不是**修 bug：truncate 后
+            // `messages.len() < snapshot_message_count`，`estimate_context_tokens`
+            // 的匹配条件本就不成立、已自动退回启发式。这里清零只是让
+            // 「锚与历史不匹配」这个状态不再残留，避免后续改动误以为锚有效。
+            session.last_known_prompt_tokens = None;
+            session.snapshot_message_count = 0;
         }
+        // 回合进度计数归零；快照用「重算」而非「清空」刷新，让随后的
+        // `/context` 显示 rounds=0 / 仅 system prompt 体积，而不是「不可用」（RFC §9-T8）。
+        self.turn_steps = 0;
+        self.turn_tool_calls = 0;
+        self.refresh_context_snapshot();
     }
 
     /// Build a user message, potentially with images if model supports them.
@@ -1627,6 +1773,21 @@ impl Drop for Agent {
 /// For NewSegment: generates a summary from removed messages and replaces the placeholder.
 /// For MergeSegments: merges existing summary segments and replaces the placeholder.
 /// For TruncateOnly: no-op.
+/// 识别 `/context` 命令，返回其参数部分（非该命令返回 `None`）。
+///
+/// 先 `trim()` 再匹配（RFC §9-T6）：现有 `/clear` 用的是裸字符串等值比较，
+/// 尾随空格即漏判——新代码不再复制这个脆弱性，但也不顺带改 `/clear`，
+/// 以免在一个只读功能里引入行为变更。
+/// 前缀匹配带空格分隔符，故 `/contextxyz` 不会被误吞（RFC §11.2-12）。
+fn parse_context_command(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t == "/context" {
+        Some(String::new())
+    } else {
+        t.strip_prefix("/context ").map(|rest| rest.trim().to_string())
+    }
+}
+
 async fn apply_compression_result(
     llm_client: &LlmClient,
     history: &mut [ChatCompletionRequestMessage],
@@ -2167,11 +2328,15 @@ mod tests {
     }
 
     fn agent_with(client: Arc<LlmClient>) -> Agent {
+        agent_with_frontend(client, Arc::new(NoopFrontend))
+    }
+
+    fn agent_with_frontend(client: Arc<LlmClient>, frontend: Arc<dyn Frontend>) -> Agent {
         Agent::new(
             client,
             Arc::new(ToolRegistry::new()),
             Arc::new(SkillRegistry::new(vec![], &[])),
-            Arc::new(NoopFrontend),
+            frontend,
             None,
             None,
             PathBuf::from("."),
@@ -2183,6 +2348,144 @@ mod tests {
             },
             None,
         )
+    }
+
+    /// 把事件原样送进 unbounded channel 的前端，用于断言事件序列。
+    /// （`AgentEvent` 不是 `Clone`，所以传所有权而非快照。）
+    struct ChannelFrontend {
+        tx: mpsc::UnboundedSender<AgentEvent>,
+    }
+
+    #[async_trait]
+    impl Frontend for ChannelFrontend {
+        async fn on_event(&self, event: AgentEvent) -> Result<()> {
+            let _ = self.tx.send(event);
+            Ok(())
+        }
+
+        async fn request_tool_confirmation(&self, _info: &ToolCallInfo) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    /// 给 Agent 装一个事件收集通道，返回 (agent, receiver)。
+    fn agent_recording(client: Arc<LlmClient>) -> (Agent, mpsc::UnboundedReceiver<AgentEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            agent_with_frontend(client, Arc::new(ChannelFrontend { tx })),
+            rx,
+        )
+    }
+
+    /// `/context` 走的是 run() 里的拦截分支，**从不触达 LLM**——所以配一个
+    /// 指向 `127.0.0.1:1` 的不可达 client 就够了，无需 mock HTTP。
+    #[tokio::test]
+    async fn context_command_replies_without_touching_llm() {
+        let (agent, mut rx) = agent_recording(text_llm_client());
+        let (msg_tx, msg_rx) = mpsc::channel::<FrontendMessage>(8);
+        let watcher = agent.context_watcher();
+        let handle = tokio::spawn(async move { agent.run(msg_rx).await });
+
+        msg_tx.send(FrontendMessage::UserInput { text: "/context".into(), attachments: vec![] }).await.unwrap();
+
+        let mut tags: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            match rx.recv().await {
+                Some(AgentEvent::ContextInfo { .. }) => tags.push("context_info".into()),
+                Some(AgentEvent::TurnComplete) => tags.push("turn_complete".into()),
+                Some(AgentEvent::TextDelta(t)) => tags.push(format!("text:{}", t.trim())),
+                Some(AgentEvent::Error(e)) => tags.push(format!("error:{}", e)),
+                Some(_) => tags.push("other".into()),
+                None => break,
+            }
+        }
+        // 契约：只读回执 + 回合结束，没有模型输出、没有网络错误
+        assert_eq!(tags, vec!["context_info", "turn_complete"]);
+
+        // 开局即有快照（RFC §9-T8：`/context` 永不为空）
+        let snap = watcher.snapshot().expect("run() 启动应写好首份快照");
+        assert_eq!(snap.conversation.rounds, 0);
+        assert_eq!(snap.conversation.messages, 1, "只有 system prompt");
+
+        drop(msg_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+
+    /// D7 的核心：连发三条 `/context*` 后，报告里的 `rounds` / `messages`
+    /// 必须纹丝不动——命令既不入 history 也不进模型（否则会留下 user 轮次，
+    /// 或因不可达 client 而冒出 Error 事件）。
+    #[tokio::test]
+    async fn context_command_never_enters_history() {
+        let (agent, mut rx) = agent_recording(text_llm_client());
+        let (msg_tx, msg_rx) = mpsc::channel::<FrontendMessage>(8);
+        let watcher = agent.context_watcher();
+        let handle = tokio::spawn(async move { agent.run(msg_rx).await });
+
+        for cmd in ["/context", "/context detail", "/context json"] {
+            msg_tx
+                .send(FrontendMessage::UserInput { text: cmd.into(), attachments: vec![] })
+                .await
+                .unwrap();
+            // 每条命令应有 ContextInfo + TurnComplete 两个事件
+            let mut got_info = false;
+            for _ in 0..2 {
+                if let Some(ev) = rx.recv().await {
+                    if matches!(ev, AgentEvent::ContextInfo { .. }) {
+                        got_info = true;
+                    }
+                }
+            }
+            assert!(got_info, "{} 未产生 ContextInfo 回执", cmd);
+        }
+
+        let snap = watcher.snapshot().unwrap();
+        assert_eq!(snap.conversation.rounds, 0, "/context 不得留下对话轮次");
+        assert_eq!(snap.conversation.messages, 1, "history 应仍只有 system prompt");
+
+        drop(msg_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+
+    #[tokio::test]
+    async fn clear_then_context_reports_empty_history() {
+        let (agent, mut rx) = agent_recording(text_llm_client());
+        let (msg_tx, msg_rx) = mpsc::channel::<FrontendMessage>(8);
+        let watcher = agent.context_watcher();
+        let handle = tokio::spawn(async move { agent.run(msg_rx).await });
+
+        for cmd in ["/clear", "/context"] {
+            msg_tx
+                .send(FrontendMessage::UserInput { text: cmd.into(), attachments: vec![] })
+                .await
+                .unwrap();
+            // /clear 与 /context 各产两事件
+            for _ in 0..2 {
+                let _ = rx.recv().await;
+            }
+        }
+
+        let snap = watcher.snapshot().unwrap();
+        assert_eq!(snap.conversation.rounds, 0);
+        assert_eq!(snap.conversation.messages, 1);
+        // 快照是「重算」而非「清空」：/clear 后 /context 仍可用（T8）
+        assert!(snap.render(ContextMode::Summary).contains("上下文 ·"));
+
+        drop(msg_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+
+    /// RFC §11.2-12：前缀匹配不能误吞形似命令的输入。
+    #[test]
+    fn parse_context_command_boundaries() {
+        assert_eq!(parse_context_command("/context").as_deref(), Some(""));
+        assert_eq!(parse_context_command("/context ").as_deref(), Some(""));
+        assert_eq!(parse_context_command("  /context  detail ").as_deref(), Some("detail"));
+        assert_eq!(parse_context_command("/context json").as_deref(), Some("json"));
+        // 这些都不是 /context，必须落回技能 trigger / 正常回合
+        assert_eq!(parse_context_command("/contextxyz"), None);
+        assert_eq!(parse_context_command("/context-thing detail"), None);
+        assert_eq!(parse_context_command("看看 /context 怎么用"), None);
+        assert_eq!(parse_context_command("/help"), None);
     }
 
     /// M2: with_schedule appends the discipline section to the system prompt

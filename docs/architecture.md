@@ -792,11 +792,33 @@ TurnComplete → 输入区域恢复可用
 | ---- | ---- |
 | `/exit` | 退出程序 |
 | `/clear` | 清空对话历史 |
+| `/context [summary\|detail\|json]` | 显示当前上下文自省报告（用量、窗口占比、结构分解、Top-N 归因、压缩状态） |
 | `/model <provider/model>` | 切换模型 |
 | `/tools` | 显示已启用的工具列表 |
 | `/skills` | 显示可用技能列表 |
 
 技能定义的 `triggers` 也以斜杠命令触发，由 Agent 处理（注入技能内容后交给 LLM）。
+
+### 命令的三条处理范式
+
+内建命令优先于技能 `triggers`（`/context` 与同名 trigger 冲突时命令胜出）。仓库按「命令要不要改会话状态」分三条链路：
+
+| 范式 | 适用 | 数据从哪来 | 例子 |
+| ---- | ---- | ---------- | ---- |
+| **P1 宿主本地处理** | 只读自省类 | agent crate 交给前端的共享句柄（`Arc<SkillRegistry>`、`ContextWatcher`） | `/model`、`/tools`、`/skills`、`/context`、Bot 的 `/help` `/list` `/schedule` |
+| **P2 发信号即回** | 控制类，不等执行结果 | — | Bot 的 `/stop`、`/cancel` |
+| **P3 Agent 循环内兜底拦截** | 必须改会话状态，或宿主可能把原样文本转发进来 | Agent 内部 | `/exit`、`/clear`、`/context`（兜底） |
+
+**不存在「发给 Agent 然后等回执」的范式**：`message_rx` 只在 `run()` 的顶层 `select!` 读取，`run_turn().await` 期间完全不读，等待回执等于无期限排队（详见 [`robit-rfc-context-command.md`](robit-rfc-context-command.md) §5.4–§5.5）。
+
+### `/context` 自省报告
+
+上下文数据（`session.history`、API 校准锚、`ContextManager` 阈值、模型窗口）只有 Agent 同时握有，因此报告的**唯一产出点是 `robit-agent` 的 `ContextManager::build_report()`**，**唯一渲染实现是 `ContextReport::render()`**，前端只读不调度——避免 TUI/GUI/Bot 三处各写一套算法与文案。
+
+- **口径同源**：报告主数 `usage.prompt_tokens` 直接复用 `estimate_context_tokens()`，与 `maybe_truncate()` 的触发判断是同一个数；分桶之和恒等于 `estimate_messages_tokens()`（残差由 `structure_overhead` 吸收）。
+- **三个分母同时给出**：`context_window`（直觉占比）/ `available_tokens`（输入硬上限）/ `truncation_threshold`（真正的告警线，默认窗口的 70%）。
+- **新鲜度**：Agent 在每步 LLM 调用后（校准更新、图片降级之后）刷新快照，故 `/context` 显示的永远是最近一次真实请求的上下文形态。
+- **估算可信度显式化**：有 API 锚时标注「校准值」，无锚时标注「≈ 估算值（含 1.3× 安全系数）」——启发式数字是**保守上界**而非账单值。
 
 ### 对话历史持久化
 

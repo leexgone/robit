@@ -53,6 +53,15 @@ pub enum WebEvent {
     /// types can safely ignore it; the turn streams via the usual frames.
     ScheduledTaskFired { task_id: String, title: String },
 
+    /// `/context` 只读自省报告。Additive frame：不认识该 `type` 的客户端直接
+    /// 忽略即可。`report` 是 `ContextReport` 的原样 JSON（agent 侧
+    /// `#[non_exhaustive]`，加字段不改本 schema 声明），`mode` 为
+    /// `summary` / `detail` / `json`。宿主也可直接用 `report` 自绘仪表盘。
+    ContextInfo {
+        mode: String,
+        report: serde_json::Value,
+    },
+
     /// A tool call needs user confirmation. The agent task is suspended until
     /// the host calls `WebBridge::resolve_confirm` with this `tool_call_id`.
     ConfirmRequest {
@@ -104,6 +113,10 @@ impl WebEvent {
             AgentEvent::ScheduledTaskFired { task_id, title } => WebEvent::ScheduledTaskFired {
                 task_id: task_id.clone(),
                 title: title.clone(),
+            },
+            AgentEvent::ContextInfo { report, mode } => WebEvent::ContextInfo {
+                mode: mode.as_str().to_string(),
+                report: serde_json::to_value(&**report).unwrap_or(serde_json::Value::Null),
             },
             AgentEvent::TurnComplete => WebEvent::TurnComplete,
             AgentEvent::Error(e) => WebEvent::Error {
@@ -198,6 +211,46 @@ mod tests {
             let e = WebEvent::from_agent(&event);
             assert_eq!(serde_json::to_value(&e).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn context_info_wire_shape() {
+        // Golden value for the wire schema (docs/protocol.md)：报告原样透传，
+        // mode 是稳定的小写标签。
+        //
+        // 本 crate 只依赖 robit-agent（无 async-openai / robit-ai），所以这里
+        // 不自己构造消息：传空切片，元素类型由 `build_report` 签名推断即可。
+        // 宿主在真实链路里拿到的报告由 Agent 产出，不需要手动构造。
+        use robit_agent::context::ContextManager;
+        use robit_agent::{ContextMode, ReportMeta};
+
+        let mgr = ContextManager::new(Some(65536), None);
+        let meta = ReportMeta {
+            session_id: "s1".to_string(),
+            model: "deepseek/deepseek-chat",
+            model_max_output_tokens: Some(8192),
+            steps_this_turn: 0,
+            max_steps: 20,
+            tool_calls_this_turn: 0,
+            compressions_this_session: Some(0),
+            truncations_this_session: Some(0),
+            generated_at: 1_700_000_000_000,
+        };
+        let report = mgr.build_report(&[], None, 0, &meta);
+
+        let e = WebEvent::from_agent(&AgentEvent::ContextInfo {
+            report: Box::new(report),
+            mode: ContextMode::Detail,
+        });
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["type"], "context_info");
+        assert_eq!(v["mode"], "detail");
+        assert_eq!(v["report"]["model"], "deepseek/deepseek-chat");
+        assert_eq!(v["report"]["usage"]["context_window"], 65536);
+        assert_eq!(v["report"]["window_source"], "configured");
+        assert!(v["report"]["top_messages"].is_array());
+        // 字段名全英文 snake_case（RFC D11）
+        assert!(v["report"].get("上下文").is_none());
     }
 
     #[test]

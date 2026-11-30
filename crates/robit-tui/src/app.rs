@@ -4,7 +4,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-use robit_agent::{AgentEvent, FrontendMessage, SkillRegistry, ToolRegistry};
+use robit_agent::{
+    AgentEvent, ContextMode, ContextWatcher, FrontendMessage, SkillRegistry, ToolRegistry,
+};
 
 use crate::input::InputEditor;
 
@@ -95,6 +97,10 @@ pub struct App {
     pub rejected_tool_ids: HashSet<String>,
     /// Rendered-line cache for committed conversation entries.
     pub render_cache: crate::ui::RenderCache,
+    /// 上下文自省快照句柄（Agent 每步写入）。`/context` 与状态栏迷你指示器
+    /// 都从这里读——**不经 message_rx**，所以 Agent 正忙时照样即时响应
+    /// （设计依据见 docs/robit-rfc-context-command.md §5.4 范式 P1）。
+    pub context: ContextWatcher,
 }
 
 impl App {
@@ -103,6 +109,7 @@ impl App {
         image_model: Option<String>,
         tools: &ToolRegistry,
         skills: Arc<SkillRegistry>,
+        context: ContextWatcher,
     ) -> Self {
         let tool_names = tools.tool_names();
         Self {
@@ -125,6 +132,7 @@ impl App {
             skills,
             rejected_tool_ids: HashSet::new(),
             render_cache: crate::ui::RenderCache::default(),
+            context,
         }
     }
 
@@ -198,6 +206,12 @@ impl App {
             }
             // TUI 不运行调度器（RFC §11 决策），此事件不会到达；静默忽略。
             AgentEvent::ScheduledTaskFired { .. } => {}
+            // 兜底路径回执：只有当 `/context` 是被转发进 Agent 时才会到这里
+            // （主路径是下面 handle_slash_command 的本地分支，0ms）。
+            AgentEvent::ContextInfo { report, mode } => {
+                self.conversation
+                    .push(ConversationEntry::SystemNotice(report.render(mode)));
+            }
         }
     }
 
@@ -336,6 +350,35 @@ impl App {
                     }
                     self.conversation
                         .push(ConversationEntry::SystemNotice(msg));
+                }
+            }
+            "/context" => {
+                // 主路径（范式 P1）：本地读 Agent 每步写好的快照，不占用
+                // message 通道、不等当前回合结束——这正是 `/skills` 读
+                // Arc<SkillRegistry> 的同构做法。
+                let arg = parts.get(1).copied().unwrap_or("");
+                let report = self.context.snapshot();
+                match ContextMode::parse(arg) {
+                    None => {
+                        self.conversation.push(ConversationEntry::Error(format!(
+                            "未识别的 /context 子命令：{}\n用法：{}",
+                            arg,
+                            ContextMode::usage()
+                        )));
+                    }
+                    Some(mode) => match report {
+                        None => self.conversation.push(ConversationEntry::SystemNotice(
+                            "上下文信息尚未就绪（发送第一条消息后自动可用）".to_string(),
+                        )),
+                        Some(r) => {
+                            let text = match mode {
+                                ContextMode::Json => r.to_json_string(),
+                                other => r.render(other),
+                            };
+                            self.conversation
+                                .push(ConversationEntry::SystemNotice(text));
+                        }
+                    },
                 }
             }
             _ => {

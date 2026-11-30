@@ -833,6 +833,7 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
 
 可用指令：
 - /clear - 清空当前对话上下文（仅内存中）
+- /context [summary|detail|json] - 查看上下文用量、窗口占比、结构分解与最大消息归因
 - /stop - 停止当前执行
 - /cancel [task_id] - 取消后台任务（无参数取消全部）
 - /new - 创建新会话（旧会话归档）

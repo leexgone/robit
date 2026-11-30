@@ -153,6 +153,10 @@ fn main() -> Result<()> {
         config.app.as_ref().and_then(|a| a.retry.as_ref()),
     ));
 
+    // 上下文自省快照句柄必须在 agent 被 move 进 spawn 之前取走。
+    // Agent 每步写入，App 侧只读（见 robit-rfc-context-command.md §5.4）。
+    let context_watcher = agent.context_watcher();
+
     // Setup terminal
     // 终端初始化失败时，原始 io::Error 只会显示成 “拒绝访问。 (os error 5)”，
     // 看不出是哪一步、也无法对症处理，这里逐个补上下文。
@@ -193,7 +197,13 @@ fn main() -> Result<()> {
             agent.run(message_rx).await;
         });
 
-        let mut app = App::new(model, image_model, &tools, Arc::clone(&skill_registry));
+        let mut app = App::new(
+            model,
+            image_model,
+            &tools,
+            Arc::clone(&skill_registry),
+            context_watcher,
+        );
         app.status.tools_enabled = tools.tool_names().len();
         app.status.tools_total = tools.tool_names().len();
 

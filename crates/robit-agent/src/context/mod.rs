@@ -1,4 +1,19 @@
 //! Context management — output truncation and history window management.
+//!
+//! 模块拆分（RFC `docs/robit-rfc-context-command.md` §10.2）：
+//! - `mod.rs`（本文件）：工具输出截断、token 估算、`ContextManager` 与历史截断/压缩策略
+//! - [`report`]：`/context` 自省报告的数据模型、唯一产出点与唯一渲染实现
+//!
+//! 子项统一在本文件 re-export，外部路径 `robit_agent::context::*` 零变化。
+
+mod report;
+
+pub use report::{
+    format_thousands, ContextBreakdown, ContextLimits, ContextMode, ContextReport,
+    ContextUsage, ContextWarning, ContextWatcher, Calibration, CompressionState,
+    ConversationStats, MessageRoleKind, MessageStat, ReportMeta, SegmentStat, WarnLevel,
+    WindowSource, DOWNGRADED_IMAGE_MARKER, IMAGE_TOKEN_ESTIMATE, TOP_MESSAGE_LIMIT,
+};
 
 use async_openai::types::chat::{
     ChatCompletionRequestMessage, ChatCompletionRequestUserMessage,
@@ -186,7 +201,10 @@ pub fn estimate_messages_tokens_with_margin(
 }
 
 /// Estimate tokens for a single message's content.
-fn estimate_message_content_tokens(msg: &ChatCompletionRequestMessage) -> usize {
+///
+/// `pub(crate)`：`report.rs` 的分桶与 Top-N 归因必须复用同一个单条估算函数，
+/// 否则 `/context` 的分桶之和与 `estimate_messages_tokens` 对不上（恒等式破裂）。
+pub(crate) fn estimate_message_content_tokens(msg: &ChatCompletionRequestMessage) -> usize {
     use async_openai::types::chat::ChatCompletionRequestUserMessageContentPart;
 
     // For user messages with multimodal (array) content, estimate each part
@@ -267,6 +285,9 @@ pub struct ContextManager {
     /// Maximum bytes for a single media download (default 20MB; 0 = unlimited).
     /// Shared by the attachment save-to-disk path and the vision URL fallback.
     pub max_media_bytes: u64,
+    /// `max_tokens` 的来源：配置值还是缺省值。`/context` 必须暴露它——
+    /// 分母不可信时整份占比都无意义（RFC §9-T10）。
+    pub window_source: crate::context::WindowSource,
 }
 
 /// Default media download cap: 20MB.
@@ -275,6 +296,11 @@ pub const DEFAULT_MAX_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
 impl ContextManager {
     pub fn new(context_window: Option<u64>, config: Option<&ContextConfig>) -> Self {
         let max_tokens = context_window.unwrap_or(65536) as usize;
+        let window_source = if context_window.is_some() {
+            crate::context::WindowSource::Configured
+        } else {
+            crate::context::WindowSource::Defaulted
+        };
 
         let (
             max_output_lines,
@@ -333,6 +359,7 @@ impl ContextManager {
             max_merges_per_segment,
             max_image_dimension,
             max_media_bytes,
+            window_source,
         }
     }
 
@@ -677,14 +704,24 @@ impl ContextManager {
         messages: &mut Vec<ChatCompletionRequestMessage>,
         threshold: usize,
     ) -> TruncationResult {
-        // Find round boundaries: a round starts with a User message
+        // Find round boundaries: a round starts with a real User message.
+        //
+        // 摘要段与丢弃提示同样是 `User` 变体（见 `make_summary_placeholder` /
+        // `make_discard_notice`），必须排除——否则它们会被当成「一轮」被 drain
+        // 掉（压缩成果被误删、且下一轮又生成公告，形成反复），
+        // 并让下面的 `round_starts.len()` 报出虚高的「保留轮数」。
+        // `try_new_segment` 早已用同一组 filter（见其 round_starts 构造），
+        // 此处对齐，两条路径的「轮」口径至此一致。
         let mut round_starts: Vec<usize> = Vec::new();
         for (i, msg) in messages.iter().enumerate() {
-            if is_user_message(msg) {
+            if is_user_message(msg) && !is_summary_segment(msg) && !is_discard_notice(msg) {
                 round_starts.push(i);
             }
         }
-        tracing::debug!("Found {} user message round boundaries", round_starts.len());
+        tracing::debug!(
+            "Found {} real round boundaries (summary segments and discard notice excluded)",
+            round_starts.len()
+        );
 
         if round_starts.is_empty() {
             tracing::debug!("No user messages found, no truncation performed");
@@ -872,7 +909,7 @@ pub fn get_merge_level(msg: &ChatCompletionRequestMessage) -> usize {
 }
 
 /// Check if a message is the discard notice.
-fn is_discard_notice(msg: &ChatCompletionRequestMessage) -> bool {
+pub(crate) fn is_discard_notice(msg: &ChatCompletionRequestMessage) -> bool {
     matches!(user_message_name(msg), Some(name) if name == DISCARD_NOTICE_NAME)
 }
 
@@ -948,7 +985,7 @@ fn find_summary_segments(messages: &[ChatCompletionRequestMessage]) -> Vec<Summa
 }
 
 /// Find the position of the discard notice, if any.
-fn find_discard_notice_pos(messages: &[ChatCompletionRequestMessage]) -> Option<usize> {
+pub(crate) fn find_discard_notice_pos(messages: &[ChatCompletionRequestMessage]) -> Option<usize> {
     messages.iter().position(is_discard_notice)
 }
 
@@ -1026,7 +1063,9 @@ pub fn format_removed_messages_as_transcript(
 
 /// Truncate a string to at most `max_chars` characters, adding "..." if truncated.
 /// Respects UTF-8 character boundaries.
-fn truncate_str(s: &str, max_chars: usize) -> String {
+///
+/// `pub(crate)`：`report.rs` 的消息预览共用同一套边界安全截断逻辑。
+pub(crate) fn truncate_str(s: &str, max_chars: usize) -> String {
     if s.len() <= max_chars {
         s.to_string()
     } else {

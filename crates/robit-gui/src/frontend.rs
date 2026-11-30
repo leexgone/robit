@@ -96,6 +96,14 @@ impl Frontend for GuiFrontend {
                 task_id,
                 title,
             },
+            // 兜底路径：GUI 主路径是 `get_context` command 读 ContextWatcher。
+            // 报告透传为 JSON（不重抄 DTO，见 events.rs 注释）。
+            AgentEvent::ContextInfo { report, mode } => UiEvent::ContextInfo {
+                session_id: self.session_id.clone(),
+                mode: mode.as_str().to_string(),
+                report: serde_json::to_value(&*report)
+                    .unwrap_or(serde_json::Value::Null),
+            },
         };
 
         let _ = self.event_tx.send(ui_event).await;
