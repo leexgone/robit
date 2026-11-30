@@ -837,6 +837,10 @@ Bot 宿主不能用 `tokio::signal::ctrl_c()` 一条通道了事：它依赖 Win
 
 **字节通道必须跑在独立 OS 线程上，不能用 `tokio::io::stdin()`**：后者把读派进 runtime 的 blocking 线程池，而阻塞在 `ReadFile` 上的线程无法被 `abort()` 取消。后果极隐蔽——优雅收尾全部跑完、日志打到最后一行、锁也释放了，async main 正常返回，然后 `Runtime::drop` 按文档「waits forever」无限等待，进程就是不退。改用 `std::thread`（detach）后它不是 runtime task，drop 不等它，进程返回时由 OS 终止。可复现判据：`crates/robit-chatbot/examples/shutdown_probe.rs` + `probe_harness.ps1` 的三模式对照（OS 线程 EXITED / 不起监听 EXITED / `--tokio-stdin` HUNG）。
 
+**字节信号必须用 mpsc，不能用 `CancellationToken`**：后者电平触发且永不复位，第一次命中后监听循环下一轮会立刻再命中同一信号，被误判为「第二次请求」而直接强退——优雅收尾走不到。该缺陷只在伪终端字节通道上发作（真实控制台的 `ctrl_c()` 每轮重建 future、等新事件），所以独立 PowerShell 里测不出来。判据：`examples/intr_harness.ps1`（按一次应 exit 0，收尾期间按第二次应 exit 1）。
+
+**来源可诊断**：日志里 `source=ctrl_c_event|stdin_byte|sigterm` 标明命中通道。排查「按了没反应」时先看这一项；也可在目标终端里跑 `cargo run -p robit-chatbot --example intr_probe` 按一次 Ctrl+C 直接看输出。若什么都不打印且进程不退，说明终端宿主没把按键转发进来（如 GUI 把 Ctrl+C 当「复制」），属宿主侧行为。
+
 配套的退出保证（缺一不可，否则仍会退不掉）：
 
 - 出站 HTTP 一律带超时（QQ API 总超时 30s；媒体下载用 `read_timeout` 而非总超时，避免误杀大文件慢速下载）。原因：`handle_message` 在主循环 `select!` 的**臂内部**被 await，卡住即整个循环不再轮询 `shutdown` 分支。

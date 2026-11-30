@@ -42,6 +42,7 @@
 //! 进程正常返回时由 OS 终止。代价是无法主动停止（会一直持有 stdin 读），故本模块
 //! 必须在其它 stdin 消费者之后启动。回归判据见 `examples/shutdown_probe`。
 
+use std::sync::Arc;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -65,13 +66,23 @@ pub struct ShutdownWatch {
     pub shutdown: CancellationToken,
     /// 请求计数（1 = 优雅、≥2 = 已触发强退）。
     pub requests: watch::Receiver<u32>,
+    /// 最近一次请求的来源（诊断用：分清真实控制台 / 伪终端 / SIGTERM）。
+    source: Arc<std::sync::Mutex<Option<ShutdownSource>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl ShutdownWatch {
     /// 停止监听（正常退出路径上调用，避免收尾完成后还吊着一个读 stdin 的任务）。
+    ///
+    /// 注意：这只停 async 侧的等待任务；stdin 字节线程是 detach 的 OS 线程，
+    /// 无法主动停止，但它不阻塞进程退出（见 `spawn_shutdown_watch` 文档）。
     pub fn abort(&self) {
         self.task.abort();
+    }
+
+    /// 最近一次终止请求的来源；尚未收到任何请求时为 `None`。
+    pub fn last_source(&self) -> Option<ShutdownSource> {
+        self.source.lock().ok().and_then(|g| *g)
     }
 }
 
@@ -93,34 +104,49 @@ impl ShutdownWatch {
 pub fn spawn_shutdown_watch(shutdown: CancellationToken) -> ShutdownWatch {
     let (tx, rx) = watch::channel(0u32);
 
-    // 字节通道：OS 线程 → CancellationToken（跨线程安全，不依赖 runtime 存活）。
-    let intr = CancellationToken::new();
-    let intr_signal = intr.clone();
+    // 字节通道：OS 线程 → mpsc（跨线程安全，不依赖 runtime 存活）。
+    //
+    // 这里**不能用 CancellationToken**：它是电平触发且永不复位的，第一次命中后
+    // 会一直 cancelled，于是监听循环的下一轮立刻又命中同一个信号 → 被当成
+    // 「第二次请求」直接强退，优雅收尾根本走不到。（实测：往 stdin 写一个 0x03，
+    // 旧实现打印 "second shutdown request" 并以 code 1 退出。）
+    // mpsc 每个字节事件一条消息，天然一次性语义。
+    let (intr_tx, mut intr_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let _stdin_thread = std::thread::Builder::new()
         .name("robit-stdin-intr".into())
-        .spawn(move || scan_stdin_for_intr(intr_signal));
+        .spawn(move || scan_stdin_for_intr(intr_tx));
     // JoinHandle 刻意丢弃 = detach。留着它也没有意义：阻塞读无法被取消，
     // 而 detach 正是「不阻塞进程退出」的前提。
 
     // 任务里用 clone，原件留给返回值（宿主还要拿 `shutdown` 去挂自己的等待链）。
     let task_shutdown = shutdown.clone();
     let task_rx = rx.clone();
+    let source_slot: Arc<std::sync::Mutex<Option<ShutdownSource>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let task_source = Arc::clone(&source_slot);
     let task = tokio::spawn(async move {
         loop {
-            wait_one_request(intr.clone()).await;
+            let source = wait_one_request(&mut intr_rx).await;
+            if let Ok(mut g) = task_source.lock() {
+                *g = Some(source);
+            }
             let count = *task_rx.borrow() + 1;
             let _ = tx.send(count);
             if count == 1 {
                 tracing::info!(
-                    "Received shutdown request, shutting down gracefully \
-                     (再按一次 Ctrl+C 立即退出)"
+                    "Received shutdown request (source={}), shutting down gracefully \
+                     (再按一次 Ctrl+C 立即退出)",
+                    source.as_str()
                 );
                 task_shutdown.cancel();
             } else {
                 // 强制退出：跳过所有析构（含 tracing 的 non-blocking writer 线程，
                 // 所以这行可能只到 stderr、不进日志文件）。这是刻意取舍——
                 // 走到这里说明优雅路径已经不可信。
-                tracing::warn!("Second shutdown request; exiting immediately");
+                tracing::warn!(
+                    "Second shutdown request (source={}); exiting immediately",
+                    source.as_str()
+                );
                 eprintln!("robit: second shutdown request received, forcing exit");
                 std::process::exit(1);
             }
@@ -129,16 +155,48 @@ pub fn spawn_shutdown_watch(shutdown: CancellationToken) -> ShutdownWatch {
     ShutdownWatch {
         shutdown,
         requests: rx,
+        source: source_slot,
         task,
     }
 }
 
-/// 等待**一次**终止请求（三来源任一命中即返回）。
-async fn wait_one_request(intr: CancellationToken) {
+/// 终止请求的来源。**记进日志**是为了让「Ctrl+C 有没有生效」可诊断：
+/// 真实控制台走 `ctrl_c_event`，内嵌伪终端走 `stdin_byte`，服务化走 `sigterm`。
+/// 用户报「按了没反应」时，看这一项就能立刻分清是通道问题还是别处。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownSource {
+    /// 真实控制台的 console control event（Windows）/ SIGINT（Unix）。
+    CtrlCEvent,
+    /// 伪终端把 Ctrl+C 编码成的字节（ConPTY / xterm.js 等）。
+    StdinByte,
+    /// Unix SIGTERM（systemd / docker stop / kill）。
+    SigTerm,
+}
+
+impl ShutdownSource {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::CtrlCEvent => "ctrl_c_event",
+            Self::StdinByte => "stdin_byte",
+            Self::SigTerm => "sigterm",
+        }
+    }
+}
+
+/// 等待**一次**终止请求，返回命中的来源。
+async fn wait_one_request(
+    intr_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+) -> ShutdownSource {
     tokio::select! {
-        () = wait_ctrl_c_event() => {}
-        () = intr.cancelled() => {}
-        () = wait_sigterm() => {}
+        () = wait_ctrl_c_event() => ShutdownSource::CtrlCEvent,
+        ev = intr_rx.recv() => {
+            match ev {
+                Some(()) => ShutdownSource::StdinByte,
+                // 扫描线程已结束（EOF/读错）：这条通道作废，让另两条接管。
+                None => std::future::pending::<ShutdownSource>().await,
+            }
+        }
+        () = wait_sigterm() => ShutdownSource::SigTerm,
     }
 }
 
@@ -155,7 +213,7 @@ async fn wait_ctrl_c_event() {
 ///
 /// 绝不能用 `tokio::io::stdin()`：那会把读派进 runtime 的 blocking 池，
 /// 阻塞读无法被 abort，Runtime::drop 会无限等待（见 `spawn_shutdown_watch` 文档）。
-fn scan_stdin_for_intr(signal: CancellationToken) {
+fn scan_stdin_for_intr(signal: tokio::sync::mpsc::UnboundedSender<()>) {
     let stdin = std::io::stdin();
     let mut lock = stdin.lock();
     scan_for_intr(&mut lock, &signal);
@@ -164,17 +222,23 @@ fn scan_stdin_for_intr(signal: CancellationToken) {
 /// 从任意字节流里扫中断字节。抽成泛型是为了能脱离真实 stdin 单测——
 /// 这条通道是内嵌终端里 Ctrl+C 唯一走得通的路径，不能只靠人工验证。
 ///
-/// 检出 → `signal.cancel()` 并返回；EOF / 读错 → **直接返回且不置位**
-/// （stdin 被重定向到 NUL 时立刻 EOF，误判会让 bot 启动瞬间自杀）。
-fn scan_for_intr<R: std::io::Read>(reader: &mut R, signal: &CancellationToken) {
+/// 每检出一次中断字节就发一条消息并**继续扫描**（第二次 Ctrl+C 也要能收到）；
+/// EOF / 读错 → 直接返回且**不发消息**（stdin 被重定向到 NUL 时立刻 EOF，
+/// 误判会让 bot 启动瞬间自杀）。
+fn scan_for_intr<R: std::io::Read>(
+    reader: &mut R,
+    signal: &tokio::sync::mpsc::UnboundedSender<()>,
+) {
     let mut buf = [0u8; 64];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => return,
             Ok(n) => {
                 if buf[..n].iter().any(|b| INTR_BYTES.contains(b)) {
-                    signal.cancel();
-                    return;
+                    // 接收端已销毁（进程正在退出）→ 结束扫描。
+                    if signal.send(()).is_err() {
+                        return;
+                    }
                 }
                 // 其它输入对 bot 无意义，忽略并继续等。
             }
@@ -225,19 +289,19 @@ mod tests {
     /// 这条正是 robit-qq 退不掉的根因所在，必须有直接覆盖。
     #[test]
     fn scan_detects_etx_byte_from_stream() {
-        let signal = CancellationToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut cur = std::io::Cursor::new(vec![0x03u8]);
-        scan_for_intr(&mut cur, &signal);
-        assert!(signal.is_cancelled(), "0x03 必须被识别为终止请求");
+        scan_for_intr(&mut cur, &tx);
+        assert_eq!(rx.try_recv(), Ok(()), "0x03 必须被识别为终止请求");
     }
 
     #[test]
     fn scan_detects_sigbreak_byte_and_mixed_input() {
         // Ctrl+\ (0x1c)，以及中断字节混在普通输入里的情况。
-        let signal = CancellationToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut cur = std::io::Cursor::new(vec![b'h', b'i', 0x1c, b'!']);
-        scan_for_intr(&mut cur, &signal);
-        assert!(signal.is_cancelled());
+        scan_for_intr(&mut cur, &tx);
+        assert_eq!(rx.try_recv(), Ok(()));
     }
 
     /// 关键安全边界：stdin 被重定向到 NUL / EOF 时**绝不能**当成 Ctrl+C。
@@ -245,14 +309,74 @@ mod tests {
     /// 同时这也保证 EOF 时扫描线程**立刻结束**，不会滞留。
     #[test]
     fn scan_does_not_fire_on_eof_or_ordinary_input() {
-        let signal = CancellationToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut cur = std::io::Cursor::new(vec![b'p', b's', b'1']);
-        scan_for_intr(&mut cur, &signal);
-        assert!(!signal.is_cancelled(), "普通输入 + EOF 不是终止请求");
+        scan_for_intr(&mut cur, &tx);
+        assert!(rx.try_recv().is_err(), "普通输入 + EOF 不是终止请求");
 
         let mut empty = std::io::Cursor::new(Vec::<u8>::new());
-        scan_for_intr(&mut empty, &signal);
-        assert!(!signal.is_cancelled(), "EOF 不得被误判为 Ctrl+C");
+        scan_for_intr(&mut empty, &tx);
+        assert!(rx.try_recv().is_err(), "EOF 不得被误判为 Ctrl+C");
+    }
+
+    /// **回归守卫（本条最关键）**：一个中断字节 = 恰好一次请求。
+    ///
+    /// 曾用 `CancellationToken` 传信号，而它是电平触发且永不复位的：第一次命中后
+    /// 一直 cancelled，监听循环下一轮立刻又命中 → 被当成「第二次请求」直接
+    /// `process::exit(1)`，**优雅收尾根本走不到**。实测症状：往 stdin 写一个
+    /// 0x03，进程打印 "second shutdown request" 并以 code 1 退出。
+    /// 真实控制台不受影响（`ctrl_c()` 每轮重建 future、等新事件），所以 PS 里
+    /// 测不出来——只有伪终端字节通道会踩到。
+    #[tokio::test]
+    async fn one_intr_byte_yields_exactly_one_request() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cur = std::io::Cursor::new(vec![0x03u8]);
+        scan_for_intr(&mut cur, &tx);
+        drop(tx); // 扫描结束（EOF）
+
+        // 第一次：必须命中字节通道。
+        assert_eq!(wait_one_request(&mut rx).await, ShutdownSource::StdinByte);
+
+        // 第二次：同一个字节不得再次触发（否则会被误判为「再按一次」而强退）。
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(120),
+                wait_one_request(&mut rx)
+            )
+            .await
+            .is_err(),
+            "一个中断字节只能产生一次请求"
+        );
+    }
+
+    /// 两次独立按键必须产生两次事件（第二次强退依赖它）。
+    /// 用逐字节 reader 模拟「分两次 read 到达」——真实按键不可能挤在同一次 read 里。
+    #[test]
+    fn two_separate_presses_yield_two_events() {
+        struct OneByteAtATime {
+            data: Vec<u8>,
+            pos: usize,
+        }
+        impl std::io::Read for OneByteAtATime {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cur = OneByteAtATime {
+            data: vec![0x03u8, b'x', 0x03u8],
+            pos: 0,
+        };
+        scan_for_intr(&mut cur, &tx);
+        assert_eq!(rx.try_recv(), Ok(()), "第一次按键");
+        assert_eq!(rx.try_recv(), Ok(()), "第二次按键");
+        assert!(rx.try_recv().is_err(), "不得凭空多出第三次");
     }
 
     /// 回归守卫：字节通道必须跑在**脱离 runtime 的 OS 线程**上。

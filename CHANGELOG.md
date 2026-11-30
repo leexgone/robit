@@ -37,6 +37,12 @@
   - **可复现证据**：新增 `crates/robit-chatbot/examples/shutdown_probe.rs` + `probe_harness.ps1`（.NET Process 持有 stdin 写端、不写不关）。三模式对照实测：默认（OS 线程）**EXITED 371ms** / `--no-watch` **EXITED 374ms** / `--tokio-stdin`（复现旧写法）**HUNG**。
   - 顺带移除 `cancel_on_shutdown_request`（只覆盖两条通道的半成品 API，易误用）；`scan_for_intr` 改为对 `std::io::Read` 泛型，字节通道测试转为同步、更快也更直接。新增回归守卫 `watch_does_not_leave_runtime_blocking_work`（计时判据，局限已在注释里写明：stdin 恰为 EOF 时抓不到回归，权威判据仍是探针）。
 
+- **字节通道用电平触发的 `CancellationToken` 传信号，导致一次 Ctrl+C 被计成两次、优雅收尾走不到**（同日第二次跟进，由端到端探针抓出）。`CancellationToken` 一旦 cancel 就**永不复位**，监听循环下一轮立刻又命中同一信号 → 判为「第二次请求」直接 `process::exit(1)`。真实控制台不受影响（`ctrl_c()` 每轮重建 future、等新事件），所以**只在伪终端字节通道上发作**——即 DSH / VS Code 内嵌终端那条路径，PS 里测不出来。
+  - 改用 `mpsc::unbounded_channel`：每个中断字节事件一条消息，天然一次性语义；扫描线程检出后**继续扫描**（第二次按键仍要能收到），EOF/读错则结束且不发信号。
+  - 端到端实测（`examples/intr_harness.ps1`，往 stdin 写 `0x03`）：按一次 → `SOURCE=stdin_byte` / `GRACEFUL_DONE` / **exit 0**；收尾停留期间按第二次 → **exit 1** 强退。修复前同样输入是「一个字节 → second shutdown request → exit 1」。
+  - 新增回归测试 `one_intr_byte_yields_exactly_one_request`（直接锁住这个 bug 形状）与 `two_separate_presses_yield_two_events`（逐字节 reader 模拟两次独立按键）。
+- **终止请求来源现在记进日志**（`ShutdownSource`：`ctrl_c_event` / `stdin_byte` / `sigterm`），并新增 `ShutdownWatch::last_source()`。此前「按了 Ctrl+C 没反应」无法分清是通道没命中还是别处卡住；现在日志里 `source=` 一眼可判。配套新增诊断探针 `examples/intr_probe.rs`：在目标终端里跑它按一次 Ctrl+C，即打印命中的通道；**若什么都不打印且进程不退，说明该终端根本没把按键转发进来**（例如 GUI 把 Ctrl+C 当「复制」吞掉），那属终端宿主侧行为，不是本仓库能修的。
+
 - **Bot 关闭时「等在途回合」只脱钩不停止，导致进程退不掉**。`drain_agents` 原实现是 `timeout(grace, async { for t in tasks { t.await } })`——超时一到整个 async block 被 drop，**里面的 `JoinHandle` 跟着被 drop，而 drop JoinHandle 只是脱钩、任务照跑**，日志写着 "abandoning in-flight turns" 却什么都没停。之后 `#[tokio::main]` 丢 Runtime，按 tokio 文档「*blocks until all spawned work has been stopped … this implementation waits forever*」，进程永远退不掉。同时 `AgentHandle { message_tx, task, session_id, .. }` 那个 `..` 字面上把 `turn_cancel` 丢了，压根没有取消手段。
   - 改为**三级升级**：① 关输入 + 等 `SHUTDOWN_GRACE`(15s) 让在途回合自然跑完；② 超时 → 对每个会话 `turn_cancel.cancel()`（复用本次新增的回合取消），再等 `CANCEL_GRACE`(5s)；③ 仍活的 → `JoinHandle::abort()` 硬停。全程用 `is_finished()` 轮询而非「在可被丢弃的 future 里 await」，保证 JoinHandle 始终可 abort。
   - `grace` / `cancel_grace` 提为参数，使升级链路可在测试里用毫秒级窗口真实走一遍（两条新测试合计 0.5s，而非睡满 20s）。
