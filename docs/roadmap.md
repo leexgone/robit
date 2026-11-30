@@ -81,7 +81,11 @@
 - [x] Token 校准计数（API `usage.prompt_tokens` 回填 + 增量估算，零新依赖）
 - [ ] `/model` 指令完善（支持 `provider/model` 和 `model_id` 切换）
 - [ ] `/context` 上下文自省指令（用量 / 窗口占比 / 结构分解 / Top-N 归因 / 压缩状态）——设计见 [`robit-rfc-context-command.md`](robit-rfc-context-command.md)
-- [ ] **`Ctrl+D` / `/stop` 回合取消失效（现网缺陷）**：`FrontendMessage::Cancel` 经 `message_rx` 投递，而该通道只在顶层 `select!` 被读取（`agent.rs:456`），`run_turn().await`（`:576`）期间完全不读——取消信号排在队尾，最长等整个回合（`max_iterations = 20` 步）才被处理。且 Agent 内唯一的 `CancellationToken` 属于 per-async-task（`:150`、`:1103-1144`），流式收集循环（`:743-900`）无中断检查点，即普通流式回合**根本没有可取消的对象**。影响面：TUI `Ctrl+D`（注释已声明 "cancel the in-flight operation"，`robit-tui/src/main.rs:403-408`）、Bot `/stop`（`robit-chatbot/src/manager.rs:638-651`，回"已发送停止信号"但实际不生效）。修法需引入回合级 `CancellationToken` + 流式循环收口点；与 `/context` RFC §5.4/§5.5 讨论的"回合内插队通道"是同一处改动，建议一并设计、分 PR 落地
+- [x] **`Ctrl+D` / `/stop` / GUI 取消失效修复**（2026-11-30，随 `/context` P1 一并落地）：此前三个前端的"停止"全部无效——`FrontendMessage::Cancel` 经 `message_rx` 投递，而该通道只在 `run()` 顶层 `select!` 读取，`run_turn().await` 期间完全不读（`agent.rs:456`/`:576`），取消信号排在队尾，最长等整个回合（`max_iterations = 20` 步）。且 Agent 内没有回合级 `CancellationToken`（唯一 token 属于 per-async-task），流式收集循环也无中断检查点，即普通流式回合**根本没有可取消的对象**。
+  - 修法：新增 `robit_agent::TurnCancel`（`Arc<Mutex<CancellationToken>>` + `active` 标记，取消即装填新 token，可反复使用），走**共享句柄**而非消息通道——与 `ContextWatcher` 同范式。检查点：step 边界 + 逐 chunk（只读标志位后主动 `break`，不对 `stream.next()` 做 select，避免 reqwest SSE 非 cancel-safe 丢帧）。
+  - 取消归档语义：保留已流出正文入 history（界面与模型看到的一致），**丢弃未执行的 tool_calls**（悬空 tool_calls 会让服务商判后续请求非法，会话直接卡死）。
+  - 接线：TUI `Ctrl+D`、GUI 新增停止按钮（`cancel` 命令此前**在 React 里零调用点**，是彻底的死代码）、Bot `/stop`；三处回显改为如实区分"已停止回合"与"当前没有进行中的回合"。
+  - **仍未解决（诚实边界）**：不杀正在执行的同步工具进程。`ToolContext::cancel_token` 无任何工具轮询、`bash` 无 kill 路径，故取消发生在一批工具执行中时该批会跑完才停。进程级工具中断需另做。
 - [ ] 对话历史持久化（保存到 `~/.robit/sessions/`）
 - [ ] 多会话管理完善
 

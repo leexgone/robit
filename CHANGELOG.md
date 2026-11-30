@@ -13,14 +13,26 @@
 - **`/context` 上下文自省指令**（设计见 [`robit-rfc-context-command.md`](docs/robit-rfc-context-command.md)）。回答「上下文用了多少、还能撑多久、谁把它撑爆了」：窗口占比、三个分母（`context_window` / `available_tokens` / `truncation_threshold`）、九桶结构分解、Top-N 最大消息归因、摘要段与压缩状态、剩余可撑轮数。
   - **robit-agent**：`context.rs` 目录化为 `context/`（`mod.rs` + 新 `report.rs`，外部路径 `robit_agent::context::*` 零变化）。新增只读数据模型 `ContextReport` 全族（`#[non_exhaustive]` + `Serialize`）与**全仓库唯一产出点** `ContextManager::build_report()`、**唯一渲染实现** `ContextReport::render()/render_compact()/render_bar()`（中文文案，`json` 模式字段名 snake_case）。三条硬约束入单测：主数复用 `estimate_context_tokens()`（与截断判断同源）、九桶之和恒等 `estimate_messages_tokens()`、校准态与启发态显式区分（后者标注 `≈` 与 1.3× 安全系数）。新增 `ContextWatcher`（`Arc<Mutex<Option<Arc<ContextReport>>>>`，沿用 `TaskRegistry` 的共享快照纪律：临界区不 `.await`），Agent 在开局、每步 LLM 调用后（校准更新与图片降级之后）、截断/压缩落定后、`/clear` 后刷新；宿主经新 builder `Agent::context_watcher()` 取句柄。新增事件 `AgentEvent::ContextInfo { report, mode }`（additive，只读、不写回 history、不占 LLM 往返）。`Agent::build_report()` 公开供兜底路径复用。新增 `MAX_AGENT_LOOP_ITERATIONS` 常量（原 `run_agent_loop` 内裸字面量 20，报告需引用作分母）。会话级新增压缩/截断计数。
   - **robit（TUI）**：`App` 持 `ContextWatcher`，`/context [summary|detail|json]` 走**本地读快照**主路径（范式 P1，与 `/skills` 读 `Arc<SkillRegistry>` 同构）——**不经 `message_rx`，故 Agent 正忙时照样 0ms 响应**；`AgentEvent::ContextInfo` 作为兜底臂。StatusBar 新增常驻占用指示器（`ctx 79.7% 52.3k/65.5k ⚠`），按告警分级着色（绿/默认/黄/红）。
-  - **robit-gui**：`UiEvent::ContextInfo { session_id, mode, report }`，`report` 透传 `serde_json::Value` 而非重抄 DTO——agent 侧加字段不需要 GUI 跟改。React 侧迷你指示器与 `ContextCard` 留待 P1。
+  - **robit-gui**：`UiEvent::ContextInfo { session_id, mode, report }`，`report` 透传 `serde_json::Value` 而非重抄 DTO——agent 侧加字段不需要 GUI 跟改。
   - **robit-chatbot**：`ChatbotFrontend` 新增 `ContextInfo` 臂（先 flush 流式缓冲再作为独立消息发出）。
   - **robit-web**：`WebEvent::ContextInfo { mode, report }` wire 帧 + golden 测试（additive，不认识该 `type` 的客户端自动忽略）。
   - 测试：21 条 report 单测（恒等式、口径同源、轮次定义、图片 live/降级区分、Top-N 排序与字符边界、告警边界、三分母、中文渲染、JSON schema、`ContextWatcher` 读写）+ 4 条 agent 层用例（`/context` 不触达 LLM、连发三条后 `rounds`/`messages` 不变即不入 history、`/clear` 后报告仍可用、`parse_context_command` 边界含 `/contextxyz` 不被误吞）。
-- **`docs/roadmap.md` 体验优化节新增两项**：`/context` 指令条目；以及 **`Ctrl+D` / `/stop` 回合取消失效**的现网缺陷记账——`FrontendMessage::Cancel` 经 `message_rx` 投递而该通道在 `run_turn().await` 期间完全不读，且 Agent 无回合级 `CancellationToken`、流式收集循环无中断检查点，导致取消信号最长要等整个回合（20 步）。本 RFC 不修，独立记账。
+- **`/context` P1：GUI 与 Bot 也走本地读快照主路径**。P0 只有 Agent 兜底拦截，而兜底路径有两个硬缺陷：`route_user_input` / `send_message` 会把命令写成一条 user 档案行（违反 Q5「命令不落库」），且回合忙时要排队到回合结束。
+  - **robit-chatbot**：`AgentHandle` 新增 `context: ContextWatcher` 与 `turn_cancel`（`spawn_session_agent` 返回值随之扩到 5 元组，唯一调用点同步）；Manager 命令拦截链插入 `/context` → 读快照 → `platform_sender` 直接回复。新增 4 条测试：报告渲染到位、**档案行数恒为 0**、无快照回「尚未就绪」、未识别子命令列用法。
+  - **robit-gui**：`AgentHandle` 存 `ContextWatcher`；新增 `get_context(session_id) -> Option<Value>` Tauri command（独立命令，绕开 `send_message` 的无条件落库）。React 侧：新组件 `ContextCard`（进度条、三分母卡片、剩余可撑轮数、八桶结构分解带占比条、Top-5 归因带工具名与 🖼 标记、告警色块，`ContextReport` 类型声明在 `types.ts`，Rust 侧 `#[non_exhaustive]` 加字段不影响前端编译）；`MessageData.context` 为**仅本地注入**字段，绝不入库；`StatusBar` 常驻 `ContextMeter`（分段着色 + hover 明细，无快照时整段省略而非显示 0%）；回合进行中每 2s 拉一次快照，让占比是活的。
+- **依赖收口**：`wiremock` 从 `robit-ai` 内的硬编码 `"0.6"` 提到 `[workspace.dependencies]`——`robit-agent` 的回合取消测试是第二个消费方，再抄一遍版本号会造成漂移。顺带对齐 `docs/roadmap.md` 的「Workspace 依赖统一管理」方向。
 
 ### Fixed
 
+- **回合取消在三个前端全部形同虚设（TUI `Ctrl+D` / GUI 停止 / Bot `/stop`）**。取消此前只有一条路：发 `FrontendMessage::Cancel`。而 `message_rx` 只在 `Agent::run()` 顶层 `select!` 读取、`run_turn().await` 期间完全不读（`agent.rs:456`/`:576`），信号排在队尾，最长等整个回合（`MAX_AGENT_LOOP_ITERATIONS = 20` 步）才被取走；同时 Agent 内唯一的 `CancellationToken` 属于 per-async-task（生图类），流式收集循环（`:743+`）无任何中断检查点——**普通流式回合根本没有可取消的对象**，三处"已停止"回显都是假的。
+  - **robit-agent / 新增 `TurnCancel`**（`src/cancel.rs`）：`Arc<Mutex<CancellationToken>>` + `active` 标记。取消走**共享句柄**而非消息通道（与 `ContextWatcher` 同范式：Agent 写、宿主读，不排队不往返）。`cancel()` 先取消旧 token 再装填新的——顺序至关重要，`CancellationToken` 被 drop 不会自我取消，若直接覆盖，持有旧快照的回合永远读不到（这个错误在写测试时被抓到）；也因此可反复使用、空闲时误按不会把会话永久打死。接线：`Agent::turn_cancel()`。
+  - **检查点**：① step 边界（不再发起下一次 LLM 调用、不再执行下一批工具）；② 逐 chunk（长生成的主要耗时段，一次原子读）。刻意**不对 `stream.next()` 做 `select!`**——reqwest SSE 非严格 cancel-safe，被 select 掉一次可能丢帧，这里只读标志位后主动 `break`。
+  - **取消归档语义**：已流出正文保留入 `history`（否则界面显示的内容与模型下次看到的上下文不一致）；**未执行的 tool_calls 一律丢弃**（assistant 带 tool_calls 而无配对 tool 结果会被服务商判为非法请求，会话从此卡死）；半途流的 `usage` 不可信，校准锚主动作废。
+  - **robit（TUI）**：`Ctrl+D` 改为 `TurnCancel::cancel()` + 仍发 `Cancel` 清后台任务（此前只发后者，等于空操作）。
+  - **robit-gui**：`AgentHandle.cancel_token` 换成 `TurnCancel`——旧字段每会话只创建一次、`cancelled()` 触发一次后 watcher 任务即退出，即**取消在一个会话里只能用一次**；且 `cancel` 命令**在 React 侧零调用点**（UI 没有停止按钮），整条链路是彻底的死代码。现补输入区停止按钮（busy 时替换发送按钮、destructive 配色），命令返回 `bool` 让 UI 能区分「已停止」与「无进行中回合」。
+  - **robit-chatbot**：`/stop` 改走 `TurnCancel`；回显不再无脑承诺"已发送停止信号"，空闲时如实说"当前没有进行中的回合，已请求取消后台任务"。`/help` 条目同步为「中止当前回合（正在执行的那一批工具会跑完）」。
+  - **仍未解决（诚实边界）**：不杀正在执行的同步工具进程。`ToolContext::cancel_token` 无任何工具轮询（`tool/*.rs` 里 `is_cancelled` 零命中）、`bash` 无 kill 路径，故取消落在一批工具执行中时该批会跑完才停。进程级工具中断另做。
+  - 测试：`cancel.rs` 5 条单测（含「空闲取消不污染下一回合」回归——正是旧 bug 形状的守卫）；`agent.rs` 端到端 `cancel_interrupts_turn_at_step_boundary` 用 wiremock SSE + 慢工具，在工具批次执行期间下刀，断言**服务商只被请求 1 次**（不取消则必然发起第 2 轮回填工具结果）且收到取消提示 + `TurnComplete`。
 - **上下文管理 / `legacy_truncate` 轮次口径与渐进压缩路径不一致**：`legacy_truncate` 的 `round_starts` 此前收集**所有** `User` 消息，而摘要段与丢弃提示同样是 `User` 变体（`make_summary_placeholder` / `make_discard_notice` 构造）。后果是 `progressive_compression = false` 时摘要段会被当成「一轮」被 drain 掉（压缩成果被误删，随后又重新生成公告形成反复），且公告里的「保留最近 N 轮」虚高。现对齐 `try_new_segment` 的既有口径，补 `is_summary_segment` / `is_discard_notice` 两个排除条件；`/context` 的 `rounds` 字段自此在两条路径下含义一致。
 - **TUI 状态栏 / `/context` 报告的角色计数**：新增计数时遗漏 `system_messages += 1`，会出现「system 0 条」却同时报告 system prompt 占 258 tokens 的自相矛盾；已补并加断言（各角色计数之和 == 消息总数）锁住回归。
 

@@ -41,3 +41,4 @@ fs2.workspace = true
 tempfile = "3"
 toml.workspace = true
 tokio = { workspace = true, features = ["net"] }
+wiremock.workspace = true

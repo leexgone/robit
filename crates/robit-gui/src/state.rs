@@ -14,8 +14,6 @@ use robit_ai::LlmClient;
 use rusqlite::Connection;
 use tauri::Emitter;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
-
 use crate::db;
 use crate::events::{ConfigInfo, SessionInfo};
 use crate::frontend::GuiFrontend;
@@ -75,8 +73,13 @@ pub struct AgentHandle {
     pub message_tx: mpsc::Sender<FrontendMessage>,
     /// Current status.
     pub status: AgentStatus,
-    /// Cancel token for interrupting a running Agent.
-    pub cancel_token: CancellationToken,
+    /// 回合取消句柄。取代原先的 `CancellationToken` 字段——那个 token 每会话
+    /// 只创建一次、`cancelled()` 触发一次后 watcher 任务即退出，导致**取消
+    /// 在一个会话的生命周期里只能用第二次即失效**。`TurnCancel::cancel()` 会
+    /// 自动装填新 token，可反复使用。
+    pub turn_cancel: robit_agent::TurnCancel,
+    /// 上下文自省快照（`/context` 主路径：前端读它，不经 message 队列）。
+    pub context: robit_agent::ContextWatcher,
 }
 
 /// Application state managed by Tauri.
@@ -326,7 +329,10 @@ impl AppState {
             None => agent,
         };
 
-        let cancel_token = CancellationToken::new();
+        // 宿主侧句柄必须在 agent 被 move 进后台任务之前取走。
+        let turn_cancel = agent.turn_cancel();
+        let context = agent.context_watcher();
+
         let sid = session_id.to_string();
 
         // Spawn the Agent loop in a background task
@@ -567,18 +573,11 @@ impl AppState {
             tracing::info!("Event bridge ended for session {}", sid_clone);
         });
 
-        // Spawn cancel watcher
-        let ct_watcher = cancel_token.clone();
-        let msg_tx = message_tx.clone();
-        tokio::spawn(async move {
-            ct_watcher.cancelled().await;
-            let _ = msg_tx.send(FrontendMessage::Cancel).await;
-        });
-
         Ok(AgentHandle {
             message_tx,
             status: AgentStatus::Ready,
-            cancel_token,
+            turn_cancel,
+            context,
         })
     }
 }

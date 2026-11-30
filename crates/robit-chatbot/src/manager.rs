@@ -58,6 +58,12 @@ pub struct AgentHandle {
     /// Join handle of the Agent loop task. Retained so shutdown can wait for
     /// in-flight turns to finish (see `drain_agents`).
     task: tokio::task::JoinHandle<()>,
+    /// 回合取消句柄（`/stop`）。此前 `/stop` 只是往 `message_rx` 塞一条
+    /// `Cancel` 再回一句"已发送停止信号"——而该通道在回合进行中根本不读，
+    /// 于是回显是假的、停止也没发生。
+    pub turn_cancel: robit_agent::TurnCancel,
+    /// 上下文自省快照（`/context` 主路径：Manager 本地读，不入档案、不等回合）。
+    pub context: robit_agent::ContextWatcher,
 }
 
 /// Bridge from a concrete `PlatformAdapter` to the platform-agnostic
@@ -424,6 +430,14 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             self.handle_stop_command(&chat_id).await;
             return;
         }
+        // /context 必须拦在这里：落到下面就会写进对话档案（Q5 已定不落库）
+        // 并且要等当前回合跑完才被处理。
+        if trimmed_text.eq_ignore_ascii_case("/context")
+            || trimmed_text.to_lowercase().starts_with("/context ")
+        {
+            self.handle_context_command(&chat_id, trimmed_text).await;
+            return;
+        }
         if trimmed_text.eq_ignore_ascii_case("/cancel")
             || trimmed_text.to_lowercase().starts_with("/cancel ")
         {
@@ -634,19 +648,79 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         }
     }
 
-    /// Handle /stop command: stop the current operation.
+    /// Handle /stop command: abort the in-flight turn for real.
+    ///
+    /// 旧实现只发了一条 `FrontendMessage::Cancel` 就回"已发送停止信号"——而
+    /// `message_rx` 在 `run_turn().await` 期间根本不读，于是那句回显是假的、
+    /// 停止也没发生（`Cancel` 真正管的只有 async 后台任务）。现在改走
+    /// `TurnCancel` 共享句柄。
     async fn handle_stop_command(&self, chat_id: &str) {
         let agents = self.agents.lock().await;
         if let Some(handle) = agents.get(chat_id) {
-            // Send Cancel message to Agent
-            if let Err(e) = handle.message_tx.send(robit_agent::event::FrontendMessage::Cancel).await {
+            // ① 中止正在进行的 LLM 回合：停流式、不再进下一步、不再跑下一批工具
+            let had_turn = handle.turn_cancel.cancel();
+            // ② 顺带取消 async 后台任务（生图那类），保留既有语义
+            if let Err(e) = handle.message_tx.send(robit_agent::event::FrontendMessage::Cancel).await
+            {
                 tracing::warn!("Failed to send Cancel to agent: {}", e);
                 let _ = self.platform_sender.send(chat_id, "❌ 停止失败").await;
                 return;
             }
-            let _ = self.platform_sender.send(chat_id, "⏹️ 已发送停止信号").await;
+            // 回显必须诚实：没回合可停的时候不能谎称"已停止"
+            let msg = if had_turn {
+                "⏹️ 已停止当前回合（正在执行的工具会跑完当前一批）"
+            } else {
+                "ℹ️ 当前没有进行中的回合，已请求取消后台任务"
+            };
+            let _ = self.platform_sender.send(chat_id, msg).await;
         } else {
             let _ = self.platform_sender.send(chat_id, "ℹ️ 当前没有活动的会话").await;
+        }
+    }
+
+    /// Handle /context command: 读 Agent 每步写好的上下文快照，Manager 本地回复。
+    ///
+    /// 为什么要拦在 Manager 而不是让它落到 Agent：
+    /// 1. **不入档案**（RFC 拍板 Q5）：走到 `route_user_input` 会把这行文本写成
+    ///    一条 user 消息存进 SQLite，但自省命令不是用户发言；
+    /// 2. **即时**：Agent 正跑长回合时那条队列要等整个回合结束才轮到它，
+    ///    而用户最想知道用量的时刻恰恰是 Agent 正忙的时候。
+    async fn handle_context_command(&self, chat_id: &str, text: &str) {
+        let arg = text.trim().strip_prefix("/context").unwrap_or("").trim();
+        let mode = match robit_agent::ContextMode::parse(arg) {
+            Some(m) => m,
+            None => {
+                let _ = self
+                    .platform_sender
+                    .send(
+                        chat_id,
+                        &format!(
+                            "未识别的 /context 子命令：{}\n用法：{}",
+                            arg,
+                            robit_agent::ContextMode::usage()
+                        ),
+                    )
+                    .await;
+                return;
+            }
+        };
+        // 取快照后再发消息：不要跨 `send().await` 持有 agents 锁
+        let report = {
+            let agents = self.agents.lock().await;
+            agents.get(chat_id).and_then(|h| h.context.snapshot())
+        };
+        let Some(report) = report else {
+            let _ = self
+                .platform_sender
+                .send(chat_id, "ℹ️ 上下文信息尚未就绪（先发一条消息开始对话）")
+                .await;
+            return;
+        };
+        // render() 是 IM 安全纯文本（无表格、无 ANSI）；detail 模式偏长，
+        // 超出平台限制时由既有出站长度守卫分段处理。
+        let rendered = report.render(mode);
+        if let Err(e) = self.platform_sender.send(chat_id, &rendered).await {
+            tracing::warn!("Failed to send context report: chat_id='{}', error={}", chat_id, e);
         }
     }
 
@@ -834,7 +908,7 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
 可用指令：
 - /clear - 清空当前对话上下文（仅内存中）
 - /context [summary|detail|json] - 查看上下文用量、窗口占比、结构分解与最大消息归因
-- /stop - 停止当前执行
+- /stop - 中止当前回合（正在执行的那一批工具会跑完）
 - /cancel [task_id] - 取消后台任务（无参数取消全部）
 - /new - 创建新会话（旧会话归档）
 - /list - 列出所有历史会话
@@ -1022,7 +1096,8 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             }
         };
 
-        let (tx, frontend, task) = self.spawn_session_agent(chat_id, &session_id).await?;
+        let (tx, frontend, task, turn_cancel, context) =
+            self.spawn_session_agent(chat_id, &session_id).await?;
 
         let mut agents = self.agents.lock().await;
         agents.insert(
@@ -1034,6 +1109,8 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
                 busy: frontend.busy.clone(),
                 frontend: frontend.clone(),
                 task,
+                turn_cancel,
+                context,
             },
         );
         Ok((tx, frontend))
@@ -1052,6 +1129,8 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             mpsc::Sender<FrontendMessage>,
             Arc<ChatbotFrontend>,
             tokio::task::JoinHandle<()>,
+            robit_agent::TurnCancel,
+            robit_agent::ContextWatcher,
         ),
         AgentError,
     > {
@@ -1132,6 +1211,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             None => agent,
         };
 
+        // 宿主侧句柄必须在 agent 被 move 进后台任务之前取走。
+        let turn_cancel = agent.turn_cancel();
+        let context = agent.context_watcher();
+
         let sid = session_id.to_string();
         let cid = chat_id.to_string();
         let task = tokio::spawn(async move {
@@ -1139,7 +1222,7 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             tracing::info!("Agent task ended for chat {} (session {})", cid, sid);
         });
 
-        Ok((message_tx, frontend, task))
+        Ok((message_tx, frontend, task, turn_cancel, context))
     }
 
     /// Close every session's input channel and wait (up to `grace`) for the
@@ -1627,6 +1710,8 @@ mod tests {
             busy: frontend.busy.clone(),
             frontend,
             task: tokio::spawn(async {}),
+            turn_cancel: robit_agent::TurnCancel::new(),
+            context: robit_agent::ContextWatcher::new(),
         }
     }
 
@@ -1716,6 +1801,127 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[tokio::test]
+    async fn context_command_reads_watcher_and_does_not_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = make_manager(dir.path().to_path_buf(), offline_config());
+
+        let handle = make_handle(&manager, "s-ctx");
+        let watcher = handle.context.clone();
+        let tc = handle.turn_cancel.clone();
+        // 喂一份真实报告（空历史即可，重点是渲染链路通不通）
+        let mgr = robit_agent::context::ContextManager::new(Some(65536), None);
+        watcher.update(mgr.build_report(
+            &[],
+            None,
+            0,
+            &robit_agent::ReportMeta {
+                session_id: "s-ctx".into(),
+                model: "deepseek/deepseek-chat",
+                model_max_output_tokens: None,
+                steps_this_turn: 0,
+                max_steps: 20,
+                tool_calls_this_turn: 0,
+                compressions_this_session: Some(0),
+                truncations_this_session: Some(0),
+                generated_at: 1_700_000_000_000,
+            },
+        ));
+        manager
+            .agents
+            .lock()
+            .await
+            .insert("group:9".to_string(), handle);
+
+        manager.handle_context_command("group:9", "/context").await;
+        let sent = manager.platform.sent();
+        let report = sent.iter().find(|(_, t)| t.contains("上下文 ·")).expect("应回复报告");
+        assert!(report.1.contains("65,536"), "窗口分母必须在场：{}", report.1);
+        assert!(report.1.contains("提示：/context detail"));
+        // 中文渲染（RFC D11）
+        assert!(report.1.contains("对话  0 轮"));
+
+        // **核心契约（Q5）**：命令绝不能进对话档案
+        let db = manager.db.lock().await;
+        let rows = robit_agent::storage::load_chat_messages(&db, "s-ctx").unwrap();
+        assert!(rows.is_empty(), "/context 不该产生档案行，实际 {} 条", rows.len());
+        drop(db);
+
+        // detail 模式带分桶明细与自洽核对行。
+        // 注意不能筛「分解」二字——summary 结尾的提示语「/context detail 看完整分解」
+        // 也含它，会误命中第一条回复。
+        manager.handle_context_command("group:9", "/context detail").await;
+        let detail = manager
+            .platform
+            .sent()
+            .into_iter()
+            .find(|(_, t)| t.contains("── 合计"))
+            .expect("detail 应包含合计行");
+        assert!(detail.1.contains("✓ 自洽"));
+        assert!(detail.1.contains("限制  单次输出"));
+
+        // 未识别子命令 → 列用法，不静默降级成 summary
+        manager.handle_context_command("group:9", "/context compact").await;
+        assert!(manager
+            .platform
+            .sent()
+            .iter()
+            .any(|(_, t)| t.contains("未识别的 /context 子命令")));
+
+        // /stop 在空闲时必须如实说"没有进行中的回合"，不能谎称已停止
+        assert!(!tc.is_active());
+        manager.handle_stop_command("group:9").await;
+        assert!(manager
+            .platform
+            .sent()
+            .iter()
+            .any(|(_, t)| t.contains("当前没有进行中的回合")));
+    }
+
+    #[tokio::test]
+    async fn context_command_without_snapshot_reports_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = make_manager(dir.path().to_path_buf(), offline_config());
+        let handle = make_handle(&manager, "s-empty");
+        manager
+            .agents
+            .lock()
+            .await
+            .insert("group:10".to_string(), handle);
+
+        manager.handle_context_command("group:10", "/context").await;
+        assert!(manager
+            .platform
+            .sent()
+            .iter()
+            .any(|(_, t)| t.contains("尚未就绪")));
+    }
+
+    #[tokio::test]
+    async fn stop_command_aborts_active_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = make_manager(dir.path().to_path_buf(), offline_config());
+        let handle = make_handle(&manager, "s-stop");
+        let tc = handle.turn_cancel.clone();
+        manager
+            .agents
+            .lock()
+            .await
+            .insert("group:11".to_string(), handle);
+
+        // 模拟一个进行中的回合
+        let turn = tc.begin();
+        assert!(tc.is_active());
+        manager.handle_stop_command("group:11").await;
+        assert!(turn.is_cancelled(), "/stop 必须真的取消进行中的回合 token");
+        assert!(!tc.is_active());
+        assert!(manager
+            .platform
+            .sent()
+            .iter()
+            .any(|(_, t)| t.contains("已停止当前回合")));
     }
 
     #[tokio::test]
@@ -1861,6 +2067,8 @@ mod tests {
                 busy: frontend.busy.clone(),
                 frontend,
                 task,
+                turn_cancel: robit_agent::TurnCancel::new(),
+                context: robit_agent::ContextWatcher::new(),
             },
         );
 
@@ -1898,6 +2106,8 @@ mod tests {
                 busy: frontend.busy.clone(),
                 frontend,
                 task: tokio::spawn(async {}),
+                turn_cancel: robit_agent::TurnCancel::new(),
+                context: robit_agent::ContextWatcher::new(),
             },
         );
 

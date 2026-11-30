@@ -5,7 +5,7 @@ import { SessionSidebar } from "@/components/SessionSidebar";
 import { ChatPanel } from "@/components/ChatPanel";
 import { SchedulePanel } from "@/components/SchedulePanel";
 import { useStore } from "@/lib/store";
-import { listSessions, getConfig, getMessages } from "@/lib/commands";
+import { listSessions, getConfig, getMessages, getContext } from "@/lib/commands";
 import type { UiEvent, MessageData, ToolCallInfo } from "@/lib/types";
 
 function App() {
@@ -21,6 +21,28 @@ function App() {
   const setMessages = useStore((s) => s.setMessages);
   const schedulePanelOpen = useStore((s) => s.schedulePanelOpen);
   const toggleSchedulePanel = useStore((s) => s.toggleSchedulePanel);
+  const setContext = useStore((s) => s.setContext);
+
+  // 拉一次上下文快照到 store（状态栏常驻指示器的数据源）。
+  // 静默失败：会话可能已被删除，指示器留着上一次的数即可。
+  const refreshContext = (sessionId: string) => {
+    getContext(sessionId)
+      .then((r) => r && setContext(sessionId, r))
+      .catch(() => {});
+  };
+
+  const agentStatus = useStore((s) => s.agentStatus);
+  const activeSessionId = useStore((s) => s.activeSessionId);
+
+  // 回合进行中定期刷新：Agent 每个 step 结束都会更新快照，这样长回合里
+  // 状态栏的占比是活的，而不是停在回合开始前的旧值。2s 足够——它只是一次
+  // 互斥锁读 + 小对象序列化。
+  useEffect(() => {
+    if (!activeSessionId || agentStatus[activeSessionId] !== "running") return;
+    refreshContext(activeSessionId);
+    const t = setInterval(() => refreshContext(activeSessionId), 2000);
+    return () => clearInterval(t);
+  }, [activeSessionId, agentStatus]);
 
   // Initialize app data
   useEffect(() => {
@@ -109,6 +131,10 @@ function App() {
         case "TurnComplete":
           commitStreaming(sid);
           setAgentStatus(sid, "ready");
+          // 回合结束拿一份最终快照（比 2s 轮询更准）
+          getContext(sid)
+            .then((r) => r && setContext(sid, r))
+            .catch(() => {});
           break;
 
         case "Error":
@@ -133,6 +159,22 @@ function App() {
           updateSessionTitle(payload.session_id, payload.title);
           break;
 
+        case "ContextInfo": {
+          // Agent 侧兜底拦截的回执（宿主原样转发 /context 时才会走到这里）。
+          // 同时刷新 store，让状态栏与卡片数据一致。
+          setContext(sid, payload.report);
+          const cardMsg: MessageData = {
+            id: Date.now(),
+            role: "system",
+            content: "",
+            context: payload.report,
+            created_at: new Date().toISOString(),
+          };
+          const ctxMsgs = useStore.getState().messages[sid] || [];
+          setMessages(sid, [...ctxMsgs, cardMsg]);
+          break;
+        }
+
         case "ScheduledTaskFired": {
           // Show a notice, then refresh from the DB so the archived
           // scheduler-origin user row (source="scheduler") becomes visible;
@@ -156,7 +198,7 @@ function App() {
     return () => {
       unlisten.then((fn) => fn());
     };
-  }, [appendStreaming, appendThinking, commitStreaming, setAgentStatus, addToolCard, updateToolCard, updateSessionTitle, setMessages]);
+  }, [appendStreaming, appendThinking, commitStreaming, setAgentStatus, addToolCard, updateToolCard, updateSessionTitle, setMessages, setContext]);
 
   return (
     <div className="h-dvh w-screen min-h-0 min-w-0 overflow-hidden flex flex-col bg-background text-foreground">

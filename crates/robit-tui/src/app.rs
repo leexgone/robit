@@ -101,6 +101,10 @@ pub struct App {
     /// 都从这里读——**不经 message_rx**，所以 Agent 正忙时照样即时响应
     /// （设计依据见 docs/robit-rfc-context-command.md §5.4 范式 P1）。
     pub context: ContextWatcher,
+    /// 回合取消句柄。`Ctrl+D` 走它而非 `FrontendMessage::Cancel`：
+    /// 后者在 `run_turn().await` 期间根本不读，取消信号要排到整个回合结束，
+    /// 且它真正管的只有 async 后台任务——`Ctrl+D` 此前对普通回合是空操作。
+    pub turn_cancel: robit_agent::TurnCancel,
 }
 
 impl App {
@@ -110,6 +114,7 @@ impl App {
         tools: &ToolRegistry,
         skills: Arc<SkillRegistry>,
         context: ContextWatcher,
+        turn_cancel: robit_agent::TurnCancel,
     ) -> Self {
         let tool_names = tools.tool_names();
         Self {
@@ -133,6 +138,7 @@ impl App {
             rejected_tool_ids: HashSet::new(),
             render_cache: crate::ui::RenderCache::default(),
             context,
+            turn_cancel,
         }
     }
 

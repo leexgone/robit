@@ -156,6 +156,7 @@ fn main() -> Result<()> {
     // 上下文自省快照句柄必须在 agent 被 move 进 spawn 之前取走。
     // Agent 每步写入，App 侧只读（见 robit-rfc-context-command.md §5.4）。
     let context_watcher = agent.context_watcher();
+    let turn_cancel = agent.turn_cancel();
 
     // Setup terminal
     // 终端初始化失败时，原始 io::Error 只会显示成 “拒绝访问。 (os error 5)”，
@@ -203,6 +204,7 @@ fn main() -> Result<()> {
             &tools,
             Arc::clone(&skill_registry),
             context_watcher,
+            turn_cancel,
         );
         app.status.tools_enabled = tools.tool_names().len();
         app.status.tools_total = tools.tool_names().len();
@@ -414,6 +416,12 @@ async fn handle_crossterm_event(
                     // always consumed (even when idle) so `d` never leaks
                     // into the input box.
                     if app.is_agent_busy {
+                        // ① 真·中止回合：走共享句柄，不经 message_rx——后者在
+                        //    run_turn().await 期间完全不读，此前这条 Cancel 会
+                        //    一路排到整个回合（最多 20 步）结束才被取走，
+                        //    注释里的 "cancel the in-flight operation" 从未成立。
+                        let _ = app.turn_cancel.cancel();
+                        // ② 同时取消 async 后台任务（生图那类），保留既有语义
                         let _ = message_tx.send(FrontendMessage::Cancel).await;
                     }
                 }

@@ -22,7 +22,7 @@
 | D9 | 进度条主口径（Q3） | **`usage.prompt_tokens`**（= `estimate_context_tokens()` 返回值，与截断逻辑同源）；与分桶之和的差值显式渲染为"快照后新增 ≈N"，不静默调和 | 报告第一职责是复刻截断视角，不是会计平衡 |
 | D10 | `legacy_truncate` 轮次口径 bug（Q4） | **随本 RFC 一起修**：`round_starts` 加 `is_summary_segment` / `is_discard_notice` 排除 + 回归测试 | 一行 filter；不修则 `/context` 报告的轮次数与实际砍历史行为对不上 |
 | D11 | 渲染语言（Q6） | `render_text()` / `render_compact()` **中文为主**（对齐 Bot/IM 现状）；`/context json` 字段名全英文 snake_case | TUI 既有英文 notice 属仓库双语现状，不因此改动 |
-| D12 | Ctrl+D / `/stop` 回合取消失效 | **本 RFC 不修**，已记入 [`docs/roadmap.md`](roadmap.md) 体验优化节 backlog | 属行为变更，与本只读自省 PR 分开 |
+| D12 | Ctrl+D / `/stop` 回合取消失效 | ~~本 RFC 不修，记 backlog~~ → **已提升实现**（2026-11-30 同日第二批，见 §10.6）：根因与本文 §5.1 同源，修法是同一套共享句柄范式 | 三个前端全中，GUI 那条更是「token 只能用一次 + React 零调用点」的死代码 |
 
 ---
 
@@ -649,7 +649,46 @@ Top 占用  #41 tool grep       6,120  14.5%  crates/robit-agent/src → "fn may
 
 新增的 `render_review` 测试标 `#[ignore]`，用 `cargo test -p robit-agent render_review -- --ignored --nocapture` 可打印真实版式供人工检视。
 
-**P1 待办**（本 P0 未做，行为已可用但有缺陷）：Bot 侧 `/context` 目前只走 Agent 兜底路径——会在档案里留一条 user 行（违反 Q5「命令不落库」原则），且当前回合忙时要排队。修法是 Manager 拦截链插一条 + per-chat 存 `ContextWatcher`，与 `/help` `/list` 同级。GUI 的 `get_context` command、StatusBar 迷你表、`ContextCard` 同样在 P1。
+**P1 已全部完成**（2026-11-30 同日第二批，见 §10.5）：Bot 侧 Manager 拦截 + per-chat watcher（真正落实 Q5 不落库）、GUI `get_context` 命令 + StatusBar 迷你表 + ContextCard + 停止按钮。**Ctrl+D 回合取消缺陷也已一并修掉**（原计划只做 backlog，后改口径随本轮实现，见 §10.6）。
+
+### 10.5 P1 实施记录（同日第二批）
+
+P0 的 `/context` 只有 Agent 兜底拦截，兜底路径带着两个硬缺陷，正是 Q5 与 §5.4 要避免的：
+
+1. **落库**：Bot 走 `route_user_input` 会把 `/context` 写成一条 user 档案行；GUI 走 `send_message` 同样无条件落库（[commands.rs:152-158](crates/robit-gui/src/commands.rs#L152-L158)）。
+2. **排队**：兜底路径要等当前回合跑完才被处理。
+
+落地：
+
+| 前端 | 改动 |
+|---|---|
+| chatbot | `AgentHandle` 加 `context: ContextWatcher` + `turn_cancel`（`spawn_session_agent` 返回值扩到 5 元组）；Manager 拦截链插 `/context` → 读快照 → `platform_sender` 直接回复。测试断言**档案行数恒为 0** |
+| GUI 后端 | `AgentHandle` 存 `ContextWatcher`；新增 `get_context(session_id) -> Option<Value>` 独立命令（绕开 `send_message` 的落库） |
+| GUI 前端 | `ContextCard` 组件（进度条 / 三分母卡片 / 可撑轮数 / 八桶占比条 / Top-5 归因 / 告警色块）；`MessageData.context` 仅本地注入；`StatusBar` 常驻 `ContextMeter`（无快照时整段省略而非显示 0%）；回合进行中每 2s 拉快照 |
+
+**注意 GUI 输入框在 busy 时是 `disabled` 的**，所以"忙时查上下文"在 GUI 里由状态栏常驻指示器承担，`/context` 命令路径服务的是空闲时的明细查看。这与 TUI（busy 时仍可输入、0ms 响应）不同，是既有 GUI 交互约定，本轮不改动。
+
+### 10.6 顺带修掉的回合取消缺陷（原为 backlog，已提升实现）
+
+调研本文档 §5.5 时查实的"取消信号同样排队"缺陷，经确认**三个前端全中**，且比预想更严重：
+
+| 前端 | 实况 |
+|---|---|
+| TUI | `Ctrl+D` 发 `Cancel` → 只取消 async 后台任务，且排队；注释却写 "cancel the in-flight operation" |
+| GUI | `AgentHandle.cancel_token` 每会话只创建一次、`cancelled()` 触发一次后 watcher 任务即退出 → **取消只能用一次**；且 `cancel` 命令在 React 侧**零调用点**（没有停止按钮），整条链路是死代码 |
+| Bot | `/stop` 发 `Cancel` 后无条件回"已发送停止信号"，回显是假的 |
+
+根因与本文 §5.1 完全同源：`message_rx` 在 `run_turn().await` 期间不读。修法沿用本文已经确立的范式 P1——**共享句柄**：新增 `robit_agent::TurnCancel`（`Arc<Mutex<CancellationToken>>` + `active` 标记），Agent 在 step 边界与逐 chunk 两处检查点轮询。
+
+两个关键取舍：
+
+- **不对 `stream.next()` 做 `select!`**：reqwest SSE 非严格 cancel-safe，被 select 掉一次可能丢帧丢正文。只读标志位后主动 `break`。
+- **取消后丢弃未执行的 tool_calls、保留已流出正文**：assistant 带 tool_calls 而无配对 tool 结果会被服务商判非法请求，会话从此卡死——这条比"保留完整信息"优先级高。
+
+`cancel()` 的实现顺序也差点踩坑：写成 `*guard = CancellationToken::new()` 直接覆盖，而 `CancellationToken` 被 drop **不会自我取消**，持有旧快照的回合永远读不到——整个机制会退化成本来要修的那个空操作。**必须先 `guard.cancel()` 再换新 token**，这条已写成回归测试（`cancel_when_idle_does_not_poison_next_turn` + `cancel_aborts_the_held_snapshot`）。
+
+诚实边界：**不杀正在执行的同步工具进程**（`tool/*.rs` 无一处轮询 `cancel_token`、`bash` 无 kill 路径），取消落在一批工具执行中时该批会跑完才停。进程级工具中断另做。
+
 
 ### 10.1 P0 · agent 内核 + TUI（一个 PR，可独立发布）
 

@@ -93,5 +93,11 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 unicode-width = "0.2"
 pulldown-cmark = "0.13"
 
+# 测试专用（dev-dependencies）
+# SSE 流式 mock：robit-ai 用它验流解析，robit-agent 用它验回合取消真的中断了
+# LLM 调用。原先只在 robit-ai 里硬编码 "0.6"，第二个成员要用就得再抄一遍
+# 版本号——提到 workspace 统一，顺手对齐 CLAUDE.md 的依赖收口方向。
+wiremock = "0.6"
+
 # CLI
 clap = { version = "4.6", features = ["derive"] }

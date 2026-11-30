@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod bootstrap;
+pub mod cancel;
 pub mod context;
 pub mod datetime;
 pub mod error;
@@ -27,6 +28,7 @@ pub use bootstrap::{
     filter_skills_by_config, load_all_skills, load_all_skills_with, log_skill_errors,
     BootstrapOptions, BootstrapResult,
 };
+pub use cancel::TurnCancel;
 pub use context::{
     ContextMode, ContextReport, ContextWatcher, ReportMeta, WarnLevel, WindowSource,
 };

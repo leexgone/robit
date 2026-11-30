@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+use crate::cancel::TurnCancel;
 use crate::context::{
     ContextManager, ContextMode, ContextReport, ContextWatcher, ReportMeta, TruncationAction,
     TruncationResult,
@@ -158,6 +159,14 @@ pub struct Agent {
     compression_count: usize,
     /// 本会话累计截断/丢弃次数（含不需压缩的 discard）。
     truncation_count: usize,
+    /// 回合取消句柄（`Ctrl+D` / GUI cancel / Bot `/stop`）。
+    /// 走共享句柄而非 `message_rx`：后者在 `run_turn().await` 期间完全不读，
+    /// 取消信号会排队到整个回合结束——旧实现因此形同虚设。
+    /// 见 `crates/robit-agent/src/cancel.rs` 模块头。
+    turn_cancel: TurnCancel,
+    /// `run_agent_loop` 开始时抓取的**本回合** token 快照。
+    /// 回合内所有检查点读它，而不是每次去 `turn_cancel.current()`。
+    turn_token: CancellationToken,
 }
 
 /// Bookkeeping for one in-flight async task.
@@ -246,6 +255,8 @@ impl Agent {
             turn_tool_calls: 0,
             compression_count: 0,
             truncation_count: 0,
+            turn_cancel: TurnCancel::new(),
+            turn_token: CancellationToken::new(),
         }
     }
 
@@ -389,7 +400,20 @@ impl Agent {
             turn_tool_calls: 0,
             compression_count: 0,
             truncation_count: 0,
+            turn_cancel: TurnCancel::new(),
+            turn_token: CancellationToken::new(),
         }
+    }
+
+    /// 取回合取消句柄。宿主应在构造 Agent 后立刻取走并存进自己的会话记录，
+    /// 「停止」类交互（TUI `Ctrl+D`、GUI cancel、Bot `/stop`）直接调
+    /// [`TurnCancel::cancel`]，**不要**再走 `FrontendMessage::Cancel`——
+    /// 那条路在回合进行中必然排队（见 `crate::cancel` 模块头）。
+    ///
+    /// 返回值可廉价 clone，且 `cancel()` 会装填新 token，因此空闲时误按
+    /// 不会把会话永久打死。
+    pub fn turn_cancel(&self) -> TurnCancel {
+        self.turn_cancel.clone()
     }
 
     /// 取上下文自省快照句柄（`/context`）。宿主应在构造 Agent 后立刻取走：
@@ -691,9 +715,22 @@ impl Agent {
     }
 
     /// Run the agentic loop: call LLM, execute tools, repeat until the LLM
-    /// produces a final response (no tool calls) or a safety limit is hit.
+    /// produces a final answer (no tool calls) or a safety limit is hit.
     /// Shared by user-input turns and async-task-completion reinjection.
+    ///
+    /// 薄封装：只负责「抓本回合 token」与「收尾清 active 标记」。回合内所有
+    /// 检查点都用这份快照而非重新 `current()`——否则 `cancel()` 装填的新 token
+    /// 会让已取消的回合误以为自己重获清白。拆成 wrapper 是因为内层有多个 `return`，
+    /// 逐一补 `end()` 迟早会漏。
     async fn run_agent_loop(&mut self, session_id: &SessionId) {
+        self.turn_token = self.turn_cancel.begin();
+        self.run_agent_loop_inner(session_id).await;
+        // 无论正常结束、触顶还是被取消，都必须清掉 active 标记，
+        // 否则宿主下一次 cancel() 会误报「已取消一个并不存在的回合」。
+        self.turn_cancel.end();
+    }
+
+    async fn run_agent_loop_inner(&mut self, session_id: &SessionId) {
         let max_tool_calls = self.context_manager.max_tool_calls_per_turn;
         let max_iterations = MAX_AGENT_LOOP_ITERATIONS;
         let mut total_tool_calls = 0usize;
@@ -704,6 +741,26 @@ impl Agent {
         for iteration in 0..max_iterations {
             self.turn_steps = iteration;
             self.turn_tool_calls = total_tool_calls;
+
+            // 取消检查点 ①：step 边界。已流出的正文在 run_one_step 里就地归档，
+            // 这里只负责「不再发起下一次 LLM 调用、不再执行下一批工具」。
+            if self.turn_token.is_cancelled() {
+                tracing::info!(
+                    "Turn cancelled at step boundary after {} iteration(s), {} tool call(s)",
+                    iteration,
+                    total_tool_calls
+                );
+                let _ = self
+                    .frontend
+                    .on_event(AgentEvent::TextDelta(
+                        "\n\n[⏹ 已取消本回合，未继续调用工具]\n".to_string(),
+                    ))
+                    .await;
+                self.refresh_context_snapshot();
+                let _ = self.frontend.on_event(AgentEvent::TurnComplete).await;
+                return;
+            }
+
             match self.run_one_step(session_id).await {
                 Ok(0) => {
                     // 快照刷新放在 step 返回处而非 run_one_step 内部：
@@ -873,6 +930,8 @@ impl Agent {
         // Whether any thinking/text delta reached the frontend during this
         // call; once true, retrying is disabled (would duplicate output).
         let mut emitted_delta = false;
+        // 流式途中被取消：跳出重试环，走归档分支（保留正文、丢弃 tool_calls）。
+        let mut cancelled = false;
 
         let mut attempt = 0u32;
         loop {
@@ -926,6 +985,15 @@ impl Agent {
             // timeout so a silent stream errors out instead of hanging.
             let mut failure: Option<LlmError> = None;
             loop {
+                // 取消检查点 ②：逐 chunk。长生成的主要耗时就在这一段，
+                // 一次原子读的成本可忽略。不放进 `tokio::select!` 里等
+                // `cancelled()`——`stream.next()` 对 reqwest SSE 不是严格
+                // cancel-safe，被 select 掉一次可能丢帧；这里只是**读标志位后
+                // 主动 break**，不涉及丢弃正在 await 的 future。
+                if self.turn_token.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
                 let next = tokio::time::timeout(idle_timeout, stream.next()).await;
                 let chunk_result = match next {
                     Ok(Some(r)) => r,
@@ -1031,6 +1099,50 @@ impl Agent {
                 return Err(AgentError::LlmError(e));
             }
             break; // collection succeeded
+        }
+
+        if cancelled {
+            // 取消语义（两条都必须守住，否则下一轮请求直接 400）：
+            // 1. **已流给用户的正文保留入 history**——界面显示的内容与模型
+            //    下次看到的上下文必须一致，不然用户会看到一段"凭空消失"的回答。
+            // 2. **未执行的 tool_calls 一律丢弃**——assistant 消息带着 tool_calls
+            //    而没有配对的 tool 结果，服务商按 OpenAI 协议判为非法请求，
+            //    整个会话从此卡死。半途攒下的调用既然没执行，就只能不留痕。
+            let partial = full_text.trim().to_string();
+            if let Some(session) = self.sessions.get_mut(session_id) {
+                if !partial.is_empty() {
+                    session.history.push(ChatCompletionRequestMessage::Assistant(
+                        ChatCompletionRequestAssistantMessage {
+                            content: Some(partial.clone().into()),
+                            name: None,
+                            tool_calls: None,
+                            refusal: None,
+                            audio: None,
+                            #[allow(deprecated)]
+                            function_call: None,
+                        },
+                    ));
+                }
+                // 半途流的 usage 不可信（含 prompt_tokens 的 tail 帧多半没收到），
+                // 校准锚主动作废，让下一次估算退回启发式而非拿错基线。
+                session.last_known_prompt_tokens = None;
+                session.snapshot_message_count = 0;
+            }
+            tracing::info!(
+                "Turn cancelled mid-stream: {} chunks received, {} chars of text kept, {} pending tool call(s) dropped",
+                chunk_count,
+                partial.chars().count(),
+                tool_call_chunks.len()
+            );
+            let _ = self
+                .frontend
+                .on_event(AgentEvent::TextDelta(
+                    "\n\n[⏹ 已取消本回合]\n".to_string(),
+                ))
+                .await;
+            // 返回 0 = 本回合结束，交回 run_agent_loop_inner 的 Ok(0) 分支
+            // 去刷快照 + 发 TurnComplete，这里不重复做。
+            return Ok(0);
         }
 
         tracing::debug!("Stream collection complete: {} chunks, {} chars of text", chunk_count, full_text.len());
@@ -2486,6 +2598,174 @@ mod tests {
         assert_eq!(parse_context_command("/context-thing detail"), None);
         assert_eq!(parse_context_command("看看 /context 怎么用"), None);
         assert_eq!(parse_context_command("/help"), None);
+    }
+
+    // ========================================================================
+    // 回合取消（Ctrl+D / GUI cancel / Bot /stop）
+    // ========================================================================
+
+    /// 一个"正在跑"时可被观察到的慢工具：置位 started 后小睡，测试据此在
+    /// **工具批次执行期间**下刀，从而确定性地命中 step 边界的取消检查点。
+    struct SlowTool {
+        started: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn name(&self) -> &str {
+            "slow_tool"
+        }
+        fn description(&self) -> &str {
+            "Slow tool"
+        }
+        fn parameters_schema(&self) -> Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn requires_confirmation(&self) -> bool {
+            false
+        }
+        async fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolResult> {
+            use std::sync::atomic::Ordering;
+            self.started.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            Ok(ToolResult::success("done"))
+        }
+    }
+
+    /// 指向 mock server 的 client（SSE 一次工具调用即结束）。
+    fn mock_llm_client(base_url: String) -> Arc<LlmClient> {
+        Arc::new(LlmClient::from_resolved(robit_ai::ResolvedModel {
+            profile_name: "test".into(),
+            model_id: "test-model".into(),
+            base_url,
+            api_key: "sk-test".into(),
+            max_tokens: None,
+            temperature: None,
+            context_window: Some(65536),
+            supports_images: false,
+            supports_tools: true,
+            thinking: robit_ai::ThinkingMode::Auto,
+        }))
+    }
+
+    /// 端到端：**取消确实中断了回合**，而不是像旧实现那样排队到回合结束。
+    ///
+    /// 时序：mock 只返回一个 tool_call → `slow_tool` 执行期间测试调用
+    /// `turn_cancel.cancel()` → 工具批次跑完回到循环头 → 命中取消检查点。
+    /// 于是服务商只被请求 **1 次**（不取消的话会发起第 2 轮去回填工具结果），
+    /// 且前端收到「已取消」提示 + TurnComplete。
+    #[tokio::test]
+    async fn cancel_interrupts_turn_at_step_boundary() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_for_mock = Arc::clone(&hits);
+
+        let sse = concat!(
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"slow_tool\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_: &wiremock::Request| {
+                hits_for_mock.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse)
+            })
+            .mount(&server)
+            .await;
+
+        let started = Arc::new(AtomicBool::new(false));
+        let mut tools = ToolRegistry::new();
+        tools.register(SlowTool { started: Arc::clone(&started) });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let agent = Agent::new(
+            mock_llm_client(server.uri()),
+            Arc::new(tools),
+            Arc::new(SkillRegistry::new(vec![], &[])),
+            Arc::new(ChannelFrontend { tx }),
+            None,
+            Some(65536),
+            PathBuf::from("."),
+            true,
+            HashMap::new(),
+            MemorySettings {
+                mode: MemoryMode::Off,
+                dir: PathBuf::from("."),
+            },
+            None,
+        );
+        let tc = agent.turn_cancel();
+        let watcher = agent.context_watcher();
+
+        let (msg_tx, msg_rx) = mpsc::channel::<FrontendMessage>(8);
+        let handle = tokio::spawn(async move { agent.run(msg_rx).await });
+
+        msg_tx
+            .send(FrontendMessage::UserInput { text: "跑一下慢工具".into(), attachments: vec![] })
+            .await
+            .unwrap();
+
+        // 等工具真的在跑，然后在回合内部下刀——这一步是确定性的关键
+        for _ in 0..200 {
+            if started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(started.load(Ordering::SeqCst), "工具应已开始执行");
+        assert!(tc.cancel(), "回合进行中取消应报告有效");
+
+        // 收集事件直到 TurnComplete（带超时，避免旧缺陷式的永久挂起）
+        let mut saw_notice = false;
+        let mut saw_complete = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+            match ev {
+                Ok(Some(AgentEvent::TextDelta(t))) => {
+                    if t.contains("已取消本回合") {
+                        saw_notice = true;
+                    }
+                }
+                Ok(Some(AgentEvent::TurnComplete)) => {
+                    saw_complete = true;
+                    break;
+                }
+                Ok(Some(AgentEvent::Error(e))) => {
+                    panic!("取消路径不应产生 Error 事件：{}", e);
+                }
+                // 其余事件（ToolCallRequested/Result、ThinkingDelta…）是取消
+                // 之前正常流程的一部分，继续等下一个
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        assert!(saw_notice, "必须给用户明确的取消回显");
+        assert!(saw_complete, "取消后必须发 TurnComplete 释放会话循环");
+
+        // **核心断言**：没有发起第二次 LLM 调用。旧实现下取消信号排在队尾，
+        // 回合会一路跑完（第 2 次请求回填工具结果），这个计数会是 2+。
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "取消后不得再发起下一次 LLM 调用"
+        );
+
+        // 快照随之更新，`/context` 与真实状态一致
+        let snap = watcher.snapshot().expect("取消后应仍有快照");
+        assert_eq!(snap.conversation.rounds, 1);
+
+        drop(msg_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     }
 
     /// M2: with_schedule appends the discipline section to the system prompt

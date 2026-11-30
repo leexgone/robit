@@ -96,6 +96,7 @@ fn main() {
             commands::get_messages,
             commands::confirm_tool,
             commands::get_config,
+            commands::get_context,
             commands::read_image_file,
             commands::list_scheduled_tasks,
             commands::get_scheduled_task,

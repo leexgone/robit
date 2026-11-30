@@ -6,12 +6,14 @@ import { UserMessage } from "./UserMessage";
 import { AssistantMessage } from "./AssistantMessage";
 import { ToolCard } from "./ToolCard";
 import { ThinkingPanel } from "./ThinkingPanel";
+import { ContextCard } from "./ContextCard";
 import type { ToolCallInfo, MessageData } from "@/lib/types";
 
 // Memoized message components
 const MemoizedUserMessage = memo(UserMessage);
 const MemoizedAssistantMessage = memo(AssistantMessage);
 const MemoizedToolCard = memo(ToolCard);
+const MemoizedContextCard = memo(ContextCard);
 
 function ThinkingIndicatorComponent() {
   return (
@@ -100,6 +102,14 @@ const MessageItem = memo(function MessageItem({ msg, pendingConfirms }: MessageI
     return toolInfo;
   }, [msg.tool_call_id, pendingConfirms, toolInfo]);
 
+  // `/context` 报告卡片：本地注入的消息（不落库，RFC Q5），优先于角色分支。
+  if (msg.context) {
+    return (
+      <div className="flex justify-start w-full min-w-0">
+        <MemoizedContextCard report={msg.context} />
+      </div>
+    );
+  }
   if (msg.role === "user") {
     return <MemoizedUserMessage content={msg.content} source={msg.source} />;
   }

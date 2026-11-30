@@ -806,10 +806,20 @@ TurnComplete → 输入区域恢复可用
 | 范式 | 适用 | 数据从哪来 | 例子 |
 | ---- | ---- | ---------- | ---- |
 | **P1 宿主本地处理** | 只读自省类 | agent crate 交给前端的共享句柄（`Arc<SkillRegistry>`、`ContextWatcher`） | `/model`、`/tools`、`/skills`、`/context`、Bot 的 `/help` `/list` `/schedule` |
-| **P2 发信号即回** | 控制类，不等执行结果 | — | Bot 的 `/stop`、`/cancel` |
+| **P2 发信号即回** | 控制类，不等执行结果 | `TurnCancel` 共享句柄（回合取消）/ `message_rx`（后台任务取消） | Bot 的 `/stop`、`/cancel` |
 | **P3 Agent 循环内兜底拦截** | 必须改会话状态，或宿主可能把原样文本转发进来 | Agent 内部 | `/exit`、`/clear`、`/context`（兜底） |
 
 **不存在「发给 Agent 然后等回执」的范式**：`message_rx` 只在 `run()` 的顶层 `select!` 读取，`run_turn().await` 期间完全不读，等待回执等于无期限排队（详见 [`robit-rfc-context-command.md`](robit-rfc-context-command.md) §5.4–§5.5）。
+
+### 回合取消
+
+「停止当前执行」同样走**共享句柄**而非消息通道：`Agent::turn_cancel()` 返回 `TurnCancel`（`robit-agent::cancel`），宿主随时 `cancel()` 即可中断进行中的回合，不排队、不等回合跑完。
+
+- **检查点**：① step 边界（不再发起下一次 LLM 调用、不再执行下一批工具）；② 逐 chunk（一次原子读）。不对 `stream.next()` 做 `select!`——reqwest SSE 非严格 cancel-safe，被 select 掉一次可能丢帧。
+- **归档语义**：已流出正文保留入 `history`（界面与模型看到的一致）；**未执行的 tool_calls 一律丢弃**——assistant 带 tool_calls 而无配对 tool 结果会被服务商判为非法请求，会话从此卡死。
+- **可反复使用**：`cancel()` 先取消旧 token 再装填新的，因此空闲时误按不会把会话永久打死（`CancellationToken` 被 drop 不会自我取消，顺序写反就退化成本来要修的空操作）。
+- **边界**：不杀正在执行的同步工具进程。`ToolContext::cancel_token` 目前无工具轮询、`bash` 无 kill 路径，取消落在一批工具执行中时该批会跑完才停。
+- 接线：TUI `Ctrl+D`、GUI 输入区停止按钮、Bot `/stop`。`FrontendMessage::Cancel` 的原有语义（取消 async 后台任务）保持不变，两者并行触发。
 
 ### `/context` 自省报告
 

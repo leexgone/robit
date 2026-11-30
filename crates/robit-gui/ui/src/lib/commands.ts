@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { SessionInfo, MessageData, ConfigInfo, ToolCallInfo, ScheduleTaskDto, ScheduleRunDto } from "./types";
+import type { SessionInfo, MessageData, ConfigInfo, ToolCallInfo, ScheduleTaskDto, ScheduleRunDto, ContextReport } from "./types";
 
 function convertMessageData(msg: any): MessageData {
   if (msg.tool_info) {
@@ -31,8 +31,23 @@ export async function sendMessage(
   return invoke("send_message", { sessionId, content });
 }
 
-export async function cancel(sessionId: string): Promise<void> {
+/**
+ * 中止正在进行的回合。返回 `true` = 确有回合被中止；`false` = 当前空闲。
+ * 此前返回 void 且底层 token 每会话只能用一次——UI 无从区分「停了」和「没事可停」。
+ */
+export async function cancel(sessionId: string): Promise<boolean> {
   return invoke("cancel", { sessionId });
+}
+
+/**
+ * 读取上下文自省报告（`/context`）。
+ *
+ * 独立命令而非复用 `send_message`：命令不该进对话档案（RFC Q5），且
+ * `message_rx` 在回合进行中不读、走那条路必然等整个回合结束。
+ * 返回 `null` 表示该会话还没跑过任何一步。
+ */
+export async function getContext(sessionId: string): Promise<ContextReport | null> {
+  return invoke<ContextReport | null>("get_context", { sessionId });
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {
