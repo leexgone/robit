@@ -821,6 +821,25 @@ TurnComplete → 输入区域恢复可用
 - **边界**：不杀正在执行的同步工具进程。`ToolContext::cancel_token` 目前无工具轮询、`bash` 无 kill 路径，取消落在一批工具执行中时该批会跑完才停。
 - 接线：TUI `Ctrl+D`、GUI 输入区停止按钮、Bot `/stop`。`FrontendMessage::Cancel` 的原有语义（取消 async 后台任务）保持不变，两者并行触发。
 
+### Bot 终止请求（Ctrl+C / SIGTERM）
+
+Bot 宿主不能用 `tokio::signal::ctrl_c()` 一条通道了事：它依赖 Windows 的 **console control event**，只在真实控制台里存在。在 ConPTY / xterm.js 类内嵌终端（VS Code 集成终端、各类 GUI 的终端面板）里，Ctrl+C 被终端编码成**字节 `0x03` (ETX)** 写进 pty 输入流，不产生 control event——而 bot 的 run 路径不读 stdin，于是那个字节无人消费，表现为「按 Ctrl+C 毫无反应、进程也还活着、日志里一条关闭痕迹都没有」。
+
+统一入口：`robit_chatbot::spawn_shutdown_watch(token)`，同时监听
+
+| 来源 | 适用场景 |
+|---|---|
+| console control event（`ctrl_c`） | 真实控制台：Windows Terminal、cmd、SSH 交互 |
+| stdin 字节 `0x03` / `0x1c` | 伪终端：VS Code、GUI 内嵌面板、tmux |
+| `SIGTERM`（仅 Unix） | systemd / `docker stop` / `kill` |
+
+两级语义：第一次请求 `cancel()` token 走优雅收尾，第二次 `std::process::exit(1)` 强退。**EOF 不等于终止请求**——stdin 常被重定向到 `NUL` / `/dev/null`（服务化、CI），误判会让 bot 启动瞬间自杀。
+
+配套的退出保证（缺一不可，否则仍会退不掉）：
+
+- 出站 HTTP 一律带超时（QQ API 总超时 30s；媒体下载用 `read_timeout` 而非总超时，避免误杀大文件慢速下载）。原因：`handle_message` 在主循环 `select!` 的**臂内部**被 await，卡住即整个循环不再轮询 `shutdown` 分支。
+- `drain_agents` 三级升级：等宽限 → `turn_cancel.cancel()` 中止回合 → `JoinHandle::abort()` 硬停。**不能**在可被丢弃的 future 里 await JoinHandle——超时后 future 被 drop、Handle 随之被 drop，那只是脱钩，任务继续跑；而 tokio 文档明确 Runtime drop「blocks until all spawned work has been stopped … waits forever」。
+
 ### `/context` 自省报告
 
 上下文数据（`session.history`、API 校准锚、`ContextManager` 阈值、模型窗口）只有 Agent 同时握有，因此报告的**唯一产出点是 `robit-agent` 的 `ContextManager::build_report()`**，**唯一渲染实现是 `ContextReport::render()`**，前端只读不调度——避免 TUI/GUI/Bot 三处各写一套算法与文案。

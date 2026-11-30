@@ -44,6 +44,11 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(300); // 5 minutes
 /// long turn cannot hold the process hostage.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
+/// 第 2 级（取消回合）之后再给的收尾窗口。比 `SHUTDOWN_GRACE` 短得多：
+/// `TurnCancel` 的检查点在 step 边界与逐 chunk，正常情况几百毫秒内就退出；
+/// 还不退的基本是卡在不可控 I/O 上的，直接进第 3 级 abort。
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
 /// Handle to a running Agent instance for one chat.
 pub struct AgentHandle {
     /// Send messages (user input) to the Agent loop.
@@ -401,7 +406,7 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         // Close every session's input channel and give the Agent tasks a
         // bounded window to finish the turn they are already running, so a
         // Ctrl+C does not cut a reply off mid-stream.
-        self.drain_agents(SHUTDOWN_GRACE).await;
+        self.drain_agents(SHUTDOWN_GRACE, CANCEL_GRACE).await;
 
         result
     }
@@ -1225,13 +1230,32 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         Ok((message_tx, frontend, task, turn_cancel, context))
     }
 
-    /// Close every session's input channel and wait (up to `grace`) for the
-    /// Agent tasks to finish their current turn.
+    /// 关闭所有会话的输入通道，并**保证**在有限时间内让 Agent 任务真正停止。
     ///
-    /// Dropping the sender makes `Agent::run` return once the turn it is
-    /// already processing completes: queued-but-not-yet-processed messages are
-    /// still consumed from the channel, which is why the wait is bounded.
-    async fn drain_agents(&self, grace: Duration) {
+    /// 三级升级，既保留「不砍断正在回复的用户」的善意，又保证进程一定能退出：
+    ///
+    /// 1. 关输入 + 等 `grace`：让在途回合自然跑完（原设计意图）。
+    /// 2. 超时 → 对每个会话 `turn_cancel.cancel()`：中止 LLM 流与后续步骤。
+    /// 3. 再等 `cancel_grace` 仍未完 → `JoinHandle::abort()` 硬停。
+    ///
+    /// `grace` / `cancel_grace` 作参数而非常量，是为了让升级链路能在测试里被
+    /// 真实走一遍——否则测一次「卡死任务是否真被停掉」要睡满 20 秒。
+    ///
+    /// 两个必须绕开的陷阱：
+    ///
+    /// - **drop JoinHandle ≠ 停止任务**，那只是脱钩，任务会继续跑。原实现是
+    ///   `timeout(grace, async { for t in tasks { t.await } })`——超时一来整个
+    ///   async block 被 drop，里面的 JoinHandle 跟着被 drop，日志写着 "abandoning
+    ///   in-flight turns" 却什么都没停。之后 `#[tokio::main]` 丢 Runtime 时按
+    ///   tokio 文档「blocks until all spawned work has been stopped … waits
+    ///   forever」，进程就此退不掉。
+    ///   → 所以这里**不在可被丢弃的 future 里 await**：改用 `is_finished()` 轮询，
+    ///   JoinHandle 始终归 `Vec` 所有，随时可以 abort。
+    /// - 之前 `AgentHandle { message_tx, task, session_id, .. }` 里那个 `..`
+    ///   字面上把 `turn_cancel` 丢掉了，导致第 2 级根本无从下手。
+    async fn drain_agents(&self, grace: Duration, cancel_grace: Duration) {
+        const POLL: Duration = Duration::from_millis(50);
+
         let handles: Vec<(String, AgentHandle)> = {
             let mut agents = self.agents.lock().await;
             std::mem::take(&mut *agents).into_iter().collect()
@@ -1240,41 +1264,70 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             return;
         }
 
-        let mut tasks = Vec::with_capacity(handles.len());
+        // (chat_id, turn_cancel, task)：三个都得留着，否则无法升级。
+        let mut pending: Vec<(String, robit_agent::TurnCancel, tokio::task::JoinHandle<()>)> =
+            Vec::with_capacity(handles.len());
         for (chat_id, handle) in handles {
             let AgentHandle {
                 message_tx,
                 task,
                 session_id,
+                turn_cancel,
                 ..
             } = handle;
-            // Dropping the sender closes the channel: the Agent finishes the
-            // turn in flight, then exits its receive loop.
+            // 关掉输入通道：Agent 处理完当前回合后会在 `recv()` 上拿到 None 并退出。
             drop(message_tx);
             tracing::info!(
                 "Shutdown: waiting for in-flight turn of chat {} (session {})",
                 chat_id,
                 session_id
             );
-            tasks.push(task);
+            pending.push((chat_id, turn_cancel, task));
         }
 
+        let alive = |pending: &[(String, robit_agent::TurnCancel, tokio::task::JoinHandle<()>)]| {
+            pending.iter().filter(|(_, _, t)| !t.is_finished()).count()
+        };
+
+        // 第 1 级：给在途回合自然跑完的窗口。
         tracing::info!(
             "Waiting up to {:?} for {} agent turn(s) to finish",
             grace,
-            tasks.len()
+            pending.len()
         );
-        let finished = tokio::time::timeout(grace, async {
-            for task in tasks {
-                let _ = task.await;
-            }
-        })
-        .await;
-        if finished.is_err() {
+        let deadline = tokio::time::Instant::now() + grace;
+        while tokio::time::Instant::now() < deadline && alive(&pending) > 0 {
+            tokio::time::sleep(POLL).await;
+        }
+
+        // 第 2 级：宽限到期仍未结束的，中止其回合（停流式 + 不再进步骤）。
+        if alive(&pending) > 0 {
             tracing::warn!(
-                "Shutdown grace period ({:?}) expired; abandoning in-flight turns",
-                grace
+                "Grace period ({:?}) expired with {} turn(s) still running; cancelling them",
+                grace,
+                alive(&pending)
             );
+            for (chat_id, tc, task) in pending.iter_mut() {
+                if !task.is_finished() && tc.cancel() {
+                    tracing::debug!("Cancelled in-flight turn of chat {}", chat_id);
+                }
+            }
+            let deadline = tokio::time::Instant::now() + cancel_grace;
+            while tokio::time::Instant::now() < deadline && alive(&pending) > 0 {
+                tokio::time::sleep(POLL).await;
+            }
+        }
+
+        // 第 3 级：取消点也救不了的（卡在无超时的外部 I/O 里），硬停。
+        // 走到这里说明任务持有者不可控；留着它们只会让整个进程退不出去。
+        for (chat_id, _, task) in pending.iter_mut() {
+            if !task.is_finished() {
+                tracing::warn!(
+                    "Chat {} agent task survived cancel; aborting it to let the process exit",
+                    chat_id
+                );
+                task.abort();
+            }
         }
     }
 
@@ -2072,13 +2125,132 @@ mod tests {
             },
         );
 
-        manager.drain_agents(Duration::from_secs(2)).await;
+        manager
+            .drain_agents(Duration::from_secs(2), Duration::from_secs(1))
+            .await;
 
         assert!(
             finished.load(Ordering::SeqCst),
             "drain must wait for the agent task to finish"
         );
         assert_eq!(manager.active_session_count().await, 0);
+    }
+
+    /// 注册一个持有指定 task / turn_cancel 的会话句柄，用于精确测试 drain 的升级链路。
+    async fn insert_handle_with_task(
+        manager: &ChatbotManager<MockPlatform>,
+        chat_id: &str,
+        session_id: &str,
+        task: tokio::task::JoinHandle<()>,
+        turn_cancel: robit_agent::TurnCancel,
+    ) {
+        let frontend = Arc::new(ChatbotFrontend::new(
+            chat_id.to_string(),
+            session_id.to_string(),
+            Arc::clone(&manager.platform_sender),
+            Arc::clone(&manager.confirmer),
+            Arc::clone(&manager.db),
+            false,
+        ));
+        let (tx, _rx) = mpsc::channel::<FrontendMessage>(1);
+        manager.agents.lock().await.insert(
+            chat_id.to_string(),
+            AgentHandle {
+                message_tx: tx,
+                session_id: session_id.to_string(),
+                last_active_at: Instant::now(),
+                busy: frontend.busy.clone(),
+                frontend,
+                task,
+                turn_cancel,
+                context: robit_agent::ContextWatcher::new(),
+            },
+        );
+    }
+
+    /// 第 2 级：宽限到期后必须**取消回合**，而不是像旧实现那样脱钩了事。
+    #[tokio::test]
+    async fn drain_cancels_inflight_turn_after_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = make_manager(dir.path().to_path_buf(), offline_config());
+        let tc = robit_agent::TurnCancel::new();
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // 与真实 Agent 用法一致：begin() 抓**本回合** token 快照，之后只看这份
+        // 快照（cancel() 会换上新 token，直接查 tc.current() 会漏掉取消）。
+        let turn = tc.begin();
+        let ended_task = Arc::clone(&ended);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = turn.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+            ended_task.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        insert_handle_with_task(&manager, "chat-grace", "s-grace", task, tc.clone()).await;
+
+        // grace 极短 → 必然升级到第 2 级
+        manager
+            .drain_agents(Duration::from_millis(80), Duration::from_secs(2))
+            .await;
+
+        assert!(
+            ended.load(std::sync::atomic::Ordering::SeqCst),
+            "旧实现在这里只会 drop JoinHandle（脱钩），任务继续跑，\
+             导致 Runtime drop 永远等不到 —— 必须真正取消并等它收工"
+        );
+        assert_eq!(manager.active_session_count().await, 0);
+        // cancel() 已装填新 token，供下一回合使用
+        assert!(!tc.current().is_cancelled());
+    }
+
+    /// 第 3 级：连取消都不理的任务（卡在不可控 I/O 上）必须被 abort。
+    #[tokio::test]
+    async fn drain_aborts_task_that_ignores_cancellation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// 任务被取消/中止时 Drop 会把 flag 置回 false——这是唯一能事后观察
+        /// 「它真的停了」的钩子（abort 不会给任务任何代码执行机会）。
+        struct RunningFlag(Arc<AtomicBool>);
+        impl Drop for RunningFlag {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = make_manager(dir.path().to_path_buf(), offline_config());
+        let running = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&running);
+        let task = tokio::spawn(async move {
+            let _g = RunningFlag(flag);
+            // 死循环，不看任何 token：只有 abort 能停它。
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        insert_handle_with_task(
+            &manager,
+            "chat-stubborn",
+            "s-stubborn",
+            task,
+            robit_agent::TurnCancel::new(),
+        )
+        .await;
+
+        // 两级窗口都给极短值 → 必须落到第 3 级
+        manager
+            .drain_agents(Duration::from_millis(60), Duration::from_millis(60))
+            .await;
+
+        // abort 的 drop 发生在 worker 侧，给它一拍
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !running.load(Ordering::SeqCst),
+            "取消无效的任务必须被 abort，否则它会一直活着；\
+             只要还有活的 spawn 任务，进程退出时 Runtime::drop 就会无限等待"
+        );
     }
 
     #[tokio::test]

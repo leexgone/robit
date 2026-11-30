@@ -24,6 +24,23 @@
 
 ### Fixed
 
+- **Bot 在嵌入式终端里 Ctrl+C 完全无反应（`robit-qq` / `robit-wechat`）**。`cargo run -p robit-qq` 跑在 GUI 内嵌终端（VS Code、DSH 终端面板等 ConPTY / xterm.js 宿主）里时，按 Ctrl+C 后进程存活、持有目录锁、日志里**一条 `Received Ctrl+C` 都没有**——信号压根没进进程。
+  - **根因**：`tokio::signal::ctrl_c()` 依赖 Windows 的 **console control event**（`SetConsoleCtrlHandler`），该机制只在真实控制台里存在。伪终端下终端模拟器把 Ctrl+C 编码成**字节 `0x03` (ETX)** 写进 pty 输入流，不产生 control event；而 bot 的 run 路径**从不读 stdin**，那个字节无人消费。对照实证：同一终端里 TUI 版 `robit` 能正常退出，因为它从 stdin 读 crossterm 按键事件（`KeyCode::Char('c') + CONTROL`）——同终端、两种机制、两种结果。
+  - **robit-chatbot / 新增 `shutdown` 模块**：`spawn_shutdown_watch(token)` 同时监听三个终止来源——console control event、**stdin 里的 `0x03` / `0x1c` 字节**、Unix `SIGTERM`（systemd / docker stop）。第一次请求 → `token.cancel()` 走优雅收尾；第二次 → `std::process::exit(1)` 真强退。
+  - **EOF 绝不当作 Ctrl+C**：很多启动方式把 stdin 重定向到 `NUL` / `/dev/null`（服务化、CI、部分 `cargo run` 包装），此时读 stdin 立刻 EOF；若误判为终止请求，bot 会在启动瞬间自杀。该边界有专门测试。
+  - 接线：两个 bot 的 `main.rs` 嵌套 `select!` 全部替换为「起 watch + `manager.run().await`」；`robit-chatbot` 的 tokio 依赖加 `signal` feature。
+  - 测试：`shutdown.rs` 7 条（ETX 检出、`0x1c` 与混合输入检出、EOF/普通输入不触发、无信号时不自行取消、watch 初始未取消、中断字节集合精确）。`scan_for_intr` 抽成对任意 `AsyncRead` 生效，使正解路径能脱离真实 stdin 单测。
+
+- **Bot 关闭时「等在途回合」只脱钩不停止，导致进程退不掉**。`drain_agents` 原实现是 `timeout(grace, async { for t in tasks { t.await } })`——超时一到整个 async block 被 drop，**里面的 `JoinHandle` 跟着被 drop，而 drop JoinHandle 只是脱钩、任务照跑**，日志写着 "abandoning in-flight turns" 却什么都没停。之后 `#[tokio::main]` 丢 Runtime，按 tokio 文档「*blocks until all spawned work has been stopped … this implementation waits forever*」，进程永远退不掉。同时 `AgentHandle { message_tx, task, session_id, .. }` 那个 `..` 字面上把 `turn_cancel` 丢了，压根没有取消手段。
+  - 改为**三级升级**：① 关输入 + 等 `SHUTDOWN_GRACE`(15s) 让在途回合自然跑完；② 超时 → 对每个会话 `turn_cancel.cancel()`（复用本次新增的回合取消），再等 `CANCEL_GRACE`(5s)；③ 仍活的 → `JoinHandle::abort()` 硬停。全程用 `is_finished()` 轮询而非「在可被丢弃的 future 里 await」，保证 JoinHandle 始终可 abort。
+  - `grace` / `cancel_grace` 提为参数，使升级链路可在测试里用毫秒级窗口真实走一遍（两条新测试合计 0.5s，而非睡满 20s）。
+
+- **注释承诺的「第二次 Ctrl+C 立即退出」并不存在**。`robit-qq` 与 `robit-wechat` 的 main.rs 里那个分支只 `tracing::warn!` 一句就继续走同一条收尾路径，**全文件没有任何 `process::exit`**。现在由 `spawn_shutdown_watch` 第二级真正实现。
+
+- **出站 HTTP 全无超时（2026-11-25 事故的同类漏网路径）**。`platform.rs:141` 的 `reqwest::Client::new()`（token 刷新、发消息、媒体上传）与 `media.rs` 两处下载客户端都是裸构造。挂起点尤其致命：`handle_message` 是在主循环 `select!` 的**臂内部**被 await 的，一旦卡住整个循环不再轮询 `shutdown` 分支，优雅关闭无从触发。
+  - QQ API（小 body 短请求）：`connect_timeout=10s` + `timeout=30s` + `pool_idle_timeout=15s` + `tcp_keepalive=30s`。
+  - 媒体下载（上限 20MB）：`connect_timeout=10s` + **`read_timeout=90s`** 而非总超时——慢速网络下大文件合法地会超过任何固定总时限，总超时会误杀正常下载；卡死的特征是**读空闲**，read_timeout 正打在这一点上。
+  - builder 失败退化为默认客户端并 warn，不 panic。
 - **回合取消在三个前端全部形同虚设（TUI `Ctrl+D` / GUI 停止 / Bot `/stop`）**。取消此前只有一条路：发 `FrontendMessage::Cancel`。而 `message_rx` 只在 `Agent::run()` 顶层 `select!` 读取、`run_turn().await` 期间完全不读（`agent.rs:456`/`:576`），信号排在队尾，最长等整个回合（`MAX_AGENT_LOOP_ITERATIONS = 20` 步）才被取走；同时 Agent 内唯一的 `CancellationToken` 属于 per-async-task（生图类），流式收集循环（`:743+`）无任何中断检查点——**普通流式回合根本没有可取消的对象**，三处"已停止"回显都是假的。
   - **robit-agent / 新增 `TurnCancel`**（`src/cancel.rs`）：`Arc<Mutex<CancellationToken>>` + `active` 标记。取消走**共享句柄**而非消息通道（与 `ContextWatcher` 同范式：Agent 写、宿主读，不排队不往返）。`cancel()` 先取消旧 token 再装填新的——顺序至关重要，`CancellationToken` 被 drop 不会自我取消，若直接覆盖，持有旧快照的回合永远读不到（这个错误在写测试时被抓到）；也因此可反复使用、空闲时误按不会把会话永久打死。接线：`Agent::turn_cancel()`。
   - **检查点**：① step 边界（不再发起下一次 LLM 调用、不再执行下一批工具）；② 逐 chunk（长生成的主要耗时段，一次原子读）。刻意**不对 `stream.next()` 做 `select!`**——reqwest SSE 非严格 cancel-safe，被 select 掉一次可能丢帧，这里只读标志位后主动 `break`。

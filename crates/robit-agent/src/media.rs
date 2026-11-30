@@ -51,6 +51,35 @@ pub async fn download_media(
     download_media_with_opts(url, filename, save_dir, &MediaDownloadOptions::default()).await
 }
 
+/// 下载用 HTTP 客户端：**必须带超时**。
+///
+/// 原先两处都是 `reqwest::Client::new()`（无任何超时）。服务商静默丢弃 keep-alive
+/// 连接或半开 TCP 时 `send()` 会永久挂起——而 bot 的 `handle_message` 是在主循环
+/// `select!` 的**臂内部**被 await 的，挂住即整个循环不再轮询 `shutdown` 分支，
+/// 连 Ctrl+C 都救不回来（2026-11-25 那次事故给 LLM 客户端补了超时，这条同类路径漏了）。
+///
+/// 用 `read_timeout` 而非总 `timeout`：媒体下载上限 20MB，慢速网络下总耗时合法地
+/// 可能超过任何固定总时限，总超时会误杀正常下载；而"卡死"的特征是**读空闲**，
+/// read_timeout 正打在这个点上。
+fn download_client() -> reqwest::Client {
+    use std::time::Duration;
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        // builder 只在 TLS 后端配置失败时报错，那种情况整个进程都用不了 HTTP；
+        // 退化成默认客户端也比 panic 好（可用性优先）。
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                "media: cannot build timeout-configured client ({}), falling back to default",
+                e
+            );
+            reqwest::Client::new()
+        })
+}
+
 /// Download media from URL and save to the specified directory.
 ///
 /// The filename is sanitized (single path component, no control characters)
@@ -70,7 +99,7 @@ pub async fn download_media_with_opts(
     let save_filename = sanitize_filename(filename, opts.content_type.as_deref());
     let save_path = resolve_collision(save_dir, &save_filename).await;
 
-    let client = reqwest::Client::new();
+    let client = download_client();
     let mut response = client.get(url).send().await?;
     check_content_length(&response, opts.max_bytes)?;
 
@@ -224,7 +253,7 @@ pub async fn download_and_encode_base64(
 /// Fetch a URL body into memory under a byte cap (Content-Length pre-check +
 /// streaming accumulation). Empty bodies are rejected.
 async fn fetch_bytes_capped(url: &str, max_bytes: u64) -> Result<Vec<u8>, MediaError> {
-    let client = reqwest::Client::new();
+    let client = download_client();
     let mut response = client.get(url).send().await?;
     check_content_length(&response, max_bytes)?;
 
