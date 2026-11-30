@@ -8,6 +8,14 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-30
+
+`/context` 上下文自省指令（Agent 内核 + TUI / GUI / Bot 四端 + Web wire 帧，设计见 [`robit-rfc-context-command.md`](docs/robit-rfc-context-command.md)）；**回合取消自此真正可用**（TUI `Ctrl+D` / GUI 停止按钮 / Bot `/stop`，此前三个前端的"停止"都是空操作——取消信号排在 `message_rx` 队尾，最长等整个回合跑完）；Bot 终止链路重建（内嵌 / 伪终端下 Ctrl+C 完全无反应 → 新增 `robit-chatbot::shutdown`，console control event + stdin `0x03`/`0x1c` 字节 + SIGTERM 三来源，第二次请求强退）。
+
+**两处行为变更，升级前请留意**：① `[app] max_steps` 自此**真正生效**——该字段自 Phase 2 起被解析、被文档推荐，却在全仓零读取点，改它一直无效；未配置或配 `0` 仍取默认 20，**已在配置里写了 `max_steps` 的部署回合长度会随之改变**。② 回合步数触顶不再报「❌ Error: Agent internal error: Max iterations reached (20)」，改为中文提示 + 正常收尾（触顶是安全闸门到点、最后那批工具结果已入历史，不是故障），并补上 `warn` 日志——此前该分支一行日志都不打，远端部署（NAS / 服务器）事后无从查起。另新增出站媒体下载的连接 / 读取超时（connect 10s、read 90s）与 `legacy_truncate` 轮次口径修复。
+
+四个已发布库 crate（`robit-ai` / `robit-agent` / `robit-chatbot` / `robit-web`）的公开 API **均为纯新增**，无删除、无签名变更（`git diff v0.8.0..HEAD` 全量核对），故走 minor。仓库不再保留 `examples/` 阶段 1/2 验证工程（两者 `publish = false`，CI 与 `release.yml` 从未构建，产物无影响）。
+
 ### Added
 
 - **`/context` 上下文自省指令**（设计见 [`robit-rfc-context-command.md`](docs/robit-rfc-context-command.md)）。回答「上下文用了多少、还能撑多久、谁把它撑爆了」：窗口占比、三个分母（`context_window` / `available_tokens` / `truncation_threshold`）、九桶结构分解、Top-N 最大消息归因、摘要段与压缩状态、剩余可撑轮数。
