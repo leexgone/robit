@@ -28,7 +28,19 @@
 //!
 //! **EOF 绝不等于终止请求**：很多启动方式会把 stdin 重定向到 `NUL` / `/dev/null`
 //! （服务化、CI、`cargo run` 的某些包装），此时读 stdin 会立刻返回 EOF。若把它当成
-//! Ctrl+C，进程会在启动瞬间自杀。因此 EOF/读错只停止这条监听、不影响其它来源。
+//! Ctrl+C，进程会在启动瞬间自杀。因此 EOF/读错只结束扫描、不置位任何信号。
+//!
+//! ## 字节通道为什么必须用独立 OS 线程
+//!
+//! 用 `tokio::io::stdin()` 会把读派进 runtime 的 **blocking 线程池**，而阻塞在
+//! `ReadFile` 上的线程**无法被 `abort()` 取消**。后果极其隐蔽：优雅收尾全部跑完、
+//! 日志打到最后一行、目录锁也释放了，async main 正常返回——然后 `#[tokio::main]`
+//! 丢 Runtime 时按文档「blocks until all spawned work has been stopped … waits
+//! forever」**无限等待**，进程就是不退。
+//!
+//! 所以字节扫描跑在 `std::thread` 上：它不是 runtime task，Runtime::drop 不等它，
+//! 进程正常返回时由 OS 终止。代价是无法主动停止（会一直持有 stdin 读），故本模块
+//! 必须在其它 stdin 消费者之后启动。回归判据见 `examples/shutdown_probe`。
 
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -64,14 +76,38 @@ impl ShutdownWatch {
 }
 
 /// 启动终止请求监听。必须在 `#[tokio::main]` 的运行时内调用。
+///
+/// stdin 字节通道跑在**脱离 runtime 的普通 OS 线程**上，而不是
+/// `tokio::io::stdin()`。这一点是硬要求，不是风格选择：
+///
+/// `tokio::io::stdin()` 会把读派到 runtime 的 **blocking 线程池**，而阻塞在
+/// `ReadFile` 上的线程**无法被 `JoinHandle::abort()` 取消**。于是优雅收尾全部
+/// 跑完、async main 正常返回之后，`#[tokio::main]` 丢 Runtime 时按文档
+/// 「blocks until all spawned work has been stopped … waits forever」无限等待
+/// ——日志已经打到最后一行、目录锁也释放了，进程却不退出。
+/// （实测：`examples/shutdown_probe` A/B 对照，起监听 HUNG、不起监听 352ms EXITED。）
+///
+/// 普通 `std::thread` 不是 runtime task，Runtime::drop 不会等它；进程正常返回时
+/// 由 OS 终止该线程。代价是它无法被主动停止（会一直持有 stdin 读），因此本函数
+/// 必须在任何其它 stdin 消费者**之后**调用（robit-wechat 的扫码登录读配对码在前）。
 pub fn spawn_shutdown_watch(shutdown: CancellationToken) -> ShutdownWatch {
     let (tx, rx) = watch::channel(0u32);
+
+    // 字节通道：OS 线程 → CancellationToken（跨线程安全，不依赖 runtime 存活）。
+    let intr = CancellationToken::new();
+    let intr_signal = intr.clone();
+    let _stdin_thread = std::thread::Builder::new()
+        .name("robit-stdin-intr".into())
+        .spawn(move || scan_stdin_for_intr(intr_signal));
+    // JoinHandle 刻意丢弃 = detach。留着它也没有意义：阻塞读无法被取消，
+    // 而 detach 正是「不阻塞进程退出」的前提。
+
     // 任务里用 clone，原件留给返回值（宿主还要拿 `shutdown` 去挂自己的等待链）。
     let task_shutdown = shutdown.clone();
     let task_rx = rx.clone();
     let task = tokio::spawn(async move {
         loop {
-            wait_one_request().await;
+            wait_one_request(intr.clone()).await;
             let count = *task_rx.borrow() + 1;
             let _ = tx.send(count);
             if count == 1 {
@@ -98,10 +134,10 @@ pub fn spawn_shutdown_watch(shutdown: CancellationToken) -> ShutdownWatch {
 }
 
 /// 等待**一次**终止请求（三来源任一命中即返回）。
-async fn wait_one_request() {
+async fn wait_one_request(intr: CancellationToken) {
     tokio::select! {
         () = wait_ctrl_c_event() => {}
-        () = wait_intr_byte() => {}
+        () = intr.cancelled() => {}
         () = wait_sigterm() => {}
     }
 }
@@ -115,34 +151,34 @@ async fn wait_ctrl_c_event() {
     }
 }
 
-/// 伪终端里被编码成字节的 Ctrl+C。
-async fn wait_intr_byte() {
-    let stdin = tokio::io::stdin();
-    tokio::pin!(stdin);
-    scan_for_intr(&mut stdin).await;
+/// 在**独立 OS 线程**里阻塞读 stdin，检出中断字节即置位 `signal`。
+///
+/// 绝不能用 `tokio::io::stdin()`：那会把读派进 runtime 的 blocking 池，
+/// 阻塞读无法被 abort，Runtime::drop 会无限等待（见 `spawn_shutdown_watch` 文档）。
+fn scan_stdin_for_intr(signal: CancellationToken) {
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    scan_for_intr(&mut lock, &signal);
 }
 
-/// 从任意字节流里等一个中断字节。抽出来是为了能脱离真实 stdin 单测——
+/// 从任意字节流里扫中断字节。抽成泛型是为了能脱离真实 stdin 单测——
 /// 这条通道是内嵌终端里 Ctrl+C 唯一走得通的路径，不能只靠人工验证。
-async fn scan_for_intr<R>(reader: &mut R)
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt;
+///
+/// 检出 → `signal.cancel()` 并返回；EOF / 读错 → **直接返回且不置位**
+/// （stdin 被重定向到 NUL 时立刻 EOF，误判会让 bot 启动瞬间自杀）。
+fn scan_for_intr<R: std::io::Read>(reader: &mut R, signal: &CancellationToken) {
     let mut buf = [0u8; 64];
     loop {
-        match reader.read(&mut buf).await {
-            Ok(0) => {
-                // stdin 被关闭或已重定向到 NUL：**不是**终止请求（见模块头）。
-                std::future::pending::<()>().await;
-            }
+        match reader.read(&mut buf) {
+            Ok(0) => return,
             Ok(n) => {
                 if buf[..n].iter().any(|b| INTR_BYTES.contains(b)) {
+                    signal.cancel();
                     return;
                 }
                 // 其它输入对 bot 无意义，忽略并继续等。
             }
-            Err(_) => std::future::pending::<()>().await,
+            Err(_) => return,
         }
     }
 }
@@ -162,12 +198,6 @@ async fn wait_sigterm() {
 #[cfg(not(unix))]
 async fn wait_sigterm() {
     std::future::pending::<()>().await;
-}
-
-/// 供不便 spawn 的调用方直接使用：等待第一次终止请求后取消 `token`。
-pub async fn cancel_on_shutdown_request(token: CancellationToken) {
-    wait_one_request().await;
-    token.cancel();
 }
 
 #[cfg(test)]
@@ -191,62 +221,72 @@ mod tests {
         watch.abort();
     }
 
-    #[tokio::test]
-    async fn cancel_on_shutdown_request_is_pending_without_signal() {
-        // 没有任何终止来源时，该 future 必须一直挂着（尤其不得因 stdin EOF 而返回）。
-        let token = CancellationToken::new();
-        let t = token.clone();
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(120), cancel_on_shutdown_request(t))
-                .await
-                .is_err(),
-            "无信号时不得自行取消"
-        );
-        assert!(!token.is_cancelled());
-    }
-
     /// 内嵌终端（ConPTY / xterm.js）里 Ctrl+C 的真实形态：一个 0x03 字节。
     /// 这条正是 robit-qq 退不掉的根因所在，必须有直接覆盖。
-    #[tokio::test]
-    async fn scan_detects_etx_byte_from_stream() {
+    #[test]
+    fn scan_detects_etx_byte_from_stream() {
+        let signal = CancellationToken::new();
         let mut cur = std::io::Cursor::new(vec![0x03u8]);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), scan_for_intr(&mut cur))
-                .await
-                .is_ok(),
-            "0x03 必须被识别为终止请求"
-        );
+        scan_for_intr(&mut cur, &signal);
+        assert!(signal.is_cancelled(), "0x03 必须被识别为终止请求");
     }
 
-    #[tokio::test]
-    async fn scan_detects_sigbreak_byte_and_mixed_input() {
+    #[test]
+    fn scan_detects_sigbreak_byte_and_mixed_input() {
         // Ctrl+\ (0x1c)，以及中断字节混在普通输入里的情况。
+        let signal = CancellationToken::new();
         let mut cur = std::io::Cursor::new(vec![b'h', b'i', 0x1c, b'!']);
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(200), scan_for_intr(&mut cur))
-            .await
-            .is_ok());
+        scan_for_intr(&mut cur, &signal);
+        assert!(signal.is_cancelled());
     }
 
     /// 关键安全边界：stdin 被重定向到 NUL / EOF 时**绝不能**当成 Ctrl+C。
     /// 否则服务化启动（systemd、CI、`cargo run` 的某些包装）会让 bot 一启动就自杀。
-    #[tokio::test]
-    async fn scan_does_not_fire_on_eof_or_ordinary_input() {
-        // 先喂普通字节（无中断），流随后 EOF：必须永不返回。
+    /// 同时这也保证 EOF 时扫描线程**立刻结束**，不会滞留。
+    #[test]
+    fn scan_does_not_fire_on_eof_or_ordinary_input() {
+        let signal = CancellationToken::new();
         let mut cur = std::io::Cursor::new(vec![b'p', b's', b'1']);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(150), scan_for_intr(&mut cur))
-                .await
-                .is_err(),
-            "普通输入 + EOF 不是终止请求"
-        );
+        scan_for_intr(&mut cur, &signal);
+        assert!(!signal.is_cancelled(), "普通输入 + EOF 不是终止请求");
 
-        // 空 stdin（立即 EOF）同样不得触发。
         let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+        scan_for_intr(&mut empty, &signal);
+        assert!(!signal.is_cancelled(), "EOF 不得被误判为 Ctrl+C");
+    }
+
+    /// 回归守卫：字节通道必须跑在**脱离 runtime 的 OS 线程**上。
+    ///
+    /// 若改回 `tokio::io::stdin()`，读会被派进 runtime 的 blocking 池，阻塞读
+    /// 无法被 abort，`Runtime::drop` 会无限等待——表现为「日志打完、锁也放了，
+    /// 进程却不退出」。
+    ///
+    /// 判据：`shutdown_timeout(500ms)` 只有在存在**无法取消的 blocking 工作**时
+    /// 才会耗满整个窗口；干净时是毫秒级。留 250ms 余量（约 50×）以免 CI 抖动误报。
+    ///
+    /// 局限（诚实说明）：若运行环境的 stdin 恰好是 EOF，旧实现的读会立刻返回，
+    /// 本测试就抓不到回归——所以它只是尽力守卫。**权威判据是
+    /// `examples/shutdown_probe` 的 A/B 对照**（把 stdin 挂在永不写入的管道上）。
+    #[test]
+    fn watch_does_not_leave_runtime_blocking_work() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let token = CancellationToken::new();
+            let watch = spawn_shutdown_watch(token.clone());
+            watch.abort();
+        });
+        let started = std::time::Instant::now();
+        rt.shutdown_timeout(std::time::Duration::from_millis(500));
+        let elapsed = started.elapsed();
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(150), scan_for_intr(&mut empty))
-                .await
-                .is_err(),
-            "EOF 不得被误判为 Ctrl+C"
+            elapsed < std::time::Duration::from_millis(250),
+            "runtime 关闭耗时 {:?}，疑似残留无法取消的阻塞读\
+             （stdin 字节通道必须用独立 OS 线程，不能用 tokio::io::stdin）",
+            elapsed
         );
     }
 }

@@ -26,5 +26,5 @@ pub use extensions::PlatformExtWrapper;
 pub use frontend::{ChatbotFrontend, PlatformExt, PlatformSender};
 pub use manager::{AgentHandle, ChatbotManager, ManagerError};
 pub use outbound::{prepare_outbound, OutboundResult, MAX_OUTBOUND_SEGMENTS, TRUNCATION_MARKER};
-pub use shutdown::{cancel_on_shutdown_request, spawn_shutdown_watch, ShutdownWatch};
+pub use shutdown::{spawn_shutdown_watch, ShutdownWatch};
 pub use throttle::{SendLimiter, ThrottleConfig, ThrottleError, ThrottleState, WaitMode};

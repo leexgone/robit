@@ -835,6 +835,8 @@ Bot 宿主不能用 `tokio::signal::ctrl_c()` 一条通道了事：它依赖 Win
 
 两级语义：第一次请求 `cancel()` token 走优雅收尾，第二次 `std::process::exit(1)` 强退。**EOF 不等于终止请求**——stdin 常被重定向到 `NUL` / `/dev/null`（服务化、CI），误判会让 bot 启动瞬间自杀。
 
+**字节通道必须跑在独立 OS 线程上，不能用 `tokio::io::stdin()`**：后者把读派进 runtime 的 blocking 线程池，而阻塞在 `ReadFile` 上的线程无法被 `abort()` 取消。后果极隐蔽——优雅收尾全部跑完、日志打到最后一行、锁也释放了，async main 正常返回，然后 `Runtime::drop` 按文档「waits forever」无限等待，进程就是不退。改用 `std::thread`（detach）后它不是 runtime task，drop 不等它，进程返回时由 OS 终止。可复现判据：`crates/robit-chatbot/examples/shutdown_probe.rs` + `probe_harness.ps1` 的三模式对照（OS 线程 EXITED / 不起监听 EXITED / `--tokio-stdin` HUNG）。
+
 配套的退出保证（缺一不可，否则仍会退不掉）：
 
 - 出站 HTTP 一律带超时（QQ API 总超时 30s；媒体下载用 `read_timeout` 而非总超时，避免误杀大文件慢速下载）。原因：`handle_message` 在主循环 `select!` 的**臂内部**被 await，卡住即整个循环不再轮询 `shutdown` 分支。

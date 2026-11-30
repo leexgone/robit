@@ -31,6 +31,12 @@
   - 接线：两个 bot 的 `main.rs` 嵌套 `select!` 全部替换为「起 watch + `manager.run().await`」；`robit-chatbot` 的 tokio 依赖加 `signal` feature。
   - 测试：`shutdown.rs` 7 条（ETX 检出、`0x1c` 与混合输入检出、EOF/普通输入不触发、无信号时不自行取消、watch 初始未取消、中断字节集合精确）。`scan_for_intr` 抽成对任意 `AsyncRead` 生效，使正解路径能脱离真实 stdin 单测。
 
+- **上一条修复自身引入的挂死：stdin 监听用 `tokio::io::stdin()` 导致进程优雅收尾后仍不退出**（同日跟进修复，实测复现并证伪）。现象：独立 PowerShell 里第一次 Ctrl+C **日志完整走完**（`Received shutdown request` → `Agent stopped` → `bot has stopped` → `Deleted lock file`，全程 203ms），但进程不退出；第二次 Ctrl+C 才以 `process::exit(1)` 退出（非零码，即用户看到的"错误退出"）。
+  - **机理**：`tokio::io::stdin()` 把读派进 runtime 的 **blocking 线程池**，阻塞在 `ReadFile` 上的线程**无法被 `JoinHandle::abort()` 取消**。async main 正常返回后 `#[tokio::main]` 丢 Runtime，按文档「*blocks until all spawned work has been stopped … this implementation waits forever*」无限等待。第二次 Ctrl+C 之所以能退，是因为 `abort()` 同样停不掉那个任务、`ctrl_c` 监听器仍在，计数走到 2 触发强退分支。
+  - **修法**：字节扫描改跑在 `std::thread`（detach）上，经 `CancellationToken` 跨线程置位。它不是 runtime task，`Runtime::drop` 不会等它，进程正常返回时由 OS 终止。代价是无法主动停止（持续持有 stdin 读），故必须在其它 stdin 消费者之后启动（robit-wechat 扫码登录读配对码在前，顺序天然满足）。
+  - **可复现证据**：新增 `crates/robit-chatbot/examples/shutdown_probe.rs` + `probe_harness.ps1`（.NET Process 持有 stdin 写端、不写不关）。三模式对照实测：默认（OS 线程）**EXITED 371ms** / `--no-watch` **EXITED 374ms** / `--tokio-stdin`（复现旧写法）**HUNG**。
+  - 顺带移除 `cancel_on_shutdown_request`（只覆盖两条通道的半成品 API，易误用）；`scan_for_intr` 改为对 `std::io::Read` 泛型，字节通道测试转为同步、更快也更直接。新增回归守卫 `watch_does_not_leave_runtime_blocking_work`（计时判据，局限已在注释里写明：stdin 恰为 EOF 时抓不到回归，权威判据仍是探针）。
+
 - **Bot 关闭时「等在途回合」只脱钩不停止，导致进程退不掉**。`drain_agents` 原实现是 `timeout(grace, async { for t in tasks { t.await } })`——超时一到整个 async block 被 drop，**里面的 `JoinHandle` 跟着被 drop，而 drop JoinHandle 只是脱钩、任务照跑**，日志写着 "abandoning in-flight turns" 却什么都没停。之后 `#[tokio::main]` 丢 Runtime，按 tokio 文档「*blocks until all spawned work has been stopped … this implementation waits forever*」，进程永远退不掉。同时 `AgentHandle { message_tx, task, session_id, .. }` 那个 `..` 字面上把 `turn_cancel` 丢了，压根没有取消手段。
   - 改为**三级升级**：① 关输入 + 等 `SHUTDOWN_GRACE`(15s) 让在途回合自然跑完；② 超时 → 对每个会话 `turn_cancel.cancel()`（复用本次新增的回合取消），再等 `CANCEL_GRACE`(5s)；③ 仍活的 → `JoinHandle::abort()` 硬停。全程用 `is_finished()` 轮询而非「在可被丢弃的 future 里 await」，保证 JoinHandle 始终可 abort。
   - `grace` / `cancel_grace` 提为参数，使升级链路可在测试里用毫秒级窗口真实走一遍（两条新测试合计 0.5s，而非睡满 20s）。
