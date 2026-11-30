@@ -92,6 +92,11 @@
   - **要做的事**：① `bash` 改 `spawn()` 保留 `Child`，把 `child.wait()` 与 `ctx.cancel_token.cancelled()` 一起 select，取消时 `child.kill()` 并回收；② 其余长耗时工具（`read` 大文件、`grep`/`find` 大目录、`generate_image` 轮询）按需轮询 token；③ 取消后工具结果的归档语义要与回合取消对齐（已执行部分如何回填、避免悬空 `tool_calls`）。
   - **Windows 难点（设计时必须先定）**：`bash` 走 `cmd /c`（`bash.rs:178`），杀父进程**不会**连带杀孙子进程。需要 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）或 `taskkill /T /F`，否则"取消"后编译/测试进程仍在后台跑。Unix 侧对应进程组 `killpg`。
   - **验收**：跑一条长命令（如 `cargo build`）期间触发取消，断言子进程树在有限时间内消失、且会话仍能正常接下一轮（不留悬空 `tool_calls`）。
+- [ ] **技能回合（`run_skill_turn`）无取消检查点，`/stop` 在此期间如实但错误地回「没有进行中的回合」**——2026-11-30 记账，同日接线 `[app] max_steps` 时发现。
+  - **现状**：`run_skill_turn` 由 `run()` 直接调用，绕过了 `run_agent_loop` 那层 `turn_cancel.begin()` / `end()` 封装。后果两条：① 循环内没有取消检查点，技能回合一旦开跑就停不下；② `active` 标记从未置位，此时用户发 `/stop`，Bot 回「ℹ️ 当前没有进行中的回合，已请求取消后台任务」而回合其实还在跑——回显不可信（该回显本身是诚实的，是它判定的依据缺了技能这条路）。
+  - **另一处不对齐**：技能循环也不累计检查 `max_tool_calls_per_turn`（主循环每步都查），一步并行调多个工具时可远超 30。步数上限现已与主循环同源（读同一个 `self.max_loop_iterations`），余下两项待补。
+  - **建议修法**：让技能回合**复用** `run_agent_loop`（注入技能系统消息后走同一条循环），而不是维护第二份循环——本次修 `max_steps` 已经暴露出「两份循环各自漂移」的成本：裸字面量 20 在第二份里独立存在了很久。
+  - **验收**：技能回合执行中发 `/stop`，断言回显为「已停止」、服务商请求数不再增长、会话不留悬空 `tool_calls`。
 - [ ] 对话历史持久化（保存到 `~/.robit/sessions/`）
 - [ ] 多会话管理完善
 
