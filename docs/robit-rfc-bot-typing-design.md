@@ -5,7 +5,7 @@
 - **版本基准**：robit **0.5.1**（`main` @ `d9ea180`）——文中行号均按此基线核实；协议 SDK 为 crates.io 依赖 `weixin-agent` **0.3.0**
 - **影响面**：`weixin-agent`（上游 API 增补，0.4.0）、`robit-chatbot`（adapter.rs / frontend.rs / manager.rs，含 `PlatformCaps` 一次性破坏重构）、`robit-wechat`（platform.rs）、`robit-ai`（config.rs）；QQ / 飞书零行为变化
 - **状态**：方向已确认（W-D 终态 + 接受 `PlatformCaps` 破坏重构，2026-11-23 维护者拍板）；**上游路径待定**——weixin-agent 为**第三方库**（`github.com/spensercai/weixin-agent-sdk-rs`，作者 spensercai，非 robit 维护者所有），路径 A 不适用，B/C 取舍待维护者判断（§7.1）
-- **实施进度**（2026-12-02 更新）：①chatbot 层抽象已发布（main 0.6.0，后续 main 演进至 0.9.0）；②上游 [PR #4](https://github.com/SpenserCai/weixin-agent-sdk-rs/pull/4) 仍 OPEN（等待 review，继续挂）；③`feat/wechat-typing` 已 rebase 到 main 0.9.0（失败集与 main 逐一同=零回归，环境性 tempdir 用例除外），TurnCancel 语义复查完成（§3.5 已更新：所有取消路径发 TurnComplete，F2 完整）；④**vendoring 形态 B 已落地**（docs/robit-rfc-weixin-agent-vendoring.md）：协议层内嵌 `crates/robit-wechat/src/weixin_agent/`，上游依赖与 `[patch.crates-io]` 已移除，发布链门禁解除——本分支可合 main；⑤**真机探针已定案**（§11.1，2026-12-02）：P1 阳性、P4 无 -2、5s 刷新稳定，`typing` 默认值翻转为 `true`，附带修复硬 abort 滞留灯（`2d25f17`）
+- **实施进度**（2026-12-02 更新）：①chatbot 层抽象已发布（main 0.6.0，后续 main 演进至 0.9.0）；②上游 [PR #4](https://github.com/SpenserCai/weixin-agent-sdk-rs/pull/4) 仍 OPEN（等待 review，继续挂）；③`feat/wechat-typing` 已 rebase 到 main 0.9.0（失败集与 main 逐一同=零回归，环境性 tempdir 用例除外），TurnCancel 语义复查完成（§3.5 已更新：所有取消路径发 TurnComplete，F2 完整）；④**vendoring 形态 B 已落地**（docs/robit-rfc-weixin-agent-vendoring.md）：协议层内嵌 `crates/robit-wechat/src/weixin_agent/`，上游依赖与 `[patch.crates-io]` 已移除，发布链门禁解除——本分支可合 main；⑤**真机探针已定案**（§11.1，2026-12-02）：P1 阳性、P4 无 -2、5s 刷新稳定，`typing` 默认值翻转为 `true`，附带修复硬 abort 滞留灯（`2d25f17`）；⑥**已合 main 并随 v0.10.0 发布**（2026-12-02，merge `702dcdf`，crates.io + 三平台产物齐）
 
 ## 1. 背景与问题
 
