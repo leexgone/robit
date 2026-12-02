@@ -19,7 +19,7 @@ use robit_ai::config::RobitConfig;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use weixin_agent::{LoginStatus, QrLoginSession, StandaloneQrLogin, WeixinConfig};
+use crate::weixin_agent::{LoginStatus, QrLoginSession, StandaloneQrLogin, WeixinConfig};
 
 use crate::state::WechatState;
 
@@ -83,7 +83,7 @@ pub async fn run_login(working_dir: &Path, config: &RobitConfig) -> Result<(), S
         .and_then(|c| c.wechat_bot.as_ref());
     let mut base_url = section
         .and_then(|s| s.base_url.clone())
-        .unwrap_or_else(|| weixin_agent::config::DEFAULT_BASE_URL.to_string());
+        .unwrap_or_else(|| crate::weixin_agent::config::DEFAULT_BASE_URL.to_string());
 
     let existing = WechatState::load(working_dir);
     let local_tokens: Vec<String> = existing
@@ -245,9 +245,10 @@ pub async fn run_login(working_dir: &Path, config: &RobitConfig) -> Result<(), S
                     println!("   现在可以启动 bot: robit-wechat -w <工作目录>");
                     return Ok(());
                 }
-                // `LoginStatus` is non-exhaustive; future statuses keep the
-                // login alive instead of aborting.
-                _ => {}
+                // Exhaustive match: the vendored `LoginStatus` is in this crate,
+                // so a revendor introducing a new status fails compilation here
+                // and forces an explicit decision (VENDOR.md sync checklist) —
+                // no silent "keep waiting" fallthrough.
             }
         }
     }

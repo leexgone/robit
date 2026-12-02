@@ -1,0 +1,2 @@
+# Vendored third-party protocol SDK — exclude from language stats; sync via tools/revendor.ps1
+crates/robit-wechat/src/weixin_agent/** linguist-vendored

@@ -34,12 +34,13 @@ use robit_chatbot::throttle::{SendLimiter, ThrottleConfig, ThrottleError, WaitMo
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
-use weixin_agent::{
+use crate::weixin_agent::{
     MediaInfo, MediaType, MessageContext, MessageHandler, TokenStaleInfo, WeixinClient,
     WeixinConfig,
 };
 
 use crate::state::WechatState;
+use crate::typing::{SdkTyping, TypingController};
 
 /// Server-side anti-flood code: `{"ret":-2,"errmsg":"prepare failed"}`.
 ///
@@ -64,6 +65,11 @@ pub struct WechatConfig {
     pub rate_limit: ThrottleConfig,
     /// Progress-hint policy override from config; `None` = platform default.
     pub progress_hint: Option<HintPolicy>,
+    /// Native typing indicator switch (default `true` — real-device probe
+    /// confirmed the client renders it, design §11; set `false` to opt out).
+    pub typing: bool,
+    /// Typing refresh cadence (`Duration::ZERO` = send once, no refresh).
+    pub typing_refresh: Duration,
 }
 
 impl WechatConfig {
@@ -102,6 +108,10 @@ impl WechatConfig {
             progress_hint: section
                 .and_then(|s| s.progress_hint.as_deref())
                 .and_then(parse_hint_policy),
+            typing: section.and_then(|s| s.typing).unwrap_or(true),
+            typing_refresh: Duration::from_secs(
+                section.and_then(|s| s.typing_refresh_secs).unwrap_or(10),
+            ),
         })
     }
 
@@ -144,6 +154,9 @@ pub struct WechatPlatformAdapter {
     working_dir: PathBuf,
     /// Progress-hint policy override from config (`None` = platform default).
     progress_hint: Option<HintPolicy>,
+    /// Native typing lifecycle (`None` = disabled by config). Policy only —
+    /// protocol calls delegate to the SDK (see `crate::typing`).
+    typing: Option<TypingController>,
 }
 
 /// Parse `[channels.wechat_bot].progress_hint`. Unrecognized values warn once
@@ -168,10 +181,10 @@ fn parse_hint_policy(raw: &str) -> Option<HintPolicy> {
 /// Deliberately narrow: only the explicit `-2` code counts. Other `Error::Api`
 /// values include HTTP status codes synthesized by the SDK's `api_post` /
 /// `api_get` paths (so a 502 is *not* a rate limit).
-fn is_anti_flood(error: &weixin_agent::Error) -> bool {
+fn is_anti_flood(error: &crate::weixin_agent::Error) -> bool {
     matches!(
         error,
-        weixin_agent::Error::Api { errcode, .. } if *errcode == ERRCODE_ANTI_FLOOD
+        crate::weixin_agent::Error::Api { errcode, .. } if *errcode == ERRCODE_ANTI_FLOOD
     )
 }
 
@@ -259,6 +272,13 @@ impl WechatPlatformAdapter {
             shutdown: shutdown.clone(),
             working_dir: config.working_dir.clone(),
             progress_hint: config.progress_hint,
+            typing: config.typing.then(|| {
+                TypingController::new(
+                    Arc::new(SdkTyping(Arc::clone(&client))),
+                    config.typing_refresh,
+                    shutdown.clone(),
+                )
+            }),
         });
 
         info!(
@@ -382,7 +402,7 @@ impl WechatPlatformAdapter {
     /// cooldown, is logged once per incident with actionable guidance, and
     /// surfaces as [`AgentError::RateLimited`] so hosts can tell it apart from
     /// permanent failures. Everything else stays a generic internal error.
-    async fn map_send_error(&self, error: weixin_agent::Error) -> AgentError {
+    async fn map_send_error(&self, error: crate::weixin_agent::Error) -> AgentError {
         if is_anti_flood(&error) {
             let cooldown = self.throttle.config().cooldown;
             let fresh = self.throttle.note_throttled(cooldown);
@@ -487,7 +507,7 @@ struct WechatHandlerBridge {
 
 #[async_trait]
 impl MessageHandler for WechatHandlerBridge {
-    async fn on_message(&self, ctx: &MessageContext) -> weixin_agent::Result<()> {
+    async fn on_message(&self, ctx: &MessageContext) -> crate::weixin_agent::Result<()> {
         let peer = ctx.from.clone();
         if peer.is_empty() {
             return Ok(());
@@ -539,7 +559,7 @@ impl MessageHandler for WechatHandlerBridge {
         Ok(())
     }
 
-    async fn on_sync_buf_updated(&self, sync_buf: &str) -> weixin_agent::Result<()> {
+    async fn on_sync_buf_updated(&self, sync_buf: &str) -> crate::weixin_agent::Result<()> {
         let mut state = self.state.lock().await;
         state.update_sync_buf(sync_buf);
         if let Err(e) = state.save(&self.working_dir) {
@@ -548,7 +568,7 @@ impl MessageHandler for WechatHandlerBridge {
         Ok(())
     }
 
-    async fn on_token_stale(&self, _info: &TokenStaleInfo) -> weixin_agent::Result<()> {
+    async fn on_token_stale(&self, _info: &TokenStaleInfo) -> crate::weixin_agent::Result<()> {
         // Terminal: polling can't recover without a fresh QR login.
         self.token_stale.store(true, Ordering::SeqCst);
         self.poll_cancel.cancel();
@@ -592,13 +612,17 @@ impl WechatHandlerBridge {
 }
 
 /// MIME type for an inbound media item.
+///
+/// Exhaustive by design: the vendored `MediaType` lives in this crate, so its
+/// `#[non_exhaustive]` no longer suppresses the compiler's exhaustiveness
+/// check — a revendor that adds a variant fails here loudly instead of
+/// silently falling through (VENDOR.md sync checklist).
 fn mime_for_media(media_type: MediaType) -> String {
     match media_type {
         MediaType::Image => "image/jpeg",
         MediaType::Video => "video/mp4",
         MediaType::Voice => "audio/silk",
         MediaType::File => "application/octet-stream",
-        _ => "application/octet-stream",
     }
     .to_string()
 }
@@ -620,7 +644,6 @@ fn inbound_media_filename(media: &MediaInfo) -> String {
         MediaType::Image => "image.jpg".to_string(),
         MediaType::Video => "video.mp4".to_string(),
         MediaType::Voice => "voice.silk".to_string(),
-        _ => "media.bin".to_string(),
     };
     format!("wx-{}-{}", ts, base)
 }
@@ -669,6 +692,29 @@ impl PlatformAdapter for WechatPlatformAdapter {
     fn hint_policy(&self) -> HintPolicy {
         self.progress_hint
             .unwrap_or_else(|| Self::capabilities().progress_hints)
+    }
+
+    /// Per-channel typing policy: the config gate (default on since the
+    /// real-device probe confirmed client rendering, design §11), not the raw
+    /// capability — WeChat supports typing and lights it unless the operator
+    /// opts out with `typing = false`.
+    fn typing_enabled(&self) -> bool {
+        self.typing.is_some()
+    }
+
+    /// Busy-state signal: resolve the peer's current context token and hand
+    /// the transition to the typing controller, which spawns all HTTP work
+    /// and returns promptly (trait contract). Typing bypasses the message
+    /// send budget — sendtyping is a separate endpoint that produces no
+    /// chat message; the controller paces itself (refresh cadence + breaker).
+    async fn set_typing(&self, chat_id: &str, active: bool) -> Result<()> {
+        let Some(controller) = &self.typing else {
+            return Ok(());
+        };
+        let peer = peer_from_chat_id(chat_id)?;
+        let token = self.outbound_context_token(peer).await;
+        controller.set(peer, active, token).await;
+        Ok(())
     }
 
     async fn send_message(&self, chat_id: &str, text: &str) -> Result<SendResult> {
@@ -793,7 +839,7 @@ mod tests {
 
     #[test]
     fn anti_flood_is_only_errcode_minus_two() {
-        let flood = weixin_agent::Error::Api {
+        let flood = crate::weixin_agent::Error::Api {
             errcode: -2,
             errmsg: "prepare failed".to_string(),
         };
@@ -802,7 +848,7 @@ mod tests {
         // -14 (stale token), HTTP-status codes and zero must NOT be treated as
         // rate limiting: only the explicit anti-flood code is transient.
         for code in [-14, 0, 400, 429, 500] {
-            let other = weixin_agent::Error::Api {
+            let other = crate::weixin_agent::Error::Api {
                 errcode: code,
                 errmsg: "no".to_string(),
             };
@@ -902,5 +948,43 @@ mod tests {
         let cfg = WechatConfig::from_config(&config, &dir).unwrap();
         assert_eq!(cfg.bot_token, "tok-from-config");
         std::fs::remove_file(WechatState::path(&dir)).ok();
+    }
+
+    #[test]
+    fn from_config_typing_defaults_on() {
+        let toml_str = r#"
+            [providers.x]
+            base_url = "https://x"
+            api_key = "k"
+            [[providers.x.models]]
+            id = "m"
+            [channels.wechat_bot]
+            bot_token = "tok"
+        "#;
+        let config: RobitConfig = toml::from_str(toml_str).unwrap();
+        let dir = std::env::temp_dir().join("robit-wechat-typing-default-test");
+        let cfg = WechatConfig::from_config(&config, &dir).unwrap();
+        assert!(cfg.typing, "typing defaults on: real-device probe (2026-12-02) confirmed client rendering");
+        assert_eq!(cfg.typing_refresh, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn from_config_typing_override() {
+        let toml_str = r#"
+            [providers.x]
+            base_url = "https://x"
+            api_key = "k"
+            [[providers.x.models]]
+            id = "m"
+            [channels.wechat_bot]
+            bot_token = "tok"
+            typing = false
+            typing_refresh_secs = 0
+        "#;
+        let config: RobitConfig = toml::from_str(toml_str).unwrap();
+        let dir = std::env::temp_dir().join("robit-wechat-typing-override-test");
+        let cfg = WechatConfig::from_config(&config, &dir).unwrap();
+        assert!(!cfg.typing, "operator opt-out must be honored");
+        assert_eq!(cfg.typing_refresh, Duration::ZERO, "0 = send once, no refresh");
     }
 }

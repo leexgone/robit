@@ -40,8 +40,18 @@ futures-util = "0.3"
 tokio-util = "0.7"
 # WebSocket（robit-qq 使用）
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
-# 微信 iLink Bot 协议 SDK（robit-wechat 使用，纯协议层，不耦合 OpenClaw）
-weixin-agent = "0.3"
+# weixin-agent 协议层依赖（vendored 于 crates/robit-wechat/src/weixin_agent/，
+# 见其 VENDOR.md；上游 ≥0.4 发版回退 registry 依赖时把 weixin-agent = "0.4"
+# 加回本清单，随 vendored 目录移除一并处理）
+serde_repr = "0.1"
+aes = "0.8"
+ecb = "0.1"
+cipher = { version = "0.4", features = ["block-padding"] }
+md-5 = "0.10"
+rand = "0.9"
+dashmap = "6"
+url = "2"
+urlencoding = "2"
 # 终端二维码渲染（robit-wechat 扫码登录）
 qrcode = "0.14"
 # HTTP 客户端（默认用 rustls，纯 Rust 实现，避免 OpenSSL C 编译依赖）

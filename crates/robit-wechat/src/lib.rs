@@ -11,5 +11,11 @@
 pub mod login;
 pub mod platform;
 pub mod state;
+mod typing;
+
+/// Vendored Weixin iLink Bot protocol SDK (MIT) — deltas & discipline in
+/// `src/weixin_agent/VENDOR.md`. Do not extend; upstream improvements land
+/// there first (design: docs/robit-rfc-weixin-agent-vendoring.md).
+pub(crate) mod weixin_agent;
 
 pub use platform::{WechatConfig, WechatPlatformAdapter};

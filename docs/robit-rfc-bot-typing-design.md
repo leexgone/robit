@@ -5,6 +5,7 @@
 - **版本基准**：robit **0.5.1**（`main` @ `d9ea180`）——文中行号均按此基线核实；协议 SDK 为 crates.io 依赖 `weixin-agent` **0.3.0**
 - **影响面**：`weixin-agent`（上游 API 增补，0.4.0）、`robit-chatbot`（adapter.rs / frontend.rs / manager.rs，含 `PlatformCaps` 一次性破坏重构）、`robit-wechat`（platform.rs）、`robit-ai`（config.rs）；QQ / 飞书零行为变化
 - **状态**：方向已确认（W-D 终态 + 接受 `PlatformCaps` 破坏重构，2026-11-23 维护者拍板）；**上游路径待定**——weixin-agent 为**第三方库**（`github.com/spensercai/weixin-agent-sdk-rs`，作者 spensercai，非 robit 维护者所有），路径 A 不适用，B/C 取舍待维护者判断（§7.1）
+- **实施进度**（2026-12-02 更新）：①chatbot 层抽象已发布（main 0.6.0，后续 main 演进至 0.9.0）；②上游 [PR #4](https://github.com/SpenserCai/weixin-agent-sdk-rs/pull/4) 仍 OPEN（等待 review，继续挂）；③`feat/wechat-typing` 已 rebase 到 main 0.9.0（失败集与 main 逐一同=零回归，环境性 tempdir 用例除外），TurnCancel 语义复查完成（§3.5 已更新：所有取消路径发 TurnComplete，F2 完整）；④**vendoring 形态 B 已落地**（docs/robit-rfc-weixin-agent-vendoring.md）：协议层内嵌 `crates/robit-wechat/src/weixin_agent/`，上游依赖与 `[patch.crates-io]` 已移除，发布链门禁解除——本分支可合 main；⑤**真机探针已定案**（§11.1，2026-12-02）：P1 阳性、P4 无 -2、5s 刷新稳定，`typing` 默认值翻转为 `true`，附带修复硬 abort 滞留灯（`2d25f17`）
 
 ## 1. 背景与问题
 
@@ -224,7 +225,7 @@ async fn request_tool_confirmation(&self, info: &ToolCallInfo) -> Result<bool> {
 | M3 | `route_user_input` 死句柄重生注入成功（:440-443） | 同上 |
 | M4 | `inject_message` 两分支汇合后（:496，save 前） | 同上（宿主注入轮同等待遇） |
 
-`/stop` **不需要独立挂点**：`FrontendMessage::Cancel` 只取消异步后台任务（`robit-agent/src/agent.rs:421-424`），同步轮次仍跑到自然收口并发 TurnComplete → F2 灭灯。typing 跟随**真实**轮次结束，比"停止信号已发送"更诚实。
+`/stop` **不需要独立挂点**（0.9.0 语义复查确认）：main 新增的 `TurnCancel` 已让同步回合可被真正中断（step 边界与逐 chunk 检查点），但**所有取消路径都以 `AgentEvent::TurnComplete` 收尾**（step 边界中断、SSE mid-stream 中断、max_steps 触顶、工具批上限——上游带测试断言"前端收到已取消提示 + TurnComplete"）。typing 的 F2 灭灯因此自动覆盖，且中断轮次的灭灯延迟从"跑完为止"降为亚秒级。`/context` 的 Manager 本地快照主路径不进 Agent、不点亮（快响应非轮次）；schedule 触发经 `inject_message` 投递，由 M4 覆盖点亮。
 
 ## 4. 生命周期状态机与边界情形
 
@@ -248,7 +249,7 @@ async fn request_tool_confirmation(&self, info: &ToolCallInfo) -> Result<bool> {
 | 手动确认等待 | 灭灯；决议后复亮 | F4 |
 | auto_approve | 不暂停（confirmer 立即返回，避免 cancel/send 抖动） | F4 守卫 |
 | 中途出错 | Error 臂灭灯 + 错误通知照发 | F3 |
-| `/stop`（同步轮次进行中） | 轮次自然收口后灭灯 | §3.5 说明 |
+| `/stop`（同步轮次进行中，0.9.0 TurnCancel） | 中断路径同样发 TurnComplete → F2 灭灯（亚秒级） | §3.5 复查 |
 | `/stop`（空闲） | typing 本就 off，无动作 | 状态机 |
 | 死句柄重生 | 新 frontend 期望态全新；adapter per-chat 状态格幂等，重复 true 不重起任务 | §6.3 |
 | 会话空闲驱逐 | busy 会话不被驱逐（`manager.rs:1032`）；驱逐必发生在灭灯后 | 既有守卫 |
@@ -327,12 +328,13 @@ impl MessageSender {
 ### 6.1 配置面（robit-ai config.rs WechatBotConfig :319-337）
 
 ```rust
-/// Native typing indicator switch. Default false until real-device
-/// verification (§11) completes; flip the default in a later release.
+/// Native typing indicator switch (default `true`). The protocol layer is
+/// vendored in-crate with client-level typing built in. Verified against the
+/// real client (§11.1). Set `false` to opt out.
 #[serde(default)]
 pub typing: Option<bool>,
-/// Typing refresh interval in seconds (default 5; 0 = no refresh).
-/// Tune per §11 probe results.
+/// Typing refresh interval in seconds (default 10; 0 = no refresh).
+/// 5s/10s both verified stable; 10s halves request volume.
 #[serde(default)]
 pub typing_refresh_secs: Option<u64>,
 ```
@@ -516,15 +518,28 @@ v1 的 W-C（robit 内置协议客户端）虽不依赖上游排期，但把协�
 
 探针结论回填本文档 §6 参数，再开默认值翻转 PR。
 
+### 11.1 探针结论（2026-12-02 实测，robit-wechat 本体路径 + debug 日志取证）
+
+| # | 结果 | 依据与决定 |
+|---|---|---|
+| P1 | **阳性：客户端渲染 typing**。1:1 bot 会话内可见"正在输入"态 | 两轮长回合实测（5s 刷新全程 ret:0）。**决定：`typing` 默认值翻转为 `true`**。注意一个黑盒细节：回合已发出完成消息后又挂死在无超时 I/O 的场景下，持续 87s 的刷新未观察到显示；而正常执行工具的 60s 回合显示稳定。渲染规则未成文，保持 5s 刷新即可 |
+| P2 | 灭灯依赖我方显式 cancel（status=2，ret:0），F2 挂点时序观感正常（回复到达即"完成"态） | 任意出站消息是否自动清除未单独验证——我方总是显式 cancel，无影响 |
+| P3 | 5.0–5.1s 刷新节奏下显示连续稳定，两轮共 ~30 发零失败；**追加实测 10s 节奏显示同样稳定**（2026-12-02） | **默认刷新间隔改为 10s**（调用量减半，每 60s 回合 ≈ 7 发）；熔断阈值 3 次不动 |
+| P4 | **未观测到 -2**，sendtyping 不占消息反刷配额（87s 连发 17 次期间 sendMessage 正常） | §6.4 冷却联动**不实现**，维持"独立端点、自行节流"设计 |
+| P5 | ticket 当日内有效（缓存命中 + 重取均 ret:0）；24h TTL 为上游既有语义，未跨日验证 | 不动 |
+| P6 | 未单独实测；F4 与 F2 同路径，风险低 | 待有用户反馈再查 |
+
+附带收获（边界修复，commit `2d25f17`）：drain_agents 第 3 级硬 abort 不给任务发 `TurnComplete` 的机会，typing 灯会滞留常亮——manager 现于 abort 前代调 `notify_turn_aborted()` 灭灯（幂等）。
+
 ## 12. 风险
 
 | 风险 | 缓解 |
 |---|---|
 | 上游排期不可控（路径 B/C） | §7.3 门禁把等待隔离在 feature 分支，main 随时可发；fork delta 极小（~60 行）易合并；优先转化为路径 A/B |
 | fork 与上游漂移 | delta 严格限 §5、定期 rebase、不含 robit 专属逻辑；上游合入即删 fork |
-| 客户端 typing 显示语义未实测（P1/P2） | 默认关 + Stage 0 探针门禁；钩子 best-effort，最坏退回"无 typing"现状 |
-| sendtyping 共享反刷惩罚（P4） | 保守刷新间隔 + 熔断 + 自身退避；探针证实后加冷却联动 |
-| 进程崩溃时 typing 滞留 | 客户端侧过期兜底（P1 实测）；优雅关停路径已覆盖 |
+| 客户端 typing 显示语义未实测（P1/P2） | ~~默认关 + Stage 0 探针门禁~~ **已定案（§11.1，2026-12-02）：P1 阳性，默认开**；钩子 best-effort，最坏退回"无 typing"现状 |
+| sendtyping 共享反刷惩罚（P4） | **探针未观测到（§11.1）**；保守刷新间隔 + 熔断保留，冷却联动不实现 |
+| 进程崩溃时 typing 滞留 | 优雅关停已覆盖（含硬 abort 代灭灯，§11.1 附带修复）；客户端侧过期 TTL 未实测，崩溃后显示滞留无害且无法控制 |
 | 钩子阻塞关键路径 | trait 契约"立即返回"+ adapter 全 spawn 实现；代码评审检查项 |
 | `PlatformCaps` 破坏波及下游自定义 adapter | §8 迁移示例 + CHANGELOG 明示；`non_exhaustive`+`Default` 保证此后不再破坏 |
 
