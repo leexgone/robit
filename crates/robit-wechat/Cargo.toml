@@ -19,7 +19,6 @@ robit-agent = { workspace = true }
 robit-ai = { workspace = true }
 tokio = { workspace = true, features = ["net", "signal", "io-std", "io-util"] }
 tokio-util = { workspace = true, features = ["rt"] }
-weixin-agent.workspace = true
 qrcode.workspace = true
 async-trait.workspace = true
 serde.workspace = true

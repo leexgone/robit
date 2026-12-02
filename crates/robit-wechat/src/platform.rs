@@ -34,7 +34,7 @@ use robit_chatbot::throttle::{SendLimiter, ThrottleConfig, ThrottleError, WaitMo
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
-use weixin_agent::{
+use crate::weixin_agent::{
     MediaInfo, MediaType, MessageContext, MessageHandler, TokenStaleInfo, WeixinClient,
     WeixinConfig,
 };
@@ -181,10 +181,10 @@ fn parse_hint_policy(raw: &str) -> Option<HintPolicy> {
 /// Deliberately narrow: only the explicit `-2` code counts. Other `Error::Api`
 /// values include HTTP status codes synthesized by the SDK's `api_post` /
 /// `api_get` paths (so a 502 is *not* a rate limit).
-fn is_anti_flood(error: &weixin_agent::Error) -> bool {
+fn is_anti_flood(error: &crate::weixin_agent::Error) -> bool {
     matches!(
         error,
-        weixin_agent::Error::Api { errcode, .. } if *errcode == ERRCODE_ANTI_FLOOD
+        crate::weixin_agent::Error::Api { errcode, .. } if *errcode == ERRCODE_ANTI_FLOOD
     )
 }
 
@@ -402,7 +402,7 @@ impl WechatPlatformAdapter {
     /// cooldown, is logged once per incident with actionable guidance, and
     /// surfaces as [`AgentError::RateLimited`] so hosts can tell it apart from
     /// permanent failures. Everything else stays a generic internal error.
-    async fn map_send_error(&self, error: weixin_agent::Error) -> AgentError {
+    async fn map_send_error(&self, error: crate::weixin_agent::Error) -> AgentError {
         if is_anti_flood(&error) {
             let cooldown = self.throttle.config().cooldown;
             let fresh = self.throttle.note_throttled(cooldown);
@@ -507,7 +507,7 @@ struct WechatHandlerBridge {
 
 #[async_trait]
 impl MessageHandler for WechatHandlerBridge {
-    async fn on_message(&self, ctx: &MessageContext) -> weixin_agent::Result<()> {
+    async fn on_message(&self, ctx: &MessageContext) -> crate::weixin_agent::Result<()> {
         let peer = ctx.from.clone();
         if peer.is_empty() {
             return Ok(());
@@ -559,7 +559,7 @@ impl MessageHandler for WechatHandlerBridge {
         Ok(())
     }
 
-    async fn on_sync_buf_updated(&self, sync_buf: &str) -> weixin_agent::Result<()> {
+    async fn on_sync_buf_updated(&self, sync_buf: &str) -> crate::weixin_agent::Result<()> {
         let mut state = self.state.lock().await;
         state.update_sync_buf(sync_buf);
         if let Err(e) = state.save(&self.working_dir) {
@@ -568,7 +568,7 @@ impl MessageHandler for WechatHandlerBridge {
         Ok(())
     }
 
-    async fn on_token_stale(&self, _info: &TokenStaleInfo) -> weixin_agent::Result<()> {
+    async fn on_token_stale(&self, _info: &TokenStaleInfo) -> crate::weixin_agent::Result<()> {
         // Terminal: polling can't recover without a fresh QR login.
         self.token_stale.store(true, Ordering::SeqCst);
         self.poll_cancel.cancel();
@@ -835,7 +835,7 @@ mod tests {
 
     #[test]
     fn anti_flood_is_only_errcode_minus_two() {
-        let flood = weixin_agent::Error::Api {
+        let flood = crate::weixin_agent::Error::Api {
             errcode: -2,
             errmsg: "prepare failed".to_string(),
         };
@@ -844,7 +844,7 @@ mod tests {
         // -14 (stale token), HTTP-status codes and zero must NOT be treated as
         // rate limiting: only the explicit anti-flood code is transient.
         for code in [-14, 0, 400, 429, 500] {
-            let other = weixin_agent::Error::Api {
+            let other = crate::weixin_agent::Error::Api {
                 errcode: code,
                 errmsg: "no".to_string(),
             };

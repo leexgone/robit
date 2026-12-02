@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-use weixin_agent::WeixinClient;
+use crate::weixin_agent::WeixinClient;
 
 /// Transport seam over the SDK's client-level typing API.
 ///
@@ -24,9 +24,9 @@ use weixin_agent::WeixinClient;
 #[async_trait]
 pub trait TypingTransport: Send + Sync {
     /// Light the typing indicator for a peer.
-    async fn typing(&self, peer: &str, context_token: Option<&str>) -> weixin_agent::Result<()>;
+    async fn typing(&self, peer: &str, context_token: Option<&str>) -> crate::weixin_agent::Result<()>;
     /// Cancel the typing indicator for a peer.
-    async fn cancel(&self, peer: &str, context_token: Option<&str>) -> weixin_agent::Result<()>;
+    async fn cancel(&self, peer: &str, context_token: Option<&str>) -> crate::weixin_agent::Result<()>;
 }
 
 /// Production transport: delegates to the SDK client, no protocol code.
@@ -34,10 +34,10 @@ pub struct SdkTyping(pub Arc<WeixinClient>);
 
 #[async_trait]
 impl TypingTransport for SdkTyping {
-    async fn typing(&self, peer: &str, context_token: Option<&str>) -> weixin_agent::Result<()> {
+    async fn typing(&self, peer: &str, context_token: Option<&str>) -> crate::weixin_agent::Result<()> {
         self.0.send_typing(peer, context_token).await
     }
-    async fn cancel(&self, peer: &str, context_token: Option<&str>) -> weixin_agent::Result<()> {
+    async fn cancel(&self, peer: &str, context_token: Option<&str>) -> crate::weixin_agent::Result<()> {
         self.0.cancel_typing(peer, context_token).await
     }
 }
@@ -199,19 +199,19 @@ mod tests {
 
     #[async_trait]
     impl TypingTransport for MockTransport {
-        async fn typing(&self, peer: &str, _token: Option<&str>) -> weixin_agent::Result<()> {
+        async fn typing(&self, peer: &str, _token: Option<&str>) -> crate::weixin_agent::Result<()> {
             self.calls.lock().unwrap().push((peer.to_string(), true));
             let mut n = self.fail_first.lock().unwrap();
             if *n > 0 {
                 *n -= 1;
-                return Err(weixin_agent::Error::Api {
+                return Err(crate::weixin_agent::Error::Api {
                     errcode: -1,
                     errmsg: "mock failure".into(),
                 });
             }
             Ok(())
         }
-        async fn cancel(&self, peer: &str, _token: Option<&str>) -> weixin_agent::Result<()> {
+        async fn cancel(&self, peer: &str, _token: Option<&str>) -> crate::weixin_agent::Result<()> {
             self.calls.lock().unwrap().push((peer.to_string(), false));
             Ok(())
         }
