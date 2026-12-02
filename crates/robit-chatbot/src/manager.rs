@@ -1268,15 +1268,22 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             return;
         }
 
-        // (chat_id, turn_cancel, task)：三个都得留着，否则无法升级。
-        let mut pending: Vec<(String, robit_agent::TurnCancel, tokio::task::JoinHandle<()>)> =
-            Vec::with_capacity(handles.len());
+        // (chat_id, turn_cancel, frontend, task)：四个都得留着，否则无法升级
+        // ——frontend 是第 3 级 abort 前灭 typing 灯的唯一途径（任务被硬停后
+        // 不会发 TurnComplete，F2 挂点永远不会执行）。
+        let mut pending: Vec<(
+            String,
+            robit_agent::TurnCancel,
+            Arc<ChatbotFrontend>,
+            tokio::task::JoinHandle<()>,
+        )> = Vec::with_capacity(handles.len());
         for (chat_id, handle) in handles {
             let AgentHandle {
                 message_tx,
                 task,
                 session_id,
                 turn_cancel,
+                frontend,
                 ..
             } = handle;
             // 关掉输入通道：Agent 处理完当前回合后会在 `recv()` 上拿到 None 并退出。
@@ -1286,11 +1293,16 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
                 chat_id,
                 session_id
             );
-            pending.push((chat_id, turn_cancel, task));
+            pending.push((chat_id, turn_cancel, frontend, task));
         }
 
-        let alive = |pending: &[(String, robit_agent::TurnCancel, tokio::task::JoinHandle<()>)]| {
-            pending.iter().filter(|(_, _, t)| !t.is_finished()).count()
+        let alive = |pending: &[(
+            String,
+            robit_agent::TurnCancel,
+            Arc<ChatbotFrontend>,
+            tokio::task::JoinHandle<()>,
+        )]| {
+            pending.iter().filter(|(_, _, _, t)| !t.is_finished()).count()
         };
 
         // 第 1 级：给在途回合自然跑完的窗口。
@@ -1311,7 +1323,7 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
                 grace,
                 alive(&pending)
             );
-            for (chat_id, tc, task) in pending.iter_mut() {
+            for (chat_id, tc, _frontend, task) in pending.iter_mut() {
                 if !task.is_finished() && tc.cancel() {
                     tracing::debug!("Cancelled in-flight turn of chat {}", chat_id);
                 }
@@ -1324,12 +1336,15 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
 
         // 第 3 级：取消点也救不了的（卡在无超时的外部 I/O 里），硬停。
         // 走到这里说明任务持有者不可控；留着它们只会让整个进程退不出去。
-        for (chat_id, _, task) in pending.iter_mut() {
+        for (chat_id, _, frontend, task) in pending.iter_mut() {
             if !task.is_finished() {
                 tracing::warn!(
                     "Chat {} agent task survived cancel; aborting it to let the process exit",
                     chat_id
                 );
+                // abort 不给任务任何执行机会——TurnComplete 永远不会发，
+                // typing 灯只能由我们隔着 Arc 替它灭掉（幂等）。
+                frontend.notify_turn_aborted().await;
                 task.abort();
             }
         }
@@ -1580,6 +1595,8 @@ mod tests {
         /// tests prove the bridge routes hints through the adapter's
         /// best-effort path instead of the plain `send` default.
         skip_best_effort: AtomicBool,
+        /// Recorded `set_typing` transitions, in call order.
+        typing: std::sync::Mutex<Vec<(String, bool)>>,
     }
 
     #[allow(dead_code)]
@@ -1589,6 +1606,7 @@ mod tests {
                 events: Mutex::new(VecDeque::new()),
                 sent: std::sync::Mutex::new(Vec::new()),
                 skip_best_effort: AtomicBool::new(false),
+                typing: std::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -1606,6 +1624,10 @@ mod tests {
 
         fn sent(&self) -> Vec<(String, String)> {
             self.sent.lock().unwrap().clone()
+        }
+
+        fn typing_calls(&self) -> Vec<(String, bool)> {
+            self.typing.lock().unwrap().clone()
         }
     }
 
@@ -1642,6 +1664,10 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+        }
+        async fn set_typing(&self, chat_id: &str, active: bool) -> robit_agent::error::Result<()> {
+            self.typing.lock().unwrap().push((chat_id.to_string(), active));
+            Ok(())
         }
     }
 
@@ -2148,14 +2174,20 @@ mod tests {
         task: tokio::task::JoinHandle<()>,
         turn_cancel: robit_agent::TurnCancel,
     ) {
-        let frontend = Arc::new(ChatbotFrontend::new(
-            chat_id.to_string(),
-            session_id.to_string(),
-            Arc::clone(&manager.platform_sender),
-            Arc::clone(&manager.confirmer),
-            Arc::clone(&manager.db),
-            false,
-        ));
+        let frontend = Arc::new(
+            ChatbotFrontend::new(
+                chat_id.to_string(),
+                session_id.to_string(),
+                Arc::clone(&manager.platform_sender),
+                Arc::clone(&manager.confirmer),
+                Arc::clone(&manager.db),
+                false,
+            )
+            // Drain 链路测的是「回合死了之后」的状态清理，typing 门必须开着
+            // 才能观察第 3 级 abort 的代灭灯（其余 drain 测试不受影响：
+            // 合成任务不发任何事件，除显式点亮外零 typing 调用）。
+            .with_typing_enabled(true),
+        );
         let (tx, _rx) = mpsc::channel::<FrontendMessage>(1);
         manager.agents.lock().await.insert(
             chat_id.to_string(),
@@ -2255,6 +2287,74 @@ mod tests {
             "取消无效的任务必须被 abort，否则它会一直活着；\
              只要还有活的 spawn 任务，进程退出时 Runtime::drop 就会无限等待"
         );
+    }
+
+    /// 第 3 级 abort 的副作用清理：任务被硬停后没机会发 `TurnComplete`，
+    /// F2 灭灯挂点永远不会跑——manager 必须隔着 Arc 代它灭掉 typing 灯。
+    /// 否则适配器的刷新循环会无限重发 sendtyping（2026-12-02 真机探针
+    /// 实测到该形态：回合卡在无超时 I/O，灯亮了整整 87 秒直到进程退出）。
+    #[tokio::test]
+    async fn drain_abort_clears_typing_indicator() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RunningFlag(Arc<AtomicBool>);
+        impl Drop for RunningFlag {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = make_manager(dir.path().to_path_buf(), offline_config());
+        let running = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&running);
+        let task = tokio::spawn(async move {
+            let _g = RunningFlag(flag);
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        insert_handle_with_task(
+            &manager,
+            "chat-stubborn-typing",
+            "s-stubborn-typing",
+            task,
+            robit_agent::TurnCancel::new(),
+        )
+        .await;
+
+        // 模拟回合开始的 F1 点亮（真实路径即 manager.route_user_input 的这句）
+        {
+            let agents = manager.agents.lock().await;
+            agents
+                .get("chat-stubborn-typing")
+                .unwrap()
+                .frontend
+                .notify_turn_started()
+                .await;
+        }
+        assert_eq!(
+            manager.platform.typing_calls(),
+            vec![("chat-stubborn-typing".to_string(), true)]
+        );
+
+        manager
+            .drain_agents(Duration::from_millis(60), Duration::from_millis(60))
+            .await;
+
+        let calls = manager.platform.typing_calls();
+        assert!(
+            calls.contains(&("chat-stubborn-typing".to_string(), false)),
+            "硬 abort 必须代任务灭灯，否则 typing 刷新循环永不停止；实际调用序列: {calls:?}"
+        );
+        assert_eq!(
+            calls.iter().filter(|(_, on)| !on).count(),
+            1,
+            "灭灯必须幂等（dedup），不得重复打平台钩子"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!running.load(Ordering::SeqCst), "任务仍应被硬停");
     }
 
     #[tokio::test]

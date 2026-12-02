@@ -213,6 +213,17 @@ impl ChatbotFrontend {
         self.set_typing_state(true).await;
     }
 
+    /// Force the busy indicator off when a turn ends **without any completion
+    /// event** — the manager's hard-abort path (drain stage 3) kills the task
+    /// before it can emit `TurnComplete`, so the F2 hook never runs. Without
+    /// this the platform's typing refresh loop would stay lit indefinitely.
+    /// Idempotent (deduped by [`Self::set_typing_state`]); also clears `busy`
+    /// so session bookkeeping stays consistent.
+    pub async fn notify_turn_aborted(&self) {
+        self.busy.store(false, Ordering::Relaxed);
+        self.set_typing_state(false).await;
+    }
+
     /// Save an assistant message to the database.
     async fn save_assistant_message(&self, content: &str) {
         let db = self.db.lock().await;
