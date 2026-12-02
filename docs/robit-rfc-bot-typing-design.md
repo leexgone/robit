@@ -225,7 +225,7 @@ async fn request_tool_confirmation(&self, info: &ToolCallInfo) -> Result<bool> {
 | M3 | `route_user_input` 死句柄重生注入成功（:440-443） | 同上 |
 | M4 | `inject_message` 两分支汇合后（:496，save 前） | 同上（宿主注入轮同等待遇） |
 
-`/stop` **不需要独立挂点**：`FrontendMessage::Cancel` 只取消异步后台任务（`robit-agent/src/agent.rs:421-424`），同步轮次仍跑到自然收口并发 TurnComplete → F2 灭灯。typing 跟随**真实**轮次结束，比"停止信号已发送"更诚实。
+`/stop` **不需要独立挂点**（0.9.0 语义复查确认）：main 新增的 `TurnCancel` 已让同步回合可被真正中断（step 边界与逐 chunk 检查点），但**所有取消路径都以 `AgentEvent::TurnComplete` 收尾**（step 边界中断、SSE mid-stream 中断、max_steps 触顶、工具批上限——上游带测试断言"前端收到已取消提示 + TurnComplete"）。typing 的 F2 灭灯因此自动覆盖，且中断轮次的灭灯延迟从"跑完为止"降为亚秒级。`/context` 的 Manager 本地快照主路径不进 Agent、不点亮（快响应非轮次）；schedule 触发经 `inject_message` 投递，由 M4 覆盖点亮。
 
 ## 4. 生命周期状态机与边界情形
 
@@ -249,7 +249,7 @@ async fn request_tool_confirmation(&self, info: &ToolCallInfo) -> Result<bool> {
 | 手动确认等待 | 灭灯；决议后复亮 | F4 |
 | auto_approve | 不暂停（confirmer 立即返回，避免 cancel/send 抖动） | F4 守卫 |
 | 中途出错 | Error 臂灭灯 + 错误通知照发 | F3 |
-| `/stop`（同步轮次进行中） | 轮次自然收口后灭灯 | §3.5 说明 |
+| `/stop`（同步轮次进行中，0.9.0 TurnCancel） | 中断路径同样发 TurnComplete → F2 灭灯（亚秒级） | §3.5 复查 |
 | `/stop`（空闲） | typing 本就 off，无动作 | 状态机 |
 | 死句柄重生 | 新 frontend 期望态全新；adapter per-chat 状态格幂等，重复 true 不重起任务 | §6.3 |
 | 会话空闲驱逐 | busy 会话不被驱逐（`manager.rs:1032`）；驱逐必发生在灭灯后 | 既有守卫 |
