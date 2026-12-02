@@ -41,3 +41,5 @@ data
 
 # generated image output (generate_image tool default save dir)
 /images/
+# vendored weixin-agent 的 media 模块（协议层 MIME 工具）——排除在上面全局 media/ 规则之外
+!crates/robit-wechat/src/weixin_agent/media/

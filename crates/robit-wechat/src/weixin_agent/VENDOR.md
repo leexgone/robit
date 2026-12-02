@@ -1,0 +1,32 @@
+# Vendored: weixin-agent
+
+| 项 | 值 |
+|---|---|
+| 上游仓库 | https://github.com/SpenserCai/weixin-agent-sdk-rs (MIT, © 2026 Spenser Cai) |
+| 基线 | tag/commit `b9332db`（= crates.io **0.3.0**，2026-08-13） |
+| 导入日期 | 2026-12-02 |
+| 许可证副本 | `crates/robit-wechat/vendor-licenses/weixin-agent-LICENSE` |
+| 设计文档 | `docs/robit-rfc-weixin-agent-vendoring.md`（同步/回退 runbook 见其 §9） |
+
+## Delta 清单（相对上游 0.3.0 的全部差异）
+
+1. **typing API 增补**（= 上游 [PR #4](https://github.com/SpenserCai/weixin-agent-sdk-rs/pull/4)，fork 分支 `typing-client-api` @ `b87cabe`，随上游合并而消失）：
+   - `WeixinClient::send_typing / cancel_typing`（client 级入口）
+   - `MessageSender::set_typing` 共享内部实现；`MessageContext::send_typing/cancel_typing` 改为委托
+   - `messaging::send::build_typing_request` 请求构造 + 2 个线格式单测
+2. **路径重写**（vendoring 机械变换）：所有 `crate::` → `crate::weixin_agent::`；`lib.rs` → `mod.rs`（crate 级 lint 属性替换为 mod 级 allow 集，doc 头改写）。
+3. **依赖对齐**（manifest 层，见 robit-wechat/Cargo.toml）：reqwest 改用 workspace 的 `default-features=false + rustls`（上游 manifest 含 default-tls）+ 显式 `gzip`；base64 0.22 → workspace 0.23（所用 API 相同）。
+
+## 纪律
+
+- 本目录内**禁止**新增上游没有的功能；新需求先提上游 PR，合并后经 `tools/revendor.ps1` 同步。
+- 上游 0.4.0（含 PR #4）发布到 crates.io 后，按设计文档 §9.2 回退到 registry 依赖并删除本目录。
+
+## 重新同步（revendor）步骤
+
+```powershell
+# 1) 更新上游克隆：git -C E:\GitHub\weixin-agent-sdk-rs fetch --all --tags
+# 2) 运行：pwsh -File tools/revendor.ps1 -UpstreamRef <新tag或commit>
+# 3) 人工审阅 git diff，确认仅含 delta 清单所列差异
+# 4) cargo test -p robit-wechat（含上游随迁单测）
+```
