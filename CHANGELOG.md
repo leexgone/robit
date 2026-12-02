@@ -10,7 +10,7 @@
 
 ### Added
 
-- **robit-wechat / 原生输入状态（typing，W-D 实现）**：`[channels.wechat_bot]` 增 `typing` 开关（**缺省开**——真机探针已定案客户端渲染该状态，见 `docs/robit-rfc-bot-typing-design.md` §11.1）与 `typing_refresh_secs`（默认 5s，0 = 只发一次不刷新）；新 `typing` 模块承载 per-chat 状态格（幂等迁移、定时刷新、连续 3 次失败熔断降级、shutdown token 级联、best-effort 非阻塞），协议委托 vendored SDK 的 client 级 `send_typing/cancel_typing`。typing 走独立 sendtyping 端点，实测不占消息反刷配额（探针未观测到 -2 波及 sendMessage）。
+- **robit-wechat / 原生输入状态（typing，W-D 实现）**：`[channels.wechat_bot]` 增 `typing` 开关（**缺省开**——真机探针已定案客户端渲染该状态，见 `docs/robit-rfc-bot-typing-design.md` §11.1）与 `typing_refresh_secs`（默认 10s——5s/10s 两档实测显示均稳定，10s 调用量减半；0 = 只发一次不刷新）；新 `typing` 模块承载 per-chat 状态格（幂等迁移、定时刷新、连续 3 次失败熔断降级、shutdown token 级联、best-effort 非阻塞），协议委托 vendored SDK 的 client 级 `send_typing/cancel_typing`。typing 走独立 sendtyping 端点，实测不占消息反刷配额（探针未观测到 -2 波及 sendMessage）。日志策略：sendtyping/getconfig 的 HTTP 请求响应降为 TRACE（刷新节奏不再刷 DEBUG 日志），回合开始/结束保持 DEBUG，失败一律 WARN（含 cancel 失败，原 DEBUG 提升）；vendored delta 已记录（VENDOR.md 第 4 条）。
 - **robit-chatbot / 硬 abort 代灭 typing 灯**：`drain_agents` 第 3 级 `task.abort()` 卡在无超时 I/O 的回合时不给任务发 `TurnComplete` 的机会，typing 灯会滞留常亮；现由 manager 于 abort 前代调 `ChatbotFrontend::notify_turn_aborted()` 幂等灭灯（真机探针实测到 87s 常亮形态后的修复）。
 - **robit-wechat / weixin-agent 协议层 vendored（形态 B，设计 `docs/robit-rfc-weixin-agent-vendoring.md`）**：上游 0.3.0（MIT，`b9332db`）+ client 级 typing 增补（= 上游 [PR #4](https://github.com/SpenserCai/weixin-agent-sdk-rs/pull/4)）内嵌 `src/weixin_agent/`，不再依赖 registry `weixin-agent`——typing 摆脱上游发版排期，且 crates.io 发布链零中断（区别于独立 crate 形态）。LICENSE 副本 + VENDOR.md（基线/delta/runbook）+ `tools/revendor.ps1` 同步脚本就位；上游 0.4.0 发布后按设计 §9.2 回退 registry 依赖（十分钟级）。robit-wechat `license` 字段改为 `Apache-2.0 AND MIT`。附带依赖治理：reqwest 统一 workspace rustls 栈（不再引入 default-tls/openssl）。
 

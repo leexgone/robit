@@ -16,6 +16,7 @@
    - `messaging::send::build_typing_request` 请求构造 + 2 个线格式单测
 2. **路径重写**（vendoring 机械变换）：所有 `crate::` → `crate::weixin_agent::`；`lib.rs` → `mod.rs`（crate 级 lint 属性替换为 mod 级 allow 集，doc 头改写）。
 3. **依赖对齐**（manifest 层，见 robit-wechat/Cargo.toml）：reqwest 改用 workspace 的 `default-features=false + rustls`（上游 manifest 含 default-tls）+ 显式 `gzip`；base64 0.22 → workspace 0.23（所用 API 相同）。
+4. **typing 端点日志降级**（robit 侧日志策略，revendor 后需重新套用）：`api/client.rs` **纯新增** `post_raw_traced`/`post_json_traced`（tracing 宏调用点要求 const level，无法参数化，故以孪生函数替代；上游 `post_raw`/`post_json` 零修改），`sendtyping` 与 `getconfig` 两个调用点改走 traced 变体——请求/响应日志 DEBUG → TRACE，10s 刷新节奏不再刷 DEBUG 日志；其余端点行为不变，失败路径（`log_transport_failure` 与上层熔断 warn）不受影响。
 
 ## 纪律
 

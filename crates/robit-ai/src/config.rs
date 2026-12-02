@@ -375,8 +375,9 @@ pub struct WechatBotConfig {
     /// (docs/robit-rfc-bot-typing-design.md §11). Set `false` to opt out.
     #[serde(default)]
     pub typing: Option<bool>,
-    /// Typing refresh interval in seconds (default 5; 0 = send once, no
-    /// refresh). The server accepts the 5s cadence with zero ret=-2 responses.
+    /// Typing refresh interval in seconds (default 10; 0 = send once, no
+    /// refresh). Both the 5s and 10s cadences verified on the real client
+    /// (zero ret=-2); 10s halves the request volume per turn.
     #[serde(default)]
     pub typing_refresh_secs: Option<u64>,
     /// Outbound rate limiting. The section being absent means "defaults",

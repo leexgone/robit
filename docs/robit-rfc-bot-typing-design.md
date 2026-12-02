@@ -328,12 +328,13 @@ impl MessageSender {
 ### 6.1 配置面（robit-ai config.rs WechatBotConfig :319-337）
 
 ```rust
-/// Native typing indicator switch. Default false until real-device
-/// verification (§11) completes; flip the default in a later release.
+/// Native typing indicator switch (default `true`). The protocol layer is
+/// vendored in-crate with client-level typing built in. Verified against the
+/// real client (§11.1). Set `false` to opt out.
 #[serde(default)]
 pub typing: Option<bool>,
-/// Typing refresh interval in seconds (default 5; 0 = no refresh).
-/// Tune per §11 probe results.
+/// Typing refresh interval in seconds (default 10; 0 = no refresh).
+/// 5s/10s both verified stable; 10s halves request volume.
 #[serde(default)]
 pub typing_refresh_secs: Option<u64>,
 ```
@@ -523,7 +524,7 @@ v1 的 W-C（robit 内置协议客户端）虽不依赖上游排期，但把协�
 |---|---|---|
 | P1 | **阳性：客户端渲染 typing**。1:1 bot 会话内可见"正在输入"态 | 两轮长回合实测（5s 刷新全程 ret:0）。**决定：`typing` 默认值翻转为 `true`**。注意一个黑盒细节：回合已发出完成消息后又挂死在无超时 I/O 的场景下，持续 87s 的刷新未观察到显示；而正常执行工具的 60s 回合显示稳定。渲染规则未成文，保持 5s 刷新即可 |
 | P2 | 灭灯依赖我方显式 cancel（status=2，ret:0），F2 挂点时序观感正常（回复到达即"完成"态） | 任意出站消息是否自动清除未单独验证——我方总是显式 cancel，无影响 |
-| P3 | 5.0–5.1s 刷新节奏下显示连续稳定，两轮共 ~30 发零失败 | 刷新默认 5s 维持；熔断阈值 3 次不动 |
+| P3 | 5.0–5.1s 刷新节奏下显示连续稳定，两轮共 ~30 发零失败；**追加实测 10s 节奏显示同样稳定**（2026-12-02） | **默认刷新间隔改为 10s**（调用量减半，每 60s 回合 ≈ 7 发）；熔断阈值 3 次不动 |
 | P4 | **未观测到 -2**，sendtyping 不占消息反刷配额（87s 连发 17 次期间 sendMessage 正常） | §6.4 冷却联动**不实现**，维持"独立端点、自行节流"设计 |
 | P5 | ticket 当日内有效（缓存命中 + 重取均 ret:0）；24h TTL 为上游既有语义，未跨日验证 | 不动 |
 | P6 | 未单独实测；F4 与 F2 同路径，风险低 | 待有用户反馈再查 |

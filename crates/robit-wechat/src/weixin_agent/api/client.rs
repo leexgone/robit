@@ -181,6 +181,59 @@ impl HttpApiClient {
         Ok(raw)
     }
 
+    /// TRACE-logging twin of [`Self::post_raw`] (identical transport; only the
+    /// request/response log level differs). Typing endpoints (`sendtyping` /
+    /// `getconfig`) use this so the periodic refresh cadence does not flood
+    /// DEBUG logs — robit-side logging policy, recorded in VENDOR.md's delta
+    /// list (re-apply on revendor). Kept additive (upstream `post_raw`
+    /// untouched) because tracing macro callsites need const levels and
+    /// cannot take a runtime parameter.
+    async fn post_raw_traced(
+        &self,
+        endpoint: &str,
+        body: &impl serde::Serialize,
+        timeout: Option<Duration>,
+    ) -> Result<String> {
+        let url = format!("{}{endpoint}", self.base_url);
+        let body_str = serde_json::to_string(body)?;
+        tracing::trace!(
+            url = redact::redact_url(&url),
+            body = redact::redact_body_default(&body_str),
+            "POST"
+        );
+
+        let mut builder = self.http.post(&url).body(body_str);
+        if let Some(t) = timeout {
+            builder = builder.timeout(t);
+        }
+        for (k, v) in self.post_headers() {
+            builder = builder.header(k, v);
+        }
+
+        let response = match builder.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let err = Error::Http(e);
+                log_transport_failure("POST", &url, timeout, &err);
+                return Err(err);
+            }
+        };
+        let status = response.status();
+        let raw = response.text().await?;
+        tracing::trace!(
+            status = %status,
+            body = redact::redact_body_default(&raw),
+            "response"
+        );
+        if !status.is_success() {
+            return Err(Error::Api {
+                errcode: i32::from(status.as_u16()),
+                errmsg: raw,
+            });
+        }
+        Ok(raw)
+    }
+
     async fn post_json<T: serde::de::DeserializeOwned>(
         &self,
         endpoint: &str,
@@ -188,6 +241,18 @@ impl HttpApiClient {
         timeout: Option<Duration>,
     ) -> Result<T> {
         let raw = self.post_raw(endpoint, body, timeout).await?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// [`Self::post_json`] with TRACE request/response logs
+    /// (see [`Self::post_raw_traced`]).
+    async fn post_json_traced<T: serde::de::DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        body: &impl serde::Serialize,
+        timeout: Option<Duration>,
+    ) -> Result<T> {
+        let raw = self.post_raw_traced(endpoint, body, timeout).await?;
         Ok(serde_json::from_str(&raw)?)
     }
 
@@ -254,7 +319,7 @@ impl HttpApiClient {
             context_token: context_token.map(String::from),
             base_info: self.base_info(),
         };
-        self.post_json(
+        self.post_json_traced(
             "ilink/bot/getconfig",
             &body,
             Some(Duration::from_millis(DEFAULT_CONFIG_TIMEOUT_MS)),
@@ -265,7 +330,7 @@ impl HttpApiClient {
     /// Send a typing indicator.
     pub async fn send_typing(&self, request: &SendTypingRequest) -> Result<()> {
         let _: serde_json::Value = self
-            .post_json(
+            .post_json_traced(
                 "ilink/bot/sendtyping",
                 request,
                 Some(Duration::from_millis(DEFAULT_CONFIG_TIMEOUT_MS)),

@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::warn;
 use crate::weixin_agent::WeixinClient;
 
 /// Transport seam over the SDK's client-level typing API.
@@ -115,7 +115,7 @@ impl TypingController {
             let peer = peer.to_string();
             tokio::spawn(async move {
                 if let Err(e) = transport.cancel(&peer, context_token.as_deref()).await {
-                    debug!("WeChat typing cancel failed for {}: {}", peer, e);
+                    warn!("WeChat typing cancel failed for {}: {}", peer, e);
                 }
             });
         }

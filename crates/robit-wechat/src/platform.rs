@@ -110,7 +110,7 @@ impl WechatConfig {
                 .and_then(parse_hint_policy),
             typing: section.and_then(|s| s.typing).unwrap_or(true),
             typing_refresh: Duration::from_secs(
-                section.and_then(|s| s.typing_refresh_secs).unwrap_or(5),
+                section.and_then(|s| s.typing_refresh_secs).unwrap_or(10),
             ),
         })
     }
@@ -965,7 +965,7 @@ mod tests {
         let dir = std::env::temp_dir().join("robit-wechat-typing-default-test");
         let cfg = WechatConfig::from_config(&config, &dir).unwrap();
         assert!(cfg.typing, "typing defaults on: real-device probe (2026-12-02) confirmed client rendering");
-        assert_eq!(cfg.typing_refresh, Duration::from_secs(5));
+        assert_eq!(cfg.typing_refresh, Duration::from_secs(10));
     }
 
     #[test]
