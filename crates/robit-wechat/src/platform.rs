@@ -65,8 +65,8 @@ pub struct WechatConfig {
     pub rate_limit: ThrottleConfig,
     /// Progress-hint policy override from config; `None` = platform default.
     pub progress_hint: Option<HintPolicy>,
-    /// Native typing indicator switch (default `false`; flipped only after
-    /// the real-device probe gate, design §11).
+    /// Native typing indicator switch (default `true` — real-device probe
+    /// confirmed the client renders it, design §11; set `false` to opt out).
     pub typing: bool,
     /// Typing refresh cadence (`Duration::ZERO` = send once, no refresh).
     pub typing_refresh: Duration,
@@ -108,7 +108,7 @@ impl WechatConfig {
             progress_hint: section
                 .and_then(|s| s.progress_hint.as_deref())
                 .and_then(parse_hint_policy),
-            typing: section.and_then(|s| s.typing).unwrap_or(false),
+            typing: section.and_then(|s| s.typing).unwrap_or(true),
             typing_refresh: Duration::from_secs(
                 section.and_then(|s| s.typing_refresh_secs).unwrap_or(5),
             ),
@@ -694,9 +694,10 @@ impl PlatformAdapter for WechatPlatformAdapter {
             .unwrap_or_else(|| Self::capabilities().progress_hints)
     }
 
-    /// Per-channel typing policy: the config gate (default off), not the raw
-    /// capability — WeChat supports typing but keeps it disabled until the
-    /// operator enables it (probe-gated rollout, design §8).
+    /// Per-channel typing policy: the config gate (default on since the
+    /// real-device probe confirmed client rendering, design §11), not the raw
+    /// capability — WeChat supports typing and lights it unless the operator
+    /// opts out with `typing = false`.
     fn typing_enabled(&self) -> bool {
         self.typing.is_some()
     }
@@ -950,7 +951,7 @@ mod tests {
     }
 
     #[test]
-    fn from_config_typing_defaults_off() {
+    fn from_config_typing_defaults_on() {
         let toml_str = r#"
             [providers.x]
             base_url = "https://x"
@@ -963,7 +964,7 @@ mod tests {
         let config: RobitConfig = toml::from_str(toml_str).unwrap();
         let dir = std::env::temp_dir().join("robit-wechat-typing-default-test");
         let cfg = WechatConfig::from_config(&config, &dir).unwrap();
-        assert!(!cfg.typing, "typing must default to off (probe-gated rollout)");
+        assert!(cfg.typing, "typing defaults on: real-device probe (2026-12-02) confirmed client rendering");
         assert_eq!(cfg.typing_refresh, Duration::from_secs(5));
     }
 
@@ -977,13 +978,13 @@ mod tests {
             id = "m"
             [channels.wechat_bot]
             bot_token = "tok"
-            typing = true
+            typing = false
             typing_refresh_secs = 0
         "#;
         let config: RobitConfig = toml::from_str(toml_str).unwrap();
         let dir = std::env::temp_dir().join("robit-wechat-typing-override-test");
         let cfg = WechatConfig::from_config(&config, &dir).unwrap();
-        assert!(cfg.typing);
+        assert!(!cfg.typing, "operator opt-out must be honored");
         assert_eq!(cfg.typing_refresh, Duration::ZERO, "0 = send once, no refresh");
     }
 }

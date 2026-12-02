@@ -105,7 +105,7 @@ crates/robit-wechat/
 ## 7. 发布链与分支策略
 
 1. **改动全在 `feat/wechat-typing` 分支**：删 `[patch.crates-io]` → 落 vendored 目录与依赖治理 → 修 import/测试。本地克隆 `E:\GitHub\weixin-agent-sdk-rs` 退为"上游同步工具仓"。
-2. 验证通过后**合 main**（typing 默认关，main 行为与 0.6.0 一致；vendored 协议层与上游 0.3.0 等价 + typing 纯增补）。
+2. 验证通过后**合 main**（typing 缺省开——真机探针已定案阳性，见 typing 设计 §11.1；vendored 协议层与上游 0.3.0 等价 + typing 纯增补）。
 3. 发版（0.6.1 或并入下个计划版本）：publish-crates 正常——robit-wechat 无任何非 registry 依赖。
 4. **双轨纪律**：上游 PR #4 继续等待；**vendored 内禁止新增上游没有的功能**（typing delta 是唯一例外且已有 PR 在途），新需求一律先上游后同步。
 

@@ -369,13 +369,14 @@ pub struct WechatBotConfig {
     /// Unset (or unrecognized) follows the platform default (WeChat: `off`).
     #[serde(default)]
     pub progress_hint: Option<String>,
-    /// Native typing indicator switch (default `false`). Requires the
-    /// weixin-agent client-level typing API (≥ 0.4); rollout is gated on
-    /// real-device verification (docs/robit-rfc-bot-typing-design.md §11).
+    /// Native typing indicator switch (default `true`). The protocol layer is
+    /// vendored in-crate with client-level typing built in, so no external SDK
+    /// version dependency. Verified against the real client
+    /// (docs/robit-rfc-bot-typing-design.md §11). Set `false` to opt out.
     #[serde(default)]
     pub typing: Option<bool>,
     /// Typing refresh interval in seconds (default 5; 0 = send once, no
-    /// refresh). Tune per the probe results.
+    /// refresh). The server accepts the 5s cadence with zero ret=-2 responses.
     #[serde(default)]
     pub typing_refresh_secs: Option<u64>,
     /// Outbound rate limiting. The section being absent means "defaults",
