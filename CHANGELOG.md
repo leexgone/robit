@@ -10,7 +10,8 @@
 
 ### Added
 
-- **robit-wechat / 原生输入状态（typing，W-D 实现）**：`[channels.wechat_bot]` 增 `typing` 开关（缺省关，真机探针门禁后翻转）与 `typing_refresh_secs`（默认 5s，0 = 只发一次不刷新）；新 `typing` 模块承载 per-chat 状态格（幂等迁移、定时刷新、连续 3 次失败熔断降级、shutdown token 级联、best-effort 非阻塞），协议委托 SDK client 级 `send_typing/cancel_typing`。typing 走独立 sendtyping 端点，不占消息反刷配额。开发期经 `[patch.crates-io]` 指向本地 SDK 克隆（上游 delta = [PR #4](https://github.com/SpenserCai/weixin-agent-sdk-rs/pull/4)，提交件 `docs/upstream-pr-weixin-agent-typing.md`）。
+- **robit-wechat / 原生输入状态（typing，W-D 实现）**：`[channels.wechat_bot]` 增 `typing` 开关（缺省关，真机探针门禁后翻转）与 `typing_refresh_secs`（默认 5s，0 = 只发一次不刷新）；新 `typing` 模块承载 per-chat 状态格（幂等迁移、定时刷新、连续 3 次失败熔断降级、shutdown token 级联、best-effort 非阻塞），协议委托 vendored SDK 的 client 级 `send_typing/cancel_typing`。typing 走独立 sendtyping 端点，不占消息反刷配额。
+- **robit-wechat / weixin-agent 协议层 vendored（形态 B，设计 `docs/robit-rfc-weixin-agent-vendoring.md`）**：上游 0.3.0（MIT，`b9332db`）+ client 级 typing 增补（= 上游 [PR #4](https://github.com/SpenserCai/weixin-agent-sdk-rs/pull/4)）内嵌 `src/weixin_agent/`，不再依赖 registry `weixin-agent`——typing 摆脱上游发版排期，且 crates.io 发布链零中断（区别于独立 crate 形态）。LICENSE 副本 + VENDOR.md（基线/delta/runbook）+ `tools/revendor.ps1` 同步脚本就位；上游 0.4.0 发布后按设计 §9.2 回退 registry 依赖（十分钟级）。robit-wechat `license` 字段改为 `Apache-2.0 AND MIT`。附带依赖治理：reqwest 统一 workspace rustls 栈（不再引入 default-tls/openssl）。
 
 ## [0.9.0] - 2026-11-30
 

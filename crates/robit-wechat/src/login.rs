@@ -245,9 +245,10 @@ pub async fn run_login(working_dir: &Path, config: &RobitConfig) -> Result<(), S
                     println!("   现在可以启动 bot: robit-wechat -w <工作目录>");
                     return Ok(());
                 }
-                // `LoginStatus` is non-exhaustive; future statuses keep the
-                // login alive instead of aborting.
-                _ => {}
+                // Exhaustive match: the vendored `LoginStatus` is in this crate,
+                // so a revendor introducing a new status fails compilation here
+                // and forces an explicit decision (VENDOR.md sync checklist) —
+                // no silent "keep waiting" fallthrough.
             }
         }
     }

@@ -612,13 +612,17 @@ impl WechatHandlerBridge {
 }
 
 /// MIME type for an inbound media item.
+///
+/// Exhaustive by design: the vendored `MediaType` lives in this crate, so its
+/// `#[non_exhaustive]` no longer suppresses the compiler's exhaustiveness
+/// check — a revendor that adds a variant fails here loudly instead of
+/// silently falling through (VENDOR.md sync checklist).
 fn mime_for_media(media_type: MediaType) -> String {
     match media_type {
         MediaType::Image => "image/jpeg",
         MediaType::Video => "video/mp4",
         MediaType::Voice => "audio/silk",
         MediaType::File => "application/octet-stream",
-        _ => "application/octet-stream",
     }
     .to_string()
 }
@@ -640,7 +644,6 @@ fn inbound_media_filename(media: &MediaInfo) -> String {
         MediaType::Image => "image.jpg".to_string(),
         MediaType::Video => "video.mp4".to_string(),
         MediaType::Voice => "voice.silk".to_string(),
-        _ => "media.bin".to_string(),
     };
     format!("wx-{}-{}", ts, base)
 }

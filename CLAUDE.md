@@ -19,7 +19,7 @@
 | `crates/robit-chatbot` | 多会话 Bot 基础设施，提供 `PlatformAdapter` trait 和 `ChatbotManager`。QQ 和飞书等平台接入的共享基座。依赖 `robit-agent`、`robit-ai` |
 | `crates/robit-feishu` | _（计划）_ 飞书前端，实现 `PlatformAdapter` trait |
 | `crates/robit-qq` | QQ 前端，实现 `PlatformAdapter` trait（QQ 官方 Bot WebSocket 网关 + HTTP 发消息），二进制名 `robit-qq`。依赖 `robit-chatbot` |
-| `crates/robit-wechat` | 微信前端，实现 `PlatformAdapter` trait（微信官方 iLink Bot 渠道，长轮询收消息 + HTTP 发消息 + CDN 媒体 AES 解密），二进制名 `robit-wechat`。协议层依赖 `weixin-agent` crate；`robit-wechat login` 扫码换取长期 `bot_token`（存 `.robit/wechat-state.json`）。依赖 `robit-chatbot` |
+| `crates/robit-wechat` | 微信前端，实现 `PlatformAdapter` trait（微信官方 iLink Bot 渠道，长轮询收消息 + HTTP 发消息 + CDN 媒体 AES 解密），二进制名 `robit-wechat`。协议层 vendored（`src/weixin_agent/`，weixin-agent 0.3.0+typing，MIT，见 VENDOR.md）；`robit-wechat login` 扫码换取长期 `bot_token`（存 `.robit/wechat-state.json`）。依赖 `robit-chatbot` |
 | `crates/robit-web` | Web 前端桥基座：`AgentEvent` 官方 JSON 序列化 schema（`WebEvent`）、broadcast 扇出 + 工具确认槽位的通用 `Frontend` 实现（`WebFrontend`）、消息注入与接线约定（`WebBridge`）。SSE/WS 编码留给宿主，无 HTTP 框架依赖。依赖 `robit-agent` |
 
 ### 验证工程（已移除）
@@ -55,7 +55,7 @@
 | WebSocket | `tokio-tungstenite` | QQ Bot 网关连接（robit-qq） |
 | HTTP 客户端（Bot） | `reqwest` | QQ Bot HTTP 发消息 + access token 获取 |
 | SSE 分帧 | `eventsource-stream` | robit-ai 流式旁路（`thinking = on/off` 时自收 SSE，捕获 async-openai typed 结构装不下的 `reasoning_content` 等厂商扩展字段） |
-| 微信协议 SDK | `weixin-agent` | robit-wechat 的 iLink Bot 协议层（长轮询/CDN/AES/扫码登录），不耦合 OpenClaw |
+| 微信协议 SDK | `weixin-agent` | robit-wechat 的 iLink Bot 协议层（长轮询/CDN/AES/扫码登录），不耦合 OpenClaw。**已 vendored**：源码内嵌于 `crates/robit-wechat/src/weixin_agent/`（MIT，基线 0.3.0+typing delta，见其 VENDOR.md 与 `docs/robit-rfc-weixin-agent-vendoring.md`）；上游改进先提 PR、经 `tools/revendor.ps1` 同步，上游 ≥0.4 发布后按 §9.2 回退 registry 依赖 |
 | 二维码渲染 | `qrcode` | robit-wechat 终端扫码登录 |
 
 **后续版本待引入**：
@@ -241,7 +241,7 @@ app_secret = "${QQ_BOT_SECRET}"        # 支持 ${ENV_VAR} 替换
 # base_url = "https://ilinkai.weixin.qq.com"   # iLink API 覆盖（一般无需配置）
 # cdn_base_url = "https://novac2c.cdn.weixin.qq.com/c2c"  # CDN 覆盖（一般无需配置）
 # progress_hint = "off"                # 进度提示策略：off（缺省）/ best_effort / always；微信无原地编辑，每条提示都是独立消息并占用发送配额
-# typing = false                       # 原生输入状态开关（缺省关；需 weixin-agent ≥ 0.4 的 client 级 typing API，真机探针门禁后翻转默认值）
+# typing = false                       # 原生输入状态开关（缺省关；协议层已 vendored 含 client 级 typing API，真机探针门禁后翻转默认值）
 # typing_refresh_secs = 5              # 输入状态刷新间隔（秒，默认 5；0 = 只发一次不刷新）
 
 [channels.wechat_bot.rate_limit]       # 出站反刷限流（缺省即启用，全部可选）
