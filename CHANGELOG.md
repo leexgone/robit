@@ -6,7 +6,7 @@
 
 > 历史版本（v0.1.16 及更早）未回溯记录，自 v0.1.17 起维护。发版流程见 `CLAUDE.md` 的「发版流程」一节。
 
-## [Unreleased]
+## [0.11.0] - 2026-12-04
 
 宿主侧日志可见性与出站诊断落地（需求件 [`robit-rfc-log-visibility-and-outbound-diagnostics.md`](docs/robit-rfc-log-visibility-and-outbound-diagnostics.md) · 子木第九轮移交 R3 补记 / R21 / R20②⑥；robit 侧拍板与实施记录 [`robit-rfc-log-visibility-and-outbound-diagnostics-design.md`](docs/robit-rfc-log-visibility-and-outbound-diagnostics-design.md)）。三组诉求全部是可观测性改动：**零新依赖、无破坏性 API 变更、函数签名不变**，宿主纯升版消费、零接线。
 
