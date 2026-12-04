@@ -43,6 +43,15 @@ pub enum AgentError {
     /// `retry_after_secs` is an advisory hint for the host, not a contract.
     /// Hosts decide whether to retry: retrying blindly can deepen the limit,
     /// so the convention is "surface it, retry later if your policy allows".
+    ///
+    /// It is specifically **the local pacing suggestion, not the moment the
+    /// server will accept sends again**. Observed rejection runs range from
+    /// minutes to hours (one integrator saw two independent WeChat `ret=-2`
+    /// refusals 22 minutes apart with a 120s cooldown), so "sleep
+    /// `retry_after_secs` then retry" is not a recovery strategy — treat it as
+    /// a minimum backoff and keep your own retry budget. A permanent failure of
+    /// the same family (WeChat `errcode=-14`, credential replaced) is **not**
+    /// mapped here on purpose: waiting cannot fix it, re-login does.
     #[error(
         "platform rate limited (retry after ~{}s): {}",
         retry_after_secs.unwrap_or(0),

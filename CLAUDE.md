@@ -194,7 +194,7 @@ name = "DALL-E 3"
 [app]
 log_level = "DEBUG"
 log_file = true                        # 可选，是否写入日志文件（默认 false）。启用后写入 .robit/logs/robit-YYYY-MM-DD.log（按本地日期轮转，时间戳为本地时间）
-log_retention_days = 14                # 可选，历史日志保留天数（默认 14）。启动时删除超过 N 天的 robit-*.log；0 表示禁用清理（保留全部）
+log_retention_days = 14                # 可选，历史日志保留天数（默认 14）。启动时与每次跨日轮转时删除超过 N 天的 robit-*.log；0 表示禁用清理（保留全部）
 max_steps = 20                         # 可选，单回合 LLM 调用步数上限（默认 20；0 视为未配置）。一步 = 一次调用 + 它那批工具。与 [app.context] max_tool_calls_per_turn（回合内工具调用总数，默认 30）是两套独立闸门：每步只调 1 个工具时先撞步数。触顶不是错误——回合以「回复继续」提示收尾并记 warn 日志，不再显示 ❌ Error: Agent internal error: Max iterations reached (20)
 enabled_tools = ["read", "bash", "edit", "write", "grep", "find", "ls"]  # 可选，工具白名单。不配置时启用所有工具；只控制通用工具（bash/write/edit/ls/find/grep/generate_image/read_image），系统工具（read/load_skill/search_history/query_task、记忆工具及 schedule_* 工具）始终注册，不受白名单影响；记忆工具另受 memory_mode 约束，schedule_* 另受 [app.schedule] enabled 约束
 auto_approve = false                   # 可选，是否自动批准所有工具调用（默认 false）
@@ -249,8 +249,9 @@ app_secret = "${QQ_BOT_SECRET}"        # 支持 ${ENV_VAR} 替换
 # min_interval_ms = 2000               # 相邻两条最小间隔（0 = 不限间隔，仅靠窗口）
 # window_sends = 10                    # 滑动窗口内允许的条数（对齐 SDK 实测安全点 170s/10 条）
 # window_secs = 180                    # 滑动窗口长度（秒）
-# cooldown_secs = 120                  # 观测到服务端反刷（ret=-2）后的全局冷却
+# cooldown_secs = 120                  # 观测到服务端反刷（ret=-2）后的**本进程**冷却建议值（非服务端恢复时刻：实测可持续分钟级到小时级）
 # max_wait_ms = 180000                 # 必达消息最长排队时间（= 一个窗口；超过则返回 RateLimited）
+# 注意：预算是**每进程**一份（持久化在各自 working_dir 的 wechat-state.json）。同一 bot 凭据被多个实例共用时（如生产 + 调试），各自的本地节流互不知晓，无法跨进程约束服务端上限——服务端 -2 的计数键尚未证实，探针方案见 docs/robit-rfc-log-visibility-and-outbound-diagnostics-design.md §5。宿主可用 WechatPlatformAdapter::outbound_state() 读冷却剩余与窗口占用。
 
 [app.bot]                              # Bot 平台共享设置（可选，以下为默认值）
 auto_approve = false                   # 自动批准工具调用（覆盖 app.auto_approve）

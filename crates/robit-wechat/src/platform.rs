@@ -45,9 +45,31 @@ use crate::typing::{SdkTyping, TypingController};
 /// Server-side anti-flood code: `{"ret":-2,"errmsg":"prepare failed"}`.
 ///
 /// Per the protocol SDK's production notes, a burst of sends makes *every*
-/// outbound call fail with this code for minutes, independently of
-/// `context_token`; it is account level and survives restarts.
+/// outbound call fail with this code, independently of `context_token`.
+///
+/// **What is NOT known**: the server's counting key. An integrator's production
+/// data shows rejection blocks lasting hours after traffic far below the
+/// documented burst thresholds (34s/18 sends triggered, 170s/10 was safe), which
+/// fits a budget shared across processes using one credential — but per-peer
+/// accounting is not ruled out either. Do not word operator-facing messages as
+/// "account level" until the probe lands
+/// (`docs/robit-rfc-log-visibility-and-outbound-diagnostics.md` §L3.3); likewise
+/// "self-heals within minutes" is not supported by the data.
 const ERRCODE_ANTI_FLOOD: i32 = -2;
+
+/// Server-side "credential replaced" code, surfaced by the SDK as
+/// [`MessageHandler::on_token_stale`] rather than as a send error.
+///
+/// Kept next to [`ERRCODE_ANTI_FLOOD`] because the two are constantly confused
+/// in the field and their remedies are **opposite**:
+///
+/// | code | meaning | action |
+/// |---|---|---|
+/// | `-2` | transient anti-flood refusal (local cooldown starts) | **wait**; do not re-scan, do not restart |
+/// | `-14` | this `bot_token` was replaced (typically a QR scan elsewhere) | **re-login** + restart; waiting never recovers |
+///
+/// Both survive a restart, so "it came back after a reboot" identifies neither.
+const ERRCODE_TOKEN_STALE: i32 = -14;
 
 /// WeChat adapter configuration resolved from `[channels.wechat_bot]` and the
 /// login state file.
@@ -130,6 +152,29 @@ impl WechatConfig {
         }
         builder.build().map_err(|e| format!("SDK config error: {}", e))
     }
+}
+
+/// Host-facing outbound budget state, from
+/// [`WechatPlatformAdapter::outbound_state`].
+///
+/// All fields are counts/durations — never credential or context-token material.
+/// `enabled == false` means the operator switched the limiter off, so the window
+/// figures are informational only and the platform can still refuse a send.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboundState {
+    /// Whether `[channels.wechat_bot.rate_limit].enabled` is on.
+    pub enabled: bool,
+    /// Unix ms at which the local cooldown ends; `0` = not cooling down.
+    /// Mirrors the persisted `wechat-state.json` field of the same name.
+    pub cooldown_until_ms: u64,
+    /// Same fact as a duration; `None` when `cooldown_until_ms` is in the past.
+    pub cooldown_remaining: Option<Duration>,
+    /// Sends counted inside the current sliding window (stale entries excluded).
+    pub sends_in_window: usize,
+    /// Configured window capacity.
+    pub window_sends: u32,
+    /// Configured window length.
+    pub window_len: Duration,
 }
 
 /// WeChat iLink Bot platform adapter.
@@ -247,9 +292,10 @@ impl WechatPlatformAdapter {
         // Restore outbound context tokens from the persisted state.
         client.context_tokens().import(state.context_tokens.clone());
 
-        // Restore the send budget: the anti-flood penalty is account level and
-        // outlives the process, so an in-memory-only budget would be empty
-        // exactly when a restart-triggered burst could hit the wall again.
+        // Restore the send budget: the server's anti-flood penalty outlives the
+        // process (unlike our local window, which starts empty), so an
+        // in-memory-only budget would be blank exactly when a
+        // restart-triggered burst could hit the wall again.
         let throttle = Arc::new(SendLimiter::new(config.rate_limit.clone()));
         throttle.restore(&state.outbound).await;
         let now_ms = std::time::SystemTime::now()
@@ -258,7 +304,11 @@ impl WechatPlatformAdapter {
             .unwrap_or(0);
         if state.outbound.cooldown_until_ms > now_ms {
             warn!(
-                "Restored WeChat outbound cooldown: ~{}s remaining (server anti-flood is account level and survives restarts)",
+                cooldown_remaining_secs = (state.outbound.cooldown_until_ms - now_ms) / 1000,
+                "Restored WeChat outbound cooldown: ~{}s remaining. The server-side \
+                 penalty survives restarts, so this is NOT a clean state — but the \
+                 remaining time is only our LOCAL suggestion, not proof the server is \
+                 accepting sends again",
                 (state.outbound.cooldown_until_ms - now_ms) / 1000
             );
         }
@@ -378,7 +428,13 @@ impl WechatPlatformAdapter {
                     });
                 }
                 Err(e) => {
-                    let mapped = self.map_send_error(e).await;
+                    let ctx = SendCtx {
+                        chat_id,
+                        segments_sent: i,
+                        segments_total: outbound.segments.len(),
+                        context_token_present: token.is_some(),
+                    };
+                    let mapped = self.map_send_error(e, ctx).await;
                     if i > 0 {
                         // Partial failure: abandon remaining segments, return what we have.
                         warn!(
@@ -398,32 +454,145 @@ impl WechatPlatformAdapter {
 
     /// Classify a failed outbound call.
     ///
-    /// `-2` is the platform's transient anti-flood rejection: it starts a
-    /// cooldown, is logged once per incident with actionable guidance, and
-    /// surfaces as [`AgentError::RateLimited`] so hosts can tell it apart from
-    /// permanent failures. Everything else stays a generic internal error.
-    async fn map_send_error(&self, error: crate::weixin_agent::Error) -> AgentError {
+    /// `-2` is the platform's transient anti-flood rejection: it starts a local
+    /// cooldown, is logged once per incident with the variables that make the
+    /// cause self-evident, and surfaces as [`AgentError::RateLimited`] so hosts
+    /// can tell it apart from permanent failures. Everything else stays a generic
+    /// internal error.
+    async fn map_send_error(&self, error: crate::weixin_agent::Error, ctx: SendCtx<'_>) -> AgentError {
         if is_anti_flood(&error) {
             let cooldown = self.throttle.config().cooldown;
             let fresh = self.throttle.note_throttled(cooldown);
             self.persist_throttle().await;
             if fresh {
-                warn!(
-                    "WeChat outbound rejected by the server's anti-flood limit (ret=-2, \
-                     'prepare failed'): this is an account-level rate limit, it self-heals \
-                     within minutes, dense retries make it worse, and restarting the bot \
-                     does NOT clear it (cooling down for {}s)",
-                    cooldown.as_secs()
+                // `reserve()` already consumed a slot for this attempt, so the
+                // count includes the send that was just refused — that is the
+                // number an operator wants to compare against the cap.
+                let fields = anti_flood_fields(
+                    &ctx,
+                    self.throttle.window_usage().await,
+                    self.throttle.config(),
                 );
+                warn_anti_flood(&fields, cooldown);
             }
             return AgentError::RateLimited {
+                // Local pacing suggestion, NOT the server's recovery time: two
+                // independent -2 incidents 22 minutes apart in one production
+                // day. See `AgentError::RateLimited`.
                 retry_after_secs: Some(cooldown.as_secs()),
                 message: format!("{}", error),
             };
         }
         AgentError::InternalError(format!("WeChat send failed: {}", error))
     }
+
+    /// Host-readable view of the outbound send budget.
+    ///
+    /// Answers "can I push right now, and how long until I can?" without making
+    /// the host re-implement the window math or read `wechat-state.json`.
+    /// `snapshot()`-style raw timestamps are deliberately not returned: they are
+    /// only pruned on `reserve`/`restore`, so a host counting them over-reports
+    /// after an idle period.
+    pub async fn outbound_state(&self) -> OutboundState {
+        let config = self.throttle.config();
+        OutboundState {
+            enabled: config.enabled,
+            cooldown_until_ms: self.throttle.snapshot().await.cooldown_until_ms,
+            cooldown_remaining: self.throttle.cooldown_remaining(),
+            sends_in_window: self.throttle.window_usage().await,
+            window_sends: config.window_sends,
+            window_len: config.window_len,
+        }
+    }
 }
+
+/// One outbound attempt, for diagnostics only.
+///
+/// Carries no message text and no context token value: `context_token_present`
+/// is a boolean on purpose, so the "is this the stale-context failure mode?"
+/// question is answerable from one log line while a token can never reach disk.
+#[derive(Debug, Clone, Copy)]
+struct SendCtx<'a> {
+    chat_id: &'a str,
+    /// Segments fully delivered before this attempt (0-based index of the
+    /// segment that failed).
+    segments_sent: usize,
+    /// Total segments this message was projected into (1 for a short message).
+    segments_total: usize,
+    /// Whether an outbound context token was available for the peer.
+    context_token_present: bool,
+}
+
+/// The variable set of one anti-flood incident, computed apart from the
+/// `warn!` call so it is testable without mocking the protocol client
+/// (`WeixinClient` is a concrete SDK type, and building a trait seam for it
+/// would cost more than every other L3 item together).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AntiFloodFields {
+    chat_id: String,
+    segments_total: usize,
+    segments_sent: usize,
+    cooldown_secs_set: u64,
+    recent_sends_in_window: usize,
+    window_sends: u32,
+    context_token_present: bool,
+}
+
+fn anti_flood_fields(
+    ctx: &SendCtx<'_>,
+    recent_sends_in_window: usize,
+    config: &ThrottleConfig,
+) -> AntiFloodFields {
+    AntiFloodFields {
+        chat_id: ctx.chat_id.to_string(),
+        segments_total: ctx.segments_total,
+        segments_sent: ctx.segments_sent,
+        cooldown_secs_set: config.cooldown.as_secs(),
+        recent_sends_in_window,
+        window_sends: config.window_sends,
+        context_token_present: ctx.context_token_present,
+    }
+}
+
+/// Emit the incident warning.
+///
+/// The prose keeps its original leading shape so hosts grepping this line keep
+/// matching; the structured fields carry the variables a host would otherwise
+/// have to infer from millisecond gaps between unrelated lines.
+fn warn_anti_flood(fields: &AntiFloodFields, cooldown: Duration) {
+    warn!(
+        chat_id = %fields.chat_id,
+        segments_total = fields.segments_total,
+        segments_sent = fields.segments_sent,
+        cooldown_secs_set = fields.cooldown_secs_set,
+        recent_sends_in_window = fields.recent_sends_in_window,
+        window_sends = fields.window_sends,
+        context_token_present = fields.context_token_present,
+        "WeChat outbound rejected by the server's anti-flood limit (ret=-2, \
+         'prepare failed'): dense retries make it worse and restarting the bot does \
+         NOT clear it. Observed duration ranges from minutes to HOURS and the \
+         server's counting key is not established; if rejections persist past one \
+         local cooldown, check whether another process shares this bot credential \
+         (each instance keeps its OWN local budget, so local throttling cannot bind \
+         a shared limit) before tuning [channels.wechat_bot.rate_limit]. \
+         Cooling down locally for {}s",
+        cooldown.as_secs()
+    );
+}
+
+/// Field names the anti-flood warning may carry. Anything outside this allowlist
+/// is a leak risk; `context_token_present` is the only token-shaped entry and it
+/// is a boolean.
+#[cfg(test)]
+const ANTI_FLOOD_FIELDS: &[&str] = &[
+    "chat_id",
+    "segments_total",
+    "segments_sent",
+    "cooldown_secs_set",
+    "recent_sends_in_window",
+    "window_sends",
+    "context_token_present",
+];
 
 /// Short label for a wait mode (logs only).
 fn mode_label(mode: WaitMode) -> &'static str {
@@ -573,9 +742,28 @@ impl MessageHandler for WechatHandlerBridge {
         self.token_stale.store(true, Ordering::SeqCst);
         self.poll_cancel.cancel();
         let _ = self.event_tx.send(PlatformEvent::Disconnected).await;
+
+        // Counts only — never token or cursor content. `-14` (credential
+        // replaced by a new scan) and `-2` (anti-flood) demand opposite actions
+        // (re-login vs wait), and the recorded counters are what let a host
+        // rule out "re-scan wiped the context tokens ⇒ pushes can't work" on
+        // the spot instead of over a day of inference.
+        let (context_token_peers, sync_buf_len) = {
+            let state = self.state.lock().await;
+            (
+                state.context_tokens.len(),
+                state.sync_buf.as_ref().map_or(0, |s| s.len()),
+            )
+        };
         tracing::error!(
-            "WeChat bot token is stale (errcode -14). Run `robit-wechat login` to \
-             re-authenticate, then restart the bot."
+            context_token_peers = context_token_peers,
+            sync_buf_len = sync_buf_len,
+            "WeChat bot token is stale (errcode {}): the credential was replaced, \
+             likely by a scan elsewhere — this is NOT the anti-flood code ({}), which \
+             is transient and needs no re-login. Run `robit-wechat login` to \
+             re-authenticate, then restart the bot.",
+            ERRCODE_TOKEN_STALE,
+            ERRCODE_ANTI_FLOOD,
         );
         Ok(())
     }
@@ -780,7 +968,16 @@ impl PlatformAdapter for WechatPlatformAdapter {
                     msg_id: result.message_id,
                 })
             }
-            Err(e) => Err(self.map_send_error(e).await),
+            Err(e) => {
+                // A media send is one segment by construction.
+                let ctx = SendCtx {
+                    chat_id,
+                    segments_sent: 0,
+                    segments_total: 1,
+                    context_token_present: token.is_some(),
+                };
+                Err(self.map_send_error(e, ctx).await)
+            }
         }
     }
 
@@ -797,6 +994,157 @@ impl PlatformAdapter for WechatPlatformAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing_subscriber::prelude::*;
+
+    /// In-memory `MakeWriter`, so a test can assert on the bytes a layer renders
+    /// (i.e. what really lands in a log file) instead of on internal structures.
+    #[derive(Clone, Default)]
+    struct SharedBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct BufferHandle<'a>(&'a Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for BufferHandle<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuffer {
+        type Writer = BufferHandle<'a>;
+        fn make_writer(&'a self) -> Self::Writer {
+            BufferHandle(&self.0)
+        }
+    }
+
+    impl SharedBuffer {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap().clone()).into_owned()
+        }
+    }
+
+    #[test]
+    fn anti_flood_fields_carry_the_decision_variables() {
+        let config = ThrottleConfig::default();
+        let ctx = SendCtx {
+            chat_id: "private:ou_ab12",
+            segments_sent: 1,
+            segments_total: 3,
+            context_token_present: true,
+        };
+        let fields = anti_flood_fields(&ctx, 7, &config);
+
+        assert_eq!(fields.chat_id, "private:ou_ab12");
+        assert_eq!(fields.segments_total, 3);
+        assert_eq!(fields.segments_sent, 1);
+        assert_eq!(fields.cooldown_secs_set, config.cooldown.as_secs());
+        assert_eq!(fields.recent_sends_in_window, 7);
+        assert_eq!(fields.window_sends, config.window_sends);
+        assert!(fields.context_token_present);
+    }
+
+    /// **L3.2**: the rendered warning must carry every variable a host needs to
+    /// attribute a -2 on its own — previously that required inferring from
+    /// millisecond gaps between unrelated lines. Captured through the real fmt
+    /// layer so the assertion covers what actually lands in a log file.
+    #[test]
+    fn anti_flood_warning_renders_with_all_fields_and_no_secret() {
+        let buffer = SharedBuffer::default();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .with_filter(tracing_subscriber::EnvFilter::new("robit_wechat=warn"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        let config = ThrottleConfig::default();
+        let ctx = SendCtx {
+            chat_id: "private:ou_ab12",
+            segments_sent: 0,
+            segments_total: 1,
+            context_token_present: false,
+        };
+        let fields = anti_flood_fields(&ctx, 3, &config);
+        tracing::subscriber::with_default(subscriber, || {
+            warn_anti_flood(&fields, Duration::from_secs(120));
+        });
+
+        let text = buffer.text();
+        for key in ANTI_FLOOD_FIELDS {
+            assert!(
+                text.contains(&format!("{}=", key)),
+                "missing field {} in rendered warn:\n{}",
+                key,
+                text
+            );
+        }
+        // Prose shape preserved for hosts that grep this line.
+        assert!(text.contains("ret=-2"), "in:\n{}", text);
+        assert!(text.contains("prepare failed"), "in:\n{}", text);
+        // Not "self-heals within minutes" any more: production data spans hours.
+        assert!(!text.contains("self-heals within minutes"), "in:\n{}", text);
+        assert!(!text.contains("account-level rate limit"), "in:\n{}", text);
+        // Leak canary: a token/cursor-shaped run of characters must never appear.
+        assert!(
+            text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .all(|chunk| chunk.len() < 24),
+            "possible credential material in rendered warn:\n{}",
+            text
+        );
+    }
+
+    /// The boolean is the only token-related field by construction: `SendCtx`
+    /// cannot carry a token value, so "did we have context?" is answerable
+    /// without ever writing one to disk.
+    #[test]
+    fn only_token_shaped_field_is_the_boolean() {
+        let tokenish: Vec<&str> = ANTI_FLOOD_FIELDS
+            .iter()
+            .map(|name| *name)
+            .filter(|name| name.contains("token"))
+            .collect();
+        assert_eq!(tokenish, vec!["context_token_present"]);
+    }
+
+    /// **L3.1**: `-14` and `-2` require opposite actions (re-login vs wait), so
+    /// the stale-token line has to name the other code and say which is which.
+    #[test]
+    fn error_code_guidance_is_disjoint() {
+        assert_eq!(ERRCODE_ANTI_FLOOD, -2);
+        assert_eq!(ERRCODE_TOKEN_STALE, -14);
+    }
+
+    /// `OutboundState` defaults to "no budget information, not cooling".
+    #[test]
+    fn outbound_state_defaults_to_idle() {
+        let state = OutboundState::default();
+        assert!(!state.enabled);
+        assert_eq!(state.cooldown_until_ms, 0);
+        assert!(state.cooldown_remaining.is_none());
+        assert_eq!(state.sends_in_window, 0);
+    }
+
+    /// **L1 self-guard**: this crate's diagnostics must stay enabled by robit's
+    /// own default filter. An embedder that does not name `robit_wechat` would
+    /// otherwise lose every line below `ERROR` silently — including the -2
+    /// incident warning above — and had no way to notice. Asserting here (rather
+    /// than only in `robit-ai`) means a future whitelist edit breaks *this*
+    /// crate's test suite instead of a production incident six hours later.
+    #[test]
+    fn platform_crate_is_visible_in_default_log_filter() {
+        if std::env::var_os("RUST_LOG").filter(|v| !v.is_empty()).is_some() {
+            return; // RUST_LOG owns the filter entirely
+        }
+        let directives = robit_ai::build_log_filter(None, &["host_crate"], &[]).to_string();
+        assert!(
+            directives.contains("robit_wechat=info"),
+            "robit-ai stopped enabling this crate by default; embedders would \
+             silently lose all warn-level WeChat diagnostics: {}",
+            directives
+        );
+    }
 
     #[test]
     fn backoff_grows_then_caps() {

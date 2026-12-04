@@ -315,6 +315,19 @@ pub enum PlatformEvent {
 /// hands it to [`ChatbotManager`](crate::manager::ChatbotManager) as an
 /// `Arc<Self>`. This avoids the tension between a `connect() -> Self` trait
 /// method and adapters that spawn background tasks holding `Arc<Self>`.
+///
+/// **Convention — outbound budget visibility**: an adapter that enforces a send
+/// budget ([`SendLimiter`](crate::throttle::SendLimiter)) must expose it as an
+/// inherent async method returning a host-readable snapshot (see
+/// `WechatPlatformAdapter::outbound_state`), so a host UI can answer "can I push
+/// now, and for how long is it cooling?" without re-implementing the window math.
+///
+/// Deliberately **not** a `PlatformAdapter` trait method with a default: a
+/// default would silently report "no budget" through any host-side decorator or
+/// wrapper that does not forward it — the same silent-failure shape as the
+/// `send_message_best_effort` default losing the best-effort path. Concrete
+/// methods cannot be forgotten; the cost is that parity is a convention, checked
+/// by each platform crate's own tests rather than by the compiler.
 #[async_trait]
 pub trait PlatformAdapter: Send + Sync + 'static {
     /// Platform capabilities. Used by `ChatbotFrontend` for streaming strategy

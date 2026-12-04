@@ -1,10 +1,18 @@
 //! Outbound send pacing for Bot platforms (platform-agnostic).
 //!
 //! Some IM platforms apply a server-side anti-flood limit: a burst of sends
-//! makes *every* outbound call fail for minutes, and the penalty is account
-//! level — it survives process restarts. (WeChat iLink: `ret=-2`,
+//! makes *every* outbound call fail, and the penalty outlives the process — a
+//! restart does not clear it. (WeChat iLink: `ret=-2`,
 //! `errmsg="prepare failed"`; other platforms express the same thing as HTTP
 //! 429 + `Retry-After` or a vendor code.)
+//!
+//! **The server's counting key is not established** (bot account? credential?
+//! per peer?). Production data from an integrator shows multi-hour rejection
+//! blocks after traffic far below the documented burst thresholds, so neither
+//! "it is account level" nor "it heals within minutes" may be asserted — see
+//! `docs/robit-rfc-log-visibility-and-outbound-diagnostics.md` §L3.3 for the
+//! probe that has to settle it. What this module *can* guarantee is local: one
+//! instance = one budget.
 //!
 //! This module is the platform-agnostic half of the defense: a per-instance
 //! send budget (minimum spacing + sliding window), an advisory cooldown after
@@ -40,8 +48,11 @@ pub const DEFAULT_WINDOW_SENDS: u32 = 10;
 /// Sliding window length, aligned with the SDK's own safe point
 /// (10 sends within 170s was observed to be safe; a short margin is added).
 pub const DEFAULT_WINDOW: Duration = Duration::from_secs(180);
-/// Advisory cooldown after the platform reports throttling ("self-heals in
-/// minutes").
+/// Advisory local cooldown after the platform reports throttling.
+///
+/// A pacing hint for *this* process, not the server's recovery time: observed
+/// rejection blocks have run from minutes to hours. Hosts must not schedule a
+/// retry at "now + cooldown" and assume success.
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(120);
 /// Upper bound on how long a must-deliver send may queue (= one full window,
 /// so a saturated window cannot turn into a hard failure).
@@ -375,6 +386,38 @@ impl SendLimiter {
         }
     }
 
+    /// Send slots consumed inside the current window, stale entries excluded.
+    ///
+    /// A *read* for host UIs, deliberately separate from
+    /// [`snapshot`](Self::snapshot): the persisted snapshot keeps raw
+    /// timestamps and is only pruned on `reserve`/`restore`, so its
+    /// `recent_ms.len()` over-reports after an idle period — exactly what a
+    /// "N/M used in the last few minutes" display must not do.
+    pub async fn window_usage(&self) -> usize {
+        let queue = self.queue.lock().await;
+        let horizon = now_ms().saturating_sub(self.cfg.window_ms());
+        queue.recent.iter().filter(|&&ts| ts > horizon).count()
+    }
+
+    /// Remaining anti-flood cooldown, if one is active.
+    ///
+    /// Synchronous and lock-free on purpose: a host polls this from a UI tick,
+    /// and the underlying value is a single atomic.
+    pub fn cooldown_remaining(&self) -> Option<Duration> {
+        let until = self.cooldown_until_ms.load(Ordering::Relaxed);
+        let now = now_ms();
+        (until > now).then(|| Duration::from_millis(until - now))
+    }
+
+    /// Whether a send is possible right now, i.e. no cooldown is active.
+    ///
+    /// Convenience for hosts whose only question is "can I push now?". Does not
+    /// account for window saturation, which needs [`Self::window_usage`]
+    /// compared against [`ThrottleConfig::window_sends`].
+    pub fn is_cooling_down(&self) -> bool {
+        self.cooldown_remaining().is_some()
+    }
+
     /// Restore a previously persisted snapshot (call once at startup).
     pub async fn restore(&self, state: &ThrottleState) {
         self.cooldown_until_ms
@@ -640,6 +683,59 @@ mod tests {
             .await
             .unwrap();
         assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    /// The read API a host UI consumes: stale timestamps must not count, and
+    /// `snapshot()` (used for persistence) must stay byte-for-byte as it was —
+    /// this pair pins both halves of that contract.
+    #[tokio::test]
+    async fn window_usage_excludes_entries_outside_the_window() {
+        // Window of 150ms; the two early sends age out of it.
+        let limiter = SendLimiter::new(cfg(0, 5, 150, 1_000));
+        limiter
+            .reserve(WaitMode::Final, &no_cancel())
+            .await
+            .unwrap();
+        limiter
+            .reserve(WaitMode::Final, &no_cancel())
+            .await
+            .unwrap();
+        assert_eq!(limiter.window_usage().await, 2);
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            limiter.window_usage().await,
+            0,
+            "idle past the window must read as 0 used, while the persisted \
+             snapshot keeps its raw timestamps for restart safety"
+        );
+        assert!(
+            !limiter.snapshot().await.recent_ms.is_empty(),
+            "snapshot() must not be pruned (persistence contract unchanged)"
+        );
+    }
+
+    #[tokio::test]
+    async fn cooldown_remaining_tracks_note_throttled() {
+        let limiter = SendLimiter::new(cfg(0, 5, 1_000, 1_000));
+        assert!(limiter.cooldown_remaining().is_none());
+        assert!(!limiter.is_cooling_down());
+
+        // cooldown in the test config is 80ms.
+        assert!(limiter.note_throttled(Duration::from_millis(80)));
+        let remaining = limiter
+            .cooldown_remaining()
+            .expect("cooldown should be active");
+        assert!(remaining <= Duration::from_millis(80));
+        assert!(limiter.is_cooling_down());
+        // A second notification inside the cooldown is not "fresh" (one log line
+        // per incident) but must not shorten the remaining time either.
+        assert!(!limiter.note_throttled(Duration::from_millis(10)));
+        assert!(limiter.cooldown_remaining().is_some());
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(limiter.cooldown_remaining().is_none());
+        assert!(!limiter.is_cooling_down());
     }
 
     #[tokio::test]

@@ -275,6 +275,18 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         })
     }
 
+    /// The connected adapter.
+    ///
+    /// Hosts normally keep their own `Arc<Adapter>` from `connect()` and do not
+    /// need this; it exists so a host that only retained the manager can still
+    /// reach adapter-specific read APIs (e.g. an adapter's outbound-budget
+    /// snapshot for a "can I push now?" UI). Adapters that enforce a send budget
+    /// should expose that state per the convention documented on
+    /// [`PlatformAdapter`](crate::adapter::PlatformAdapter).
+    pub fn platform(&self) -> Arc<T> {
+        Arc::clone(&self.platform)
+    }
+
     /// Main event loop. Connects to the platform, then processes events forever.
     /// Returns when the platform disconnects, an error occurs, or `shutdown`
     /// is cancelled (Ctrl+C in the main binary). Before returning, in-flight

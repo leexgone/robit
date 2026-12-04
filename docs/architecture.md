@@ -1139,9 +1139,12 @@ pub enum AgentError {
 
 | API | 说明 |
 | --- | --- |
-| `build_log_filter(app_config, host_targets, additional_directives)` | 构造 `EnvFilter`：`host_targets` 中每个 crate 取 `app.log_level` 级别（缺省 `info`），robit 三 crate（`robit_ai`/`robit_agent`/`robit_chatbot`）始终同级别（与 host_targets 去重），第三方嘈杂 crate（reqwest/hyper/tokio 等）压到 `warn`；`RUST_LOG` 环境变量设置时整体让位 |
-| `log_file_layer(app_config, working_dir, filter)` | robit 文件日志层：`{working_dir}/.robit/logs/robit-YYYY-MM-DD.log`（本地日期轮转、无 ANSI、按 `log_retention_days` 清理）。`app.log_file != true` 或文件打开失败时返回 `None`（`Option<L>` 本身实现 `Layer`，直接 `.with(...)` 即可） |
+| `build_log_filter(app_config, host_targets, additional_directives)` | 构造 `EnvFilter`：`host_targets` 中每个 crate 取 `app.log_level` 级别（缺省 `info`）；**robit 全部 crate 始终同级别放行**——核心三 crate（`robit_ai`/`robit_agent`/`robit_chatbot`）**加平台 crate（`robit_wechat`/`robit_qq`）**，外加一条 `robit` 前缀指令兜住后续新增平台 crate（宿主无需点名，嵌入方与独立运行看到同一组日志；与 host_targets 去重）；第三方嘈杂 crate（reqwest/hyper/tokio 等）钉到 `warn`（相对未点名 target 的 `ERROR` 地板这是**放宽**）；`RUST_LOG` 设为非空值时整体让位 |
+| `log_file_layer(app_config, working_dir, filter)` | robit 文件日志层：`{working_dir}/.robit/logs/robit-YYYY-MM-DD.log`（**写入侧按本地日期滚动**：跨 00:00 自动开新文件，长跑进程不再把多日记录堆在启动日命名的文件里；无 ANSI、按 `log_retention_days` 清理——启动时与每次轮转各清一次）。`app.log_file != true` 或文件打开失败时返回 `None`（`Option<L>` 本身实现 `Layer`，直接 `.with(...)` 即可）。首次建层即把当前文件路径写进日志（宿主自建 registry 时 subscriber 尚未安装，`tracing::info!` 会被丢弃，故直接落盘） |
 | `install_panic_hook()` | panic 钩子：panic 经 tracing 落入日志后再链回原钩子（stderr）。须在 `.init()` 之后调用 |
+
+> **target 白名单语义**（排障时的第一问）：日志能否落盘取决于事件 target 的**首段 crate 名**是否被某条 directive 命中（全仓不覆写 target，故 target = `module_path!()`）。匹配是**前缀**匹配，多条命中时**最长 target 优先**，同 target 后加入者替换前者——因此宿主仍可用 `additional_directives=["robit_wechat=off"]` 单独静音或 `["robit_agent=trace"]` 单独提级。`RUST_LOG` 一旦被设为非空值，robit 不再追加任何自身指令，且 EnvFilter 的 `ERROR` 地板同时消失：**未被 RUST_LOG 点名的 crate 连 `error!` 都不会输出**。设成空字符串等同未设置。
+
 
 ```rust
 use robit_ai::{build_log_filter, install_panic_hook, log_file_layer};

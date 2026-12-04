@@ -35,9 +35,11 @@ pub struct WechatState {
     pub context_tokens: HashMap<String, String>,
     /// Outbound send budget snapshot (recent sends + anti-flood cooldown).
     ///
-    /// Persisted so a restart cannot replay a burst: the server-side anti-flood
-    /// penalty is account level and outlives the process, so an in-memory-only
-    /// budget would be empty right when it matters most.
+    /// Persisted so a restart cannot replay a burst: the server-side penalty
+    /// outlives the process, so an in-memory-only budget would be blank right
+    /// when it matters most. The local cooldown is a pacing suggestion only —
+    /// it is not the server's recovery time, and the server's counting key is
+    /// not yet established (see `platform.rs::ERRCODE_ANTI_FLOOD`).
     #[serde(default)]
     pub outbound: ThrottleState,
 }

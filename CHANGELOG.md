@@ -8,6 +8,30 @@
 
 ## [Unreleased]
 
+宿主侧日志可见性与出站诊断落地（需求件 [`robit-rfc-log-visibility-and-outbound-diagnostics.md`](docs/robit-rfc-log-visibility-and-outbound-diagnostics.md) · 子木第九轮移交 R3 补记 / R21 / R20②⑥；robit 侧拍板与实施记录 [`robit-rfc-log-visibility-and-outbound-diagnostics-design.md`](docs/robit-rfc-log-visibility-and-outbound-diagnostics-design.md)）。三组诉求全部是可观测性改动：**零新依赖、无破坏性 API 变更、函数签名不变**，宿主纯升版消费、零接线。
+
+触发事故（子木生产，2026-12-04）：微信通道全天五次主动推送被服务端 `ret=-2` 全拒、跨 6 小时，而服务端日志零线索——所有能定性的诊断行都落在被 target 白名单吞掉的 crate 上；排查过程又因日志文件不按日切而差点误判（真正的当日记录挂着前一天的文件名）。三个缺口互不相干，合成同一个后果：**故障正在吼，宿主听不见**。
+
+### Added
+
+- **robit-ai / 日志白名单默认放行平台 crate（L1）**：`build_log_filter` 的内置清单从「核心三 crate」扩到 `ROBIT_CRATES`（补 `robit_wechat` / `robit_qq`），并追加一条 `robit` 前缀指令兜住后续新增平台 crate。此前未点名的 target 只剩 `ERROR`（`EnvFilter::from_default_env()` 缺省地板），于是 `platform.rs` 的 `-2` 事故 WARN、恢复冷却 WARN、多段发送部分失败 WARN、poll loop 抖动 INFO **在嵌入方全部静默**，而同一段代码独立跑 robit 自家二进制时又全可见（`main.rs` 把平台名当 `target_crate` 传入）——一个无法自愈的静默失效。现在嵌入方与独立运行看到同一组日志，宿主无需再逐个点名。放行方向单一（只多不少）：`EnvFilter` 取最长 target 命中、同 target 后加者替换，故宿主 `additional_directives=["robit_wechat=off"]` 之类显式覆盖依旧有效（钉成单测防后人调整加载顺序悄悄破掉）。`init_logging` / `init_logging_silent` 经同一函数一并受益。
+- **robit-wechat / 出站诊断自带变量（L3.2）**：`-2` 事故 WARN 新增结构化字段 `chat_id` / `segments_total` / `segments_sent` / `cooldown_secs_set` / `recent_sends_in_window` / `window_sends` / `context_token_present`，宿主一行日志即可分因由——本次定性全靠「相邻日志行毫秒差 + 全天首条入站时刻」人肉推断。散文句保持原关键词在前（宿主 grep 不破），一次事故仍只有一条 WARN。`context_token_present` 是布尔且 `SendCtx` 无任何 token 字段：能回答「是不是冷 context 首发」这个问题，而 token 值在类型上就不可能落盘（单测以 24 字符连续串作泄漏哨兵）。
+- **robit-chatbot / 节流状态只读 API（L3.4）**：`SendLimiter::window_usage()`（按窗口剪枝后的占用数）、`cooldown_remaining()`（同步、原子量读，供 UI 轮询）、`is_cooling_down()`；`snapshot()` 语义逐位不变。不直接让宿主数 `snapshot().recent_ms.len()` 的原因：快照只在 `reserve`/`restore` 时剪枝，空闲一小时后那个长度严重高报占用——恰是界面最该准的时刻。
+- **robit-wechat / `outbound_state()` 状态入口（L3.4）**：`WechatPlatformAdapter::outbound_state() -> OutboundState`（`enabled` / `cooldown_until_ms` / `cooldown_remaining` / `sends_in_window` / `window_sends` / `window_len`，全为计数与时长），宿主据此在界面如实显示「现在能不能主动推、还要等多久」，不必事后翻自家留痕表。刻意**不做**成 `PlatformAdapter` trait 默认方法：默认值会对宿主侧装饰器静默报「无预算」——与子木 R19 同一失效形状；改为写在 trait 文档里的约定 + 各平台 crate 自带断言。另加 `ChatbotManager::platform() -> Arc<T>`，只留了 manager 的宿主也读得到。
+- **robit-wechat / `-14` 顶号可观测（L3.5）**：终态 error 补 `context_token_peers` 与 `sync_buf_len`（计数，不落内容），新增 `ERRCODE_TOKEN_STALE` 常量与 `-2` / `-14` 并排对照表（等 / 重登，处置完全相反且都跨重启存续，此前框架文档无一处同框）。子木排查时押过「重扫码清空 context ⇒ 主动推送发不出」，一天后才被自家数据否掉——有这个计数当时就能一步证伪。
+- **robit-wechat / L1 自带守卫测试**：`platform_crate_is_visible_in_default_log_filter` 断言默认过滤串含 `robit_wechat=info`。将来谁再删白名单，断的是平台 crate 自己的 CI，而不是六小时后生产里没人看见日志。
+
+### Changed
+
+- **robit-ai / 文件日志按本地日期真轮转（L2，选 A）**：新增自组 `RotatingLogFile`（`MakeWriter`，不引 `tracing-appender`），写入侧发现本地日期变了就重开 `robit-YYYY-MM-DD.log`。原实现文件名在建层时算一次、句柄持有到进程退出，长跑进程把多日记录堆在启动日命名的文件里（子木实测 `robit-2026-12-01.log` 内含 61 行 12-02 记录），按日期取日志会拿到空文件或错日文件，且 `log_retention_days` 的清理窗口随之错位；容器形态一天 2–3 次重启时更乱。命名规则与清理逻辑不变（向后兼容），同日重启仍追加同名文件，稳态判定是整数比较（Julian day）故每事件开销近乎为零。三个入口（`init_logging` / `init_logging_silent` / `log_file_layer`）原先各自重复「算路径 + open + 清理」，现收敛为单一 `file_logger()`。顺带修：清理不再只在启动时跑（每次轮转再清一次），长跑一个月的进程自此真会回收旧日志。
+- **robit-wechat / `-2` 文案与既有断言校准（L3.1）**：去掉「account-level / self-heals within minutes」，改为「实测分钟级到小时级、服务端计数键未证实、持续被拒先确认是否有其他进程共用该 bot 凭据（每实例只握有自己的本地预算，本地节流约束不了共享上限），再考虑调 `[channels.wechat_bot.rate_limit]`」；恢复冷却那条 WARN 补 `cooldown_remaining_secs` 并明说它是本地建议值。原先有四处代码/文档在替一个未证实的结论背书（`platform.rs` 两处、`state.rs` 一处、`throttle.rs` 模块头一处），全部改为「上限跨进程存续、计数键未证实」——写死账号级会把运维推向错误方向。`AgentError::RateLimited::retry_after_secs` 文档补明是**本地退避建议值、非服务端恢复时刻**，并与 `-14` 互指。
+- 文档同步：`architecture.md` 日志系统一节（白名单覆盖范围、`RUST_LOG` 三态、轮转语义、宿主覆盖仍有效）、`CLAUDE.md`（`log_retention_days` 清理时机、`rate_limit` 每进程预算与共用凭据注意）。
+
+### Fixed
+
+- **robit-ai / `RUST_LOG` 设为空字符串会静默清空全 workspace 日志**：空值原先被当作「宿主已配置」，robit 整套白名单不加载，而 EnvFilter 只剩 `ERROR` 地板——低于 ERROR 的日志无声消失，与 L1 同族且同样无提示（compose 里 `RUST_LOG=${RUST_LOG:-}` 很容易踩到）。现在只有非空值才让位。
+- **robit-ai / 轮转边界行不能用 `tracing` 事件**：逐层过滤（`Layer::with_filter`）的线程局部 `FILTERING` 状态不可重入，在写路径里发的事件会被静默吞掉（同 target 哨兵实测证实）。改为直接把边界行写入新文件，格式与 fmt 层一致；`log_file_layer` 宿主亦首次能在日志里看到当前文件路径（其 subscriber 建层时尚未安装，原先那条 info 必然被丢弃）。
+
 ## [0.10.0] - 2026-12-02
 
 微信 Bot 原生「正在输入」状态落地：回合开始点亮、进行中自动续亮（默认 10s 节律）、回复与取消即时熄灭——**iLink bot 渠道经真机探针确认客户端会渲染该状态**（P1–P4 定案于设计 [`robit-rfc-bot-typing-design.md`](docs/robit-rfc-bot-typing-design.md) §11.1：ticket 有效、5s/10s 两档显示稳定、零 ret=-2、不占消息反刷配额），`typing` 缺省即开、可配关闭。该能力建立在 0.6.0 发布的 chatbot 层抽象（`PlatformAdapter::set_typing` / `PlatformCaps::supports_typing`）之上，QQ / 飞书行为不变。

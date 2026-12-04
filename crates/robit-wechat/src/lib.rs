@@ -18,4 +18,4 @@ mod typing;
 /// there first (design: docs/robit-rfc-weixin-agent-vendoring.md).
 pub(crate) mod weixin_agent;
 
-pub use platform::{WechatConfig, WechatPlatformAdapter};
+pub use platform::{OutboundState, WechatConfig, WechatPlatformAdapter};
