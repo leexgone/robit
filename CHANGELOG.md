@@ -6,7 +6,7 @@
 
 > 历史版本（v0.1.16 及更早）未回溯记录，自 v0.1.17 起维护。发版流程见 `CLAUDE.md` 的「发版流程」一节。
 
-## [Unreleased]
+## [0.12.0] - 2026-12-07
 
 出站拒绝的错误分族（需求件 [`robit-rfc-outbound-error-families.md`](docs/robit-rfc-outbound-error-families.md) · 子木第十轮移交 R22；robit 侧拍板与设计 [`robit-rfc-outbound-error-families-design.md`](docs/robit-rfc-outbound-error-families-design.md)）。**这是 0.11.0 可观测性批的直接续集**：那一批交出的判据变量，第一次拿到数据就把 0.11.0 自己写下的"反刷"标签判掉了。
 
