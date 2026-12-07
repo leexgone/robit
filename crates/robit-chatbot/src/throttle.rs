@@ -1,18 +1,26 @@
 //! Outbound send pacing for Bot platforms (platform-agnostic).
 //!
 //! Some IM platforms apply a server-side anti-flood limit: a burst of sends
-//! makes *every* outbound call fail, and the penalty outlives the process — a
-//! restart does not clear it. (WeChat iLink: `ret=-2`,
-//! `errmsg="prepare failed"`; other platforms express the same thing as HTTP
-//! 429 + `Retry-After` or a vendor code.)
+//! makes outbound calls fail, and the penalty outlives the process — a restart
+//! does not clear it. (Other platforms express the same thing as HTTP 429 +
+//! `Retry-After` or a vendor code.)
 //!
-//! **The server's counting key is not established** (bot account? credential?
-//! per peer?). Production data from an integrator shows multi-hour rejection
-//! blocks after traffic far below the documented burst thresholds, so neither
-//! "it is account level" nor "it heals within minutes" may be asserted — see
-//! `docs/robit-rfc-log-visibility-and-outbound-diagnostics.md` §L3.3 for the
-//! probe that has to settle it. What this module *can* guarantee is local: one
-//! instance = one budget.
+//! **Not every rejection is this family.** WeChat iLink answers `ret=-2` for
+//! several unrelated causes and signals which one only through `errmsg`; the
+//! dominant one is an expired per-conversation token, which no amount of pacing
+//! prevents (`docs/robit-rfc-outbound-error-families.md`, and robit's
+//! `robit-wechat::classify_reject` splits them before anything here is touched).
+//! A limiter therefore arms only for the burst shape — doing it for the others
+//! holds back conversations that were perfectly writable.
+//!
+//! For the burst shape specifically, **the server's counting key is still not
+//! established** (bot account? credential? per peer?). The earlier "hours-long
+//! rejection blocks at very low volume" evidence that motivated that doubt has
+//! since been explained by the *other* family — an expired `context_token` — so
+//! it says nothing about flood scope, and the probe in
+//! `docs/robit-rfc-log-visibility-and-outbound-diagnostics.md` §5 must be re-run
+//! against burst-only traffic before any scope is written down. What this module
+//! *can* guarantee is local: one instance = one budget.
 //!
 //! This module is the platform-agnostic half of the defense: a per-instance
 //! send budget (minimum spacing + sliding window), an advisory cooldown after
@@ -23,10 +31,11 @@
 //! throttled, how long to cool down, and where the snapshot lives. This module
 //! only knows about time, and never inspects platform error codes.
 //!
-//! One limiter instance owns one quota domain. WeChat is limited per bot
-//! account, so one instance per process/adapter is enough; a platform with
-//! per-chat limits would hold one limiter per chat key instead — the module
-//! itself is indifferent.
+//! One limiter instance owns one quota domain. WeChat paces per bot account on
+//! the server side, while robit keeps one instance per process/adapter (so a
+//! second process on the same credential is not covered — see
+//! `platform.rs::map_send_error`); a platform with per-chat limits would hold one
+//! limiter per chat key instead — the module itself is indifferent.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -399,7 +408,7 @@ impl SendLimiter {
         queue.recent.iter().filter(|&&ts| ts > horizon).count()
     }
 
-    /// Remaining anti-flood cooldown, if one is active.
+    /// Remaining cooldown, if one is active.
     ///
     /// Synchronous and lock-free on purpose: a host polls this from a UI tick,
     /// and the underlying value is a single atomic.

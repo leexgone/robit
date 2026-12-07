@@ -1120,6 +1120,27 @@ pub enum AgentError {
 }
 ```
 
+### 出站拒绝的分族（Bot 平台）
+
+平台侧的"发送被拒"不是一类错误。`AgentError` 用两个变体分开，因为它们对宿主的指令**完全相反**：
+
+| 变体 | 含义 | 宿主该做什么 |
+| --- | --- | --- |
+| `RateLimited { retry_after_secs }` | 平台侧瞬态上限（真突发反刷 / 429） | 等。`retry_after_secs` 是**本进程退避建议值**，不是服务端恢复时刻；自带重试预算，勿密集重试 |
+| `ConversationNotReady { reason }` | 这个会话现在**写不进去** | `is_rate_limited()` 对它返回 `false`——等、重启、重试同样无效。按 `reason` 分：`NeedsInbound`（该 peer 须先发消息）/ `SessionExpired`（需重新激活或重登）/ `MalformedRequest`（请求体问题，我们的 bug） |
+
+微信 iLink 的 `ret=-2` 历史上被一律当作限流，实际靠 `errmsg` 分族（`robit-wechat::classify_reject`）：`prepare failed` = `context_token` 失效（**主因**，非限流）、`unknown error` = 会话过期、`invalid arguments` = 请求体被拒、其余 = 未识别（仍按限流上报但 WARN 明说是猜）。`prepare failed` 与真突发**共用同一 errmsg**，故用本地窗口占用（`recent_sends_in_window` vs `window_sends`）做仲裁：窗口满 ⇒ 按突发处理，窗口空 ⇒ 按会话不可写处理。
+
+三码并排（处置互斥，且都跨重启存续，"重启后自己好了"不能区分任何一个）：
+
+| 码 / errmsg | 成因 | 处置 |
+| --- | --- | --- |
+| `ret=-2` / `prepare failed`（窗口未满） | 该 peer 的 `context_token` 已被拒 | **等该 peer 先发消息**；重登与重启无用 |
+| `ret=-2` / `prepare failed`（窗口已满） | 真突发反刷 | **等**冷却；勿密集重试 |
+| `errcode=-14` | `bot_token` 被取代（常在别处扫码顶号） | **重新 `robit-wechat login`** + 重启；等待永不恢复 |
+
+配套可观测性：`WechatPlatformAdapter::outbound_state()`（预算面：能否发、还冷却多久、窗口占用）与 `conversation_state(chat_id)`（会话面：有没有 token、token 多老、是否被闸门挡住）。宿主主动推送的排队/补投应挂**该 peer 的下一次入站**，纯时间退避对本族无效。设计依据与真机证据见 [`robit-rfc-outbound-error-families.md`](robit-rfc-outbound-error-families.md) 与 [`robit-rfc-outbound-error-families-design.md`](robit-rfc-outbound-error-families-design.md)。
+
 ### 错误展示
 
 | 错误来源 | 展示位置 | 展示方式 |

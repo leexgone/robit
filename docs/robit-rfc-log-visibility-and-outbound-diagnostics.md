@@ -6,6 +6,8 @@
 - **版本基准**：robit **0.10.0**（`main` @ `f4b897f`）——全部行号已于本日在 robit checkout 源码逐条复核
 - **影响面**：`robit-ai`（`logging.rs`：`build_log_filter` / `log_file_layer` / `init_logging` / `init_logging_silent`）、`robit-wechat`（`platform.rs` 出站诊断与节流入口）、`robit-chatbot`（`throttle.rs` 状态导出）；`robit-qq` 与后续平台 adapter 同款排查
 - **性质**：三组诉求 L1–L3，**全部是可观测性，不改任何运行时行为、不引新依赖**；方案选项列出后由 robit 拍板。含真实生产事故数据（子木 NAS 容器）。
+- **状态**：**L1 / L2 / L3.1 / L3.2 / L3.4 / L3.5 已在 robit 0.11.0 落地**（拍板与实施记录 [`robit-rfc-log-visibility-and-outbound-diagnostics-design.md`](robit-rfc-log-visibility-and-outbound-diagnostics-design.md)）。
+- **续集（重要）**：本件 §L3.3 留的"`-2` 计数键待证"问题，被 0.11.0 新交出的字段在第一天的数据里**改判**——`-2` 不是一个上限码，而是一族参数错误，主因是 `context_token` 过期。分族诉求与结论见 [`robit-rfc-outbound-error-families.md`](robit-rfc-outbound-error-families.md)（R22）；本件多处"反刷"表述以该件为准。
 - **协作原则**：子木零绕过——不自写 rolling layer 替换 robit 文件层、不在宿主侧猜测 `-2` 的作用域、不在宿主复刻节流状态探针（同 R16/R17 的处置形态）。
 
 > 回路记录：R3 已在 0.1.27 落地（`build_log_filter` + `log_file_layer` + `install_panic_hook` 可组合原语，宿主自组 registry）。本件是 R3 的**第二个失效面**：原语齐了，但**白名单内容本身**与**滚动语义**仍会让宿主静默失明。

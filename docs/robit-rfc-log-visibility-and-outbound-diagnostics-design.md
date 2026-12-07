@@ -106,6 +106,9 @@ impl WechatPlatformAdapter { pub async fn outbound_state(&self) -> OutboundState
 
 ## 5. L3.3 · 待决：`-2` 的计数键
 
+> **2026-12-07 更正（已定案，见 [`robit-rfc-outbound-error-families-design.md`](robit-rfc-outbound-error-families-design.md)）**：本节的问题问错了方向。`ret=-2` 不是"一个上限码、作用域待查"，而是**一族不同成因共用的参数错误码**——生产里那些"整天块"拒绝的主因是该 peer 的 `context_token` 过期（12-07 实测：当日首发、窗口占用 1/10、token 龄 66h、19 分钟后同 peer 3.2KB 秒过），与发送速率无关。协议文档亦把 `ret:-2` 列为"参数错误 / 检查请求体"，全表无限流码。
+> 下面 P-A~P-D 建立在"`-2` 单族"之上，**已作废**：它们会把 token 族当突发族采样。剩余的真问题只有一个——**真突发族**（`prepare failed` 且本地窗口确已满）的服务端作用域，需要在分族落地后重新设计探针。0.11.0 的文案改口（"计数键未证实"）方向正确但不完整：该撤的不只是"account level"，还有"这就是反刷"这个标签本身。
+
 **已做的诚实处理**：原先有三处代码注释直接断言「anti-flood is account level」（`platform.rs` 两处、`state.rs` 一处）+ `throttle.rs` 模块文档一处，现全部改成「服务端上限跨进程存续，但计数键未证实」。断言未证实的结论会把运维推向错误处置（去调本进程节流），比不写更坏。
 
 **探针（沿用 [`robit-rfc-bot-typing-design.md`](robit-rfc-bot-typing-design.md) §11 的真机方法论），需两个可共用同一 `bot_token` 的实例**：

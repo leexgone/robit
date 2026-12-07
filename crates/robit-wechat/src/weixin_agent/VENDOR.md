@@ -18,6 +18,16 @@
 3. **依赖对齐**（manifest 层，见 robit-wechat/Cargo.toml）：reqwest 改用 workspace 的 `default-features=false + rustls`（上游 manifest 含 default-tls）+ 显式 `gzip`；base64 0.22 → workspace 0.23（所用 API 相同）。
 4. **typing 端点日志降级**（robit 侧日志策略，revendor 后需重新套用）：`api/client.rs` **纯新增** `post_raw_traced`/`post_json_traced`（tracing 宏调用点要求 const level，无法参数化，故以孪生函数替代；上游 `post_raw`/`post_json` 零修改），`sendtyping` 与 `getconfig` 两个调用点改走 traced 变体——请求/响应日志 DEBUG → TRACE，10s 刷新节奏不再刷 DEBUG 日志；其余端点行为不变，失败路径（`log_transport_failure` 与上层熔断 warn）不受影响。
 
+## 上游文档的一处不完整（**记录，非代码 delta**）
+
+上游 README 把服务端 `{"ret":-2,"errmsg":"prepare failed"}` 叙述为"突发发送触发反刷限制"，并给出 34s/18 条触发、170s/10 条安全的实测线。这条**作为突发阈值仍然可用**，但作为 `-2` 的成因说明是不完整的：
+
+- iLink 协议文档把 `ret:-2` 列为**参数错误 / 检查请求体**，全表没有限流码（<https://www.wechatbot.dev/zh/protocol>）；
+- 服务端用 `errmsg` 区分具体原因，`prepare failed` 的主因是出站携带的 `context_token` 已失效（该 peer 需再发一条入站才会刷新），与发送速率无关；
+- 独立印证：NousResearch/hermes-agent [PR #80152](https://github.com/NousResearch/hermes-agent/pull/80152)（修 [#80125](https://github.com/NousResearch/hermes-agent/issues/80125)）与 robit 侧 2026-12-07 真机数据（token 龄 66h、当日首发、窗口占用 1/10 仍被拒，19 分钟后同 peer 3.2KB 秒过）。
+
+因此 robit 在**自有层**（`crates/robit-wechat/src/platform.rs::classify_reject`）按 `errmsg` 分族，本目录代码**零修改**——不产生 delta，revendor 无冲突。上游若日后修正 README 或提供 `Error::Api` 的语义分级，可回收这段逻辑并删除本条。需求背景见 `docs/robit-rfc-outbound-error-families.md`。
+
 ## 纪律
 
 - 本目录内**禁止**新增上游没有的功能；新需求先提上游 PR，合并后经 `tools/revendor.ps1` 同步。

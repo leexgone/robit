@@ -249,9 +249,21 @@ app_secret = "${QQ_BOT_SECRET}"        # 支持 ${ENV_VAR} 替换
 # min_interval_ms = 2000               # 相邻两条最小间隔（0 = 不限间隔，仅靠窗口）
 # window_sends = 10                    # 滑动窗口内允许的条数（对齐 SDK 实测安全点 170s/10 条）
 # window_secs = 180                    # 滑动窗口长度（秒）
-# cooldown_secs = 120                  # 观测到服务端反刷（ret=-2）后的**本进程**冷却建议值（非服务端恢复时刻：实测可持续分钟级到小时级）
+# cooldown_secs = 120                  # **仅真突发族**才起的本进程冷却建议值（非服务端恢复时刻）。ret=-2 不再是单一限流码：见下方"出站拒绝分族"
 # max_wait_ms = 180000                 # 必达消息最长排队时间（= 一个窗口；超过则返回 RateLimited）
-# 注意：预算是**每进程**一份（持久化在各自 working_dir 的 wechat-state.json）。同一 bot 凭据被多个实例共用时（如生产 + 调试），各自的本地节流互不知晓，无法跨进程约束服务端上限——服务端 -2 的计数键尚未证实，探针方案见 docs/robit-rfc-log-visibility-and-outbound-diagnostics-design.md §5。宿主可用 WechatPlatformAdapter::outbound_state() 读冷却剩余与窗口占用。
+# 注意：预算是**每进程**一份（持久化在各自 working_dir 的 wechat-state.json）。同一 bot 凭据被多个实例共用时（如生产 + 调试），各自的本地节流互不知晓，且第二实例会抢走 `getupdates` 入站流、令对端手里的 context_token 变成被取代的旧值。
+
+# 出站拒绝分族（宿主必读，处置互斥）：`AgentError::RateLimited` = 真瞬态上限，等就行；
+# `AgentError::ConversationNotReady { reason }` = 该会话现在写不进去，等/重启/重试同样无效，
+#   `is_rate_limited()` 对它返回 **false**。reason: NeedsInbound（该 peer 须先发消息）/
+#   SessionExpired（需重新激活或重登）/ MalformedRequest（请求体问题，我们的 bug）。
+# 微信 iLink 的 ret=-2 按 errmsg 分族（robit_wechat::classify_reject）：prepare failed =
+# context_token 失效（**主因**，不是限流）、unknown error = 会话过期、invalid arguments =
+# 请求体被拒、其余 = 未识别（按限流上报但 WARN 明说是猜）。prepare failed 与真突发共用同一
+# errmsg，故用本地窗口占用做仲裁：窗口满 ⇒ 按突发（起冷却），窗口空 ⇒ 按会话不可写（挂闸门、
+# 不起冷却、不动 token）。errcode=-14 是 bot_token 被取代，唯一处置是重新 login。
+# 读接口：adapter.outbound_state()（预算面）/ adapter.conversation_state(chat_id)（会话面：
+# token 有无、token 年龄、是否被闸门挡）。主动推送补投应挂该 peer 下次入站，纯时间退避无效。
 
 [app.bot]                              # Bot 平台共享设置（可选，以下为默认值）
 auto_approve = false                   # 自动批准工具调用（覆盖 app.auto_approve）

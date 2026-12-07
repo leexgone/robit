@@ -6,7 +6,38 @@
 
 > 历史版本（v0.1.16 及更早）未回溯记录，自 v0.1.17 起维护。发版流程见 `CLAUDE.md` 的「发版流程」一节。
 
+## [Unreleased]
+
+出站拒绝的错误分族（需求件 [`robit-rfc-outbound-error-families.md`](docs/robit-rfc-outbound-error-families.md) · 子木第十轮移交 R22；robit 侧拍板与设计 [`robit-rfc-outbound-error-families-design.md`](docs/robit-rfc-outbound-error-families-design.md)）。**这是 0.11.0 可观测性批的直接续集**：那一批交出的判据变量，第一次拿到数据就把 0.11.0 自己写下的"反刷"标签判掉了。
+
+一句话：**微信 iLink 的 `ret=-2` 从来不是限流码**——协议文档把它列为"参数错误 / 检查请求体"（全表无限流码），真实成因靠 `errmsg` 区分，而主因是该 peer 的 `context_token` 过期：等待、重启、重试同样无效，只有对端再发一条消息才治得好。robit 此前只看 `errcode`、把整族塞进 `AgentError::RateLimited`，而该变体自己的文档明写"**不**是因为内容或凭据有误"——分类错了，宿主所有退避与补投设计都建在错的前提上。
+
+**⚠️ 本件唯一的宿主可见行为变更**：`is_rate_limited()` 覆盖面收窄（新族返回 `false`）。全仓核实 robit 内部零消费者，影响面只在宿主分支——宿主那条"transient ⇒ 可重试"的分支自此不再对会话不可写触发无效重试。`AgentError` 是 `#[non_exhaustive]`，穷举 match 不破。
+
+### Added
+
+- **robit-agent / `AgentError::ConversationNotReady { reason }`**：平台拒绝中"等也没用"的那一族，`reason: NotReadyReason` 三态——`NeedsInbound`（该 peer 须先发消息）/ `SessionExpired`（对端重新激活或操作员重登）/ `MalformedRequest`（请求体被拒，是我们的 bug）。`is_conversation_not_ready()` 同步提供。**`#[non_exhaustive]` 加在枚举上而非变体上**（加在变体上会连别的 crate 都无法构造，实测 E0639）。
+- **robit-wechat / `classify_reject(errcode, errmsg)`**：取代原先只看 errcode 的 `is_anti_flood`。`prepare failed` → token 族、`unknown error` → 会话过期、`invalid arguments` → 请求体、**其余未识别 errmsg → 仍按限流上报但 WARN 明写"这是猜的"**，不再静默继承旧标签。分族零管道成本——`errmsg` 本来就在 SDK 的 `Error::Api` 字段里，被 `..` 丢掉了。
+- **robit-wechat / not-ready 闸门**：会话族被拒后该 peer 置位，后续出站**在扣发送槽之前**快速失败（`Final` → `Err(ConversationNotReady)`、`BestEffort` → `Ok(None)`，保持"可选消息从不挤占必达消息"的既有契约），一条状态翻转 WARN 而非每发一条刷一行；该 peer 新入站即清除并 INFO 一条"conversation reopened"；`-14` 重登终态清空。刻意**不持久化**——跨重启的真值由 token 年龄承担，旧闸门会在新入站已解锁之后继续封杀会话。
+- **robit-wechat / `conversation_state(chat_id) -> ConversationState`**：`token_present` / `token_age: Option<Duration>` / `not_ready: Option<NotReadyReason>`。**与 `outbound_state()` 分开**是因为两者维度不同：前者答"这个人能不能收"，后者答"我能不能发"——合成一个结构会让宿主以为存在全局 token 龄。
+- **robit-wechat / `context_token` 从布尔升级为年龄**：`state.rs` 增**平行 map** `context_token_ms`（`#[serde(default)]`），`context_tokens` 在 JSON 里仍是 `{peer: "token"}` 纯字符串——旧卷照常加载、新字段缺失读作 `None`（不把 unknown 报成 0），旧二进制也仍读得到新文件。WARN 字段并列新增 `context_token_age_secs`。
+- **robit-wechat / 多段发送部分失败 WARN 补结构化字段**（`chat_id` / `segments_total` / `segments_sent`）：0.11.0 记为残留观察的"`push_log ok=true` 与只送达首段不可分"自此可分（返回语义未变，不破坏 `SendResult` 契约）。
+
+### Changed
+
+- **robit-wechat / 只有真突发族才动发送预算**（本件最要紧的一条，需求件未点出）：`map_send_error` 原先对**任何** `-2` 一律 `note_throttled(120s)` 并落盘——一次"该 peer token 过期"会把**整个进程的出站预算**压停两分钟，包括此刻正要回复的、完全可写的其他会话。现在冷却只由突发族触发。12-07 那天没造成观感伤害纯属运气（09:25 被拒、09:44 才有下一次发送）。
+- **`prepare failed` 用本地窗口做仲裁**：真突发返回的也是 `prepare failed`（R14 那次 34s/18 条就是），所以 errmsg 不足以分族——`recent_sends_in_window` 与 `window_sends` 由"诊断辅助"升级为**分类输入**：窗口未满 ⇒ 会话不可写（挂闸门、不起冷却）；窗口已满 ⇒ 按突发（起冷却、`RateLimited`、**不挂闸门**，反向误判会把本来可写的会话封到下次入站）。这是 0.11.0 那批变量的第二次兑现。
+- **`ERRCODE_ANTI_FLOOD` 更名 `ERRCODE_REJECTED`**，`-2` / `-14` 对照表扩成五行（含"窗口满 / 窗口空"两种 `prepare failed`）；事故 WARN 排查顺序改为「① token 多老 ② 是否有第二实例抢 `getupdates` ③ 本地窗口是否真发满 ④ 都不是 ⇒ 报未识别 errmsg」。`ret=-2` / `prepare failed` 等原关键词仍居句首，宿主 grep 不破（0.11.0 立的兼容约定）。
+- 文档：`architecture.md` 新增"出站拒绝的分族"小节（两变体对照 + 三码处置表）、`CLAUDE.md` rate_limit 段改写、vendored `VENDOR.md` 增"上游文档不完整"记录节（**只记不改 vendored 代码**，revendor 零冲突）；0.11.0 design 件 §5 的 P-A~P-D 探针标注作废并说明为何（单族假设不成立）。
+- `SendLimiter` 缺省参数（2s / 10 条 / 180s / 冷却 120s）**不改**：它们对齐的是真实突发线，分族不推翻那个阈值。
+
+### Fixed
+
+- **四处代码/文档把 `ret=-2` 断言为反刷**（`platform.rs` 常量文档、`throttle.rs` 模块头与 `DEFAULT_COOLDOWN` 注释、`state.rs` 快照注释、`AgentError::RateLimited` 文档里"observed runs range minutes to hours"那条证据）——后者其实出自 token 族，作为限流时长证据无效，已撤并改为指向分族。
+- 附带环境性修复：`robit-wechat` 的 9 个用例改用可写临时目录（优先 `CARGO_TARGET_TMPDIR`，回退 `<workspace>/target/test-tmp`），此前在任何禁写系统 temp 的环境里都以"拒绝访问"失败，掩盖真实回归。
+
 ## [0.11.0] - 2026-12-04
+
 
 宿主侧日志可见性与出站诊断落地（需求件 [`robit-rfc-log-visibility-and-outbound-diagnostics.md`](docs/robit-rfc-log-visibility-and-outbound-diagnostics.md) · 子木第九轮移交 R3 补记 / R21 / R20②⑥；robit 侧拍板与实施记录 [`robit-rfc-log-visibility-and-outbound-diagnostics-design.md`](docs/robit-rfc-log-visibility-and-outbound-diagnostics-design.md)）。三组诉求全部是可观测性改动：**零新依赖、无破坏性 API 变更、函数签名不变**，宿主纯升版消费、零接线。
 
