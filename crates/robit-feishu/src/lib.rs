@@ -51,4 +51,14 @@ mod outbound_budget;
 /// `[channels.feishu_bot]` → 运行期 [`FeishuConfig`]（含飞书自己的出站预算缺省）。
 pub mod config;
 
+/// 事件幂等窗口（`header.event_id` → 7 小时窗口 + 4096 条上限）。
+/// 设计 docs/robit-rfc-feishu-bot-design.md §6.2 / §3 C2。
+mod dedup;
+
+/// [`PlatformAdapter`](robit_chatbot::PlatformAdapter) 的飞书实现。Task 8 落的是
+/// **入站面**（事件映射、去重、事件泵里的媒体下载）；`send_message` / `edit_message`
+/// 目前是返回 `Err` 的显式 stub，出站与两个节流面在 Task 10。
+pub mod platform;
+
 pub use config::FeishuConfig;
+pub use platform::FeishuPlatformAdapter;
