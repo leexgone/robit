@@ -75,8 +75,9 @@ pub struct FeishuConfig {
     pub app_id: String,
     /// Self-built app secret (never logged; never interpolated into an error).
     pub app_secret: String,
-    /// Open-platform base URL, trailing `/` trimmed (`https://open.feishu.cn`
-    /// by default, `https://open.larksuite.com` for international Lark).
+    /// Open-platform base URL, trailing `/` trimmed. Absent/blank falls back to
+    /// the vendored layer's `FEISHU_DOMAIN` (international Lark: `LARK_DOMAIN`) —
+    /// 单一真值源在 `feishu_ws`，这里不再抄一遍 URL 字面量。
     pub domain: String,
     /// Per-chat outbound budget (Feishu defaults, see module docs).
     pub throttle: ThrottleConfig,
@@ -130,7 +131,7 @@ impl FeishuConfig {
 
         Ok(Self {
             app_id: section.app_id.trim().to_string(),
-            app_secret: section.app_secret.clone(),
+            app_secret: section.app_secret.trim().to_string(),
             throttle: ThrottleConfig::from_section(&with_feishu_defaults(&section.rate_limit)),
             edit_min_interval: Duration::from_millis(
                 section
@@ -185,6 +186,19 @@ mod tests {
 
     fn minimal() -> FeishuConfig {
         FeishuConfig::from_config(&parse(MIN_TOML)).expect("最小段应能解析")
+    }
+
+    /// 测试期护栏：离开作用域（含 panic 展开）时删临时配置目录、清掉自己设的环境变量。
+    struct EnvFixture {
+        dir: std::path::PathBuf,
+        var: &'static str,
+    }
+
+    impl Drop for EnvFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            std::env::remove_var(self.var);
+        }
     }
 
     /// 缺 `[channels.feishu_bot]` 必须报错，且文案点名要补哪一段（Task 9 直接展示它）。
@@ -284,16 +298,18 @@ mod tests {
     }
 
     /// 配了 domain 与 rate_limit 子段时逐项生效（不被缺省覆盖回去）。
+    /// domain 取 vendored 层的 `LARK_DOMAIN` 常量，不在测试里再抄一遍 URL 字面量。
     #[test]
     fn from_config_honours_lark_domain_and_rate_limit() {
-        let cfg = parse(
+        let lark = crate::feishu_ws::LARK_DOMAIN;
+        let cfg = parse(&format!(
             r#"
             [providers]
 
             [channels.feishu_bot]
             app_id = "cli_lark"
             app_secret = "lark_secret"
-            domain = "https://open.larksuite.com"
+            domain = "{lark}"
 
             [channels.feishu_bot.rate_limit]
             enabled = false
@@ -303,9 +319,9 @@ mod tests {
             cooldown_secs = 4
             max_wait_ms = 900
             "#,
-        );
+        ));
         let cfg = FeishuConfig::from_config(&cfg).expect("完整段应能解析");
-        assert_eq!(cfg.domain, "https://open.larksuite.com");
+        assert_eq!(cfg.domain, lark);
         let t = &cfg.throttle;
         assert!(!t.enabled, "enabled = false 要能整体关掉限流");
         assert_eq!(t.min_interval, Duration::from_millis(300));
@@ -364,21 +380,22 @@ mod tests {
     /// domain 归一化：尾部斜杠去掉（否则拼出 `//open-apis/...`），空白视为未配置。
     #[test]
     fn domain_normalizes_trailing_slash_and_blank() {
-        let with_slashes = parse(
+        let lark = crate::feishu_ws::LARK_DOMAIN;
+        let with_slashes = parse(&format!(
             r#"
             [providers]
 
             [channels.feishu_bot]
             app_id = "cli_slash"
             app_secret = "slash_secret"
-            domain = "https://open.larksuite.com///"
+            domain = "{lark}///"
             "#,
-        );
+        ));
         assert_eq!(
             FeishuConfig::from_config(&with_slashes)
                 .expect("带尾斜杠的 domain 应能解析")
                 .domain,
-            "https://open.larksuite.com"
+            lark
         );
 
         let blank = parse(
@@ -412,8 +429,31 @@ mod tests {
         assert!(printed.contains("cli_test_app"), "app_id 可辨识，便于排障");
     }
 
+    /// 存储口径必须与校验口径一致：`check_credential` 是 trim 后判空，若把带首尾
+    /// 空白的 secret 原样发出，它会**通过校验**却在 token 端点 401，本地毫无线索。
+    #[test]
+    fn credentials_are_trimmed_like_they_are_validated() {
+        let cfg = parse(
+            r#"
+            [providers]
+
+            [channels.feishu_bot]
+            app_id = " cli_pad "
+            app_secret = "  s3cr3t  "
+            "#,
+        );
+        let cfg = FeishuConfig::from_config(&cfg).expect("带首尾空白的凭据应能解析");
+        assert_eq!(cfg.app_secret, "s3cr3t", "secret 必须与校验用的是同一个值");
+        assert_eq!(cfg.app_id, "cli_pad");
+    }
+
     /// `${ENV_VAR}` 真被替换：走 `load_config` 这条生产路径（替换是逐字段硬编码的，
     /// 新字段漏接就会**静默**把 `${...}` 原样当 secret 用），再交给 `from_config`。
+    ///
+    /// 前提事实（不影响断言，但必须可见）：`load_config` 第一件事是
+    /// `load_env_from`（`robit-ai/src/config.rs:603`，dotenvy 灌入在 :631），
+    /// 它会把开发者**真实的** `~/.robit/.env`（以及 cwd/.robit/.env）读进本测试进程。
+    /// 所以本用例不是跑在纯净环境里——变量名取足够独特的名字来避免撞名。
     #[test]
     fn env_var_substitution_works_for_app_secret() {
         const VAR: &str = "ROBIT_FEISHU_T7_ENV_SECRET";
@@ -421,6 +461,12 @@ mod tests {
         std::env::set_var(VAR, CANARY);
 
         let dir = std::env::temp_dir().join(format!("robit-feishu-t7-env-{}", std::process::id()));
+        // 护栏：断言 panic 时 Drop 仍会跑，临时目录与 canary 变量不会留在磁盘/进程里。
+        let _fix = EnvFixture {
+            dir: dir.clone(),
+            var: VAR,
+        };
+
         let robit_dir = dir.join(".robit");
         std::fs::create_dir_all(&robit_dir).expect("建临时配置目录");
         std::fs::write(
@@ -430,11 +476,9 @@ mod tests {
         )
         .expect("写临时 config.toml");
 
-        let loaded =
-            robit_ai::config::load_config(Some(&dir)).expect("load_config 应读到临时 config.toml");
-        let resolved = FeishuConfig::from_config(&loaded);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::env::remove_var(VAR);
+        let resolved = robit_ai::config::load_config(Some(&dir))
+            .map_err(|e| format!("load_config 应读到临时 config.toml: {e}"))
+            .and_then(|loaded| FeishuConfig::from_config(&loaded));
 
         let cfg = resolved.expect("临时配置应能解析出 FeishuConfig");
         assert_eq!(

@@ -406,9 +406,10 @@ pub struct FeishuBotConfig {
     pub app_id: String,
     /// App Secret (required; supports `${ENV_VAR}` substitution).
     pub app_secret: String,
-    /// Open-platform base URL (optional). Default is the vendored layer's
-    /// `FEISHU_DOMAIN` = `https://open.feishu.cn`; international Lark uses
-    /// `https://open.larksuite.com`. Trailing `/` is trimmed by the resolver.
+    /// Open-platform base URL (optional). Absent/blank falls back to the vendored
+    /// layer's `FEISHU_DOMAIN` constant (international Lark: its `LARK_DOMAIN`);
+    /// `robit_feishu::FeishuConfig` resolves it and trims any trailing `/`.
+    /// 这里不写 URL 字面量，避免与 vendored 层形成第三处真值源。
     #[serde(default)]
     pub domain: Option<String>,
     /// Outbound send budget (`[channels.feishu_bot.rate_limit]`). Absent means
@@ -1470,13 +1471,16 @@ mod tests {
     /// `defaults_do_not_inherit_wechat_window` 与 `env_var_substitution_works_for_app_secret` 钉住。）
     #[test]
     fn test_parse_feishu_bot_config_section() {
+        // domain 用哨兵值而非真实平台 URL：robit-ai 不能反向引用 vendored 层的
+        // LARK_DOMAIN 常量（依赖方向是 robit-feishu → robit-ai），本用例只需证明
+        // 这个字符串被原样解析下来；真值源留在 robit-feishu 的测试里。
         let toml_str = r#"
             [providers]
 
             [channels.feishu_bot]
             app_id = "cli_a1b2c3"
             app_secret = "${FEISHU_APP_SECRET}"
-            domain = "https://open.larksuite.com"
+            domain = "https://domain-sentinel.invalid"
             edit_min_interval_ms = 300
 
             [channels.feishu_bot.rate_limit]
@@ -1495,7 +1499,10 @@ mod tests {
             .expect("feishu_bot config missing");
         assert_eq!(feishu.app_id, "cli_a1b2c3");
         assert_eq!(feishu.app_secret, "${FEISHU_APP_SECRET}");
-        assert_eq!(feishu.domain.as_deref(), Some("https://open.larksuite.com"));
+        assert_eq!(
+            feishu.domain.as_deref(),
+            Some("https://domain-sentinel.invalid")
+        );
         assert_eq!(feishu.edit_min_interval_ms, Some(300));
         let rl = &feishu.rate_limit;
         assert_eq!(rl.enabled, Some(false));
@@ -1544,6 +1551,7 @@ mod tests {
     // ------------------------------------------------------------------
     // Image provider config tests
     // ------------------------------------------------------------------
+
     fn make_image_test_config() -> RobitConfig {
         let toml_str = r#"
             default_image_model = "wanxiang/wan2.7-image-pro"
