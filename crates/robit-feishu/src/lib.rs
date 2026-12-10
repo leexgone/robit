@@ -4,9 +4,9 @@
 //! platform (WebSocket long connection for inbound events + HTTP `im/v1` for
 //! outbound messages) and ships the `robit-feishu` binary.
 //!
-//! Skeleton only for now: `protocol` / `dedup` / `platform` /
-//! `config` (and the `FeishuConfig` / `FeishuPlatformAdapter` re-exports) land
-//! with later tasks — design: docs/robit-rfc-feishu-bot-design.md.
+//! Skeleton only for now: `dedup` / `platform` / `config` (and the
+//! `FeishuConfig` / `FeishuPlatformAdapter` re-exports) land with later tasks —
+//! design: docs/robit-rfc-feishu-bot-design.md.
 
 /// Vendored Feishu long-connection SDK (MIT OR Apache-2.0) — deltas & discipline
 /// in `src/feishu_ws/VENDOR.md`. Do not extend; upstream improvements land there
@@ -33,3 +33,11 @@ mod fake_feishu;
 /// the `dead_code` allowance until that lands.
 #[allow(dead_code)] // wired up by Task 10 (design: docs/robit-rfc-feishu-bot-design.md §6.4)
 mod token;
+
+/// Feishu `im/v1` protocol layer: endpoint URLs, outbound message `content`
+/// bodies, the card byte budget and the outbound-rejection code families
+/// (design: docs/robit-rfc-feishu-bot-design.md §3 C6/C7/C8, §6.3, §6.4).
+/// Pure functions — no HTTP, no `async`; `Reject` is mapped to `AgentError` by
+/// the outbound layer, not here.
+#[allow(dead_code)] // wired up by Tasks 6/10 (design: docs/robit-rfc-feishu-bot-design.md §6.3)
+mod protocol;
