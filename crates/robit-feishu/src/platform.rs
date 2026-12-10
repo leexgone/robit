@@ -430,10 +430,16 @@ pub(crate) fn build_chat_message(event: &Value) -> Option<ChatMessage> {
     let is_p2p = string_field(message, "chat_type").as_deref() == Some("p2p");
 
     // 官方口径：`content` 是 JSON **字符串**。已经是个对象也接住（两种真机形态都见过）。
-    let (parsed, raw) = match message.get("content") {
-        Some(Value::String(s)) => (serde_json::from_str::<Value>(s).ok(), s.clone()),
-        Some(other) => (Some(other.clone()), other.to_string()),
-        None => (None, String::new()),
+    // "原样文本"只在解析失败时才用，所以这里只借不拷：大卡片事件不该在 3 秒 ACK
+    // 预算内白做一份深拷贝 + 全量序列化。
+    let raw_str = match message.get("content") {
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let parsed = match message.get("content") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+        Some(other) => Some(other.clone()),
+        None => None,
     };
 
     let (text, attachments) = match parsed {
@@ -447,11 +453,12 @@ pub(crate) fn build_chat_message(event: &Value) -> Option<ChatMessage> {
             },
         ),
         None => {
+            let raw = raw_str.unwrap_or_default();
             warn!(
                 "feishu: msg_type `{msg_type}` 的 content 不是合法 JSON（{} 字节），按原样文本投递",
                 raw.len()
             );
-            (raw, Vec::new())
+            (raw.to_string(), Vec::new())
         }
     };
 
@@ -514,13 +521,14 @@ impl InboundBridge {
     }
 
     /// 这条事件是不是重投？拿不到锁（被占 / 中毒）一律按"未见过"放行——宁重不丢。
-    fn is_duplicate(&self, payload: &Value) -> bool {
+    /// 键由调用方算好传进来，`on_event` 的丢弃日志要复用同一个 id 做归因。
+    fn is_duplicate(&self, key: Option<&str>) -> bool {
+        let Some(key) = key else {
+            // 没有幂等键：不去重，直接放行。
+            return false;
+        };
         match self.seen.try_lock() {
-            Ok(mut seen) => match event_key(payload) {
-                Some(key) => seen.seen(&key, now_ms()),
-                // 没有幂等键：不去重，直接放行。
-                None => false,
-            },
+            Ok(mut seen) => seen.seen(key, now_ms()),
             Err(_) => {
                 warn!("feishu: 去重窗口锁不可用（被占或中毒），按未见过放行（可能出现重复回合）");
                 false
@@ -532,8 +540,13 @@ impl InboundBridge {
 impl Handler for InboundBridge {
     /// 顺序固定（裁定 3）：`event_key` → 判重 → `build_chat_message` → 投递。
     fn on_event(&self, event: Event) {
-        if self.is_duplicate(&event.payload) {
-            debug!("feishu: 丢弃重投事件（C2 至少一次投递）");
+        let key = event_key(&event.payload);
+        if self.is_duplicate(key.as_deref()) {
+            // 带上 event_id：真机排"这条消息为什么没反应"时，这是唯一的归因线索。
+            debug!(
+                "feishu: 丢弃重投事件 event_id={}（C2 至少一次投递）",
+                key.unwrap_or_default()
+            );
             return;
         }
         let Some(message) = build_chat_message(&event.payload) else {
@@ -1832,7 +1845,13 @@ mod tests {
             "任意深度的 secret-ish 键都要掩蔽: {out}"
         );
         assert!(out.contains("***"), "掩蔽要留下可见痕迹: {out}");
-        assert!(out.chars().count() <= 163, "摘要必须被截断: {}", out.len());
+        // 上限的口径是**字节**（见 preview 的实现），断言也必须按字节比，
+        // 用 chars().count() 的话"改成 163 字符"这种回归照样是绿的。
+        assert!(
+            out.len() <= PREVIEW_CAP + '…'.len_utf8(),
+            "摘要必须被截到 PREVIEW_CAP 字节 + 省略号，实测 {} 字节",
+            out.len()
+        );
         assert!(out.ends_with('…'), "截断要标记出来: … expected");
         assert_eq!(
             remote_preview("plain text body"),
@@ -2032,8 +2051,12 @@ mod tests {
         assert_eq!(dir_count(media.path()), 0, "拒收后不能留下半截文件");
     }
 
+    /// 目录里的文件数。**目录不存在即失败**：`check_advertised_length` 在建目录之前
+    /// 就返回，若这里退化成 `unwrap_or(0)`，"拒收后不留文件"会变成恒真断言。
     fn dir_count(dir: &Path) -> usize {
-        std::fs::read_dir(dir).map(|rd| rd.count()).unwrap_or(0)
+        std::fs::read_dir(dir)
+            .expect("媒体目录应存在（TempDir::new 已建）")
+            .count()
     }
 
     /// 飞书用 JSON 错误体（HTTP 200 + `code != 0`）回绝下载时：错误要能诊断，
@@ -2243,6 +2266,48 @@ mod tests {
             ],
             "message_id 必须按投递顺序与各自的 key 配对"
         );
+        handle.abort();
+    }
+
+    /// **不变量**：媒体下载失败只丢附件，不丢回合——正文（含 `[图片]` 占位）仍要
+    /// 投给 manager。这是"绝不静默丢消息"的底线，也是后人最顺手改坏的地方
+    /// （给 `attach_media` 加个 `return` / 给泵加个 `continue` 就会把整条消息吃掉）。
+    #[tokio::test]
+    async fn pump_forwards_text_when_media_download_fails() {
+        let server = fake_feishu().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/open-apis/im/v1/messages/om_trigger_1/resources/img_v2_abc",
+            ))
+            .respond_with(ResponseTemplate::new(403).set_body_string("bot not in chat"))
+            .mount(&server)
+            .await;
+        let media = TempDir::new("mediafail");
+        let adapter = FeishuPlatformAdapter::for_test_media(
+            feishu_config(&server.uri()),
+            media.path().to_path_buf(),
+            1 << 20,
+        );
+        let frames = adapter.take_pump_receiver().expect("泵通道只能取一次");
+        let handle = tokio::spawn(adapter.clone().run_inbound_pump(frames));
+
+        let image_event = with(
+            message_event(json!({"image_key": "img_v2_abc"})),
+            &[("/event/message/message_type", json!("image"))],
+        );
+        adapter.bridge().on_event(ws_event(image_event));
+
+        let got = tokio::time::timeout(Duration::from_secs(10), adapter.recv_event())
+            .await
+            .expect("下载失败也必须把消息投出去（不得静默丢回合）")
+            .expect("recv_event 应成功");
+        let msg = match got {
+            PlatformEvent::Message(m) => m,
+            other => panic!("应是 Message, got {other:?}"),
+        };
+        assert!(msg.attachments.is_empty(), "失败的附件不带着走: {msg:?}");
+        assert_eq!(msg.text, "[图片]", "正文占位必须留着: {:?}", msg.text);
+        assert_eq!(dir_count(media.path()), 0, "403 之后不该留下文件");
         handle.abort();
     }
 }
