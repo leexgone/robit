@@ -66,15 +66,22 @@
 - Create: `crates/robit-feishu/src/feishu_ws/{mod.rs,client.rs,frame.rs,error.rs,tls.rs}`
 - Create: `crates/robit-feishu/src/fake_feishu.rs`（上游 `tests/fake_feishu.rs` 迁入）
 - Create: `crates/robit-feishu/src/feishu_ws/VENDOR.md`
-- Create: `crates/robit-feishu/vendor-licenses/feishu-ws-LICENSE-MIT`、`feishu-ws-LICENSE-APACHE`
+- Create: `crates/robit-feishu/vendor-licenses/feishu-ws-LICENSE-{MIT,APACHE}`
 - Modify: `crates/robit-feishu/src/lib.rs`（`#[cfg(test)] mod fake_feishu;`）
+- Modify: `Cargo.toml`（`[workspace.dependencies]` 补 `rustls`；扩 `tokio-tungstenite` 的 feature）与 `crates/robit-feishu/Cargo.toml`
 
 **Interfaces:**
 - Consumes: Task 1 的 crate 骨架
 - Produces（`crate::feishu_ws::*`，与上游同名同签名）：`Config::new(app_id, app_secret) -> Config`、`Config::domain(self, impl Into<String>) -> Config`、`Client::new(Config) -> Result<Client, Error>`、`Client::run<H: Handler>(&self, handler: &H, shutdown: impl Future<Output = ()>) -> Result<(), Error>`、`trait Handler { fn on_event(&self, event: Event); fn on_state(&self, state: State) {} }`、`struct Event { message_id: String, trace_id: String, payload: serde_json::Value }`、`Event::event_type(&self) -> Option<&str>`、`enum State { Connecting, Connected, Disconnected(String) }`、`FEISHU_DOMAIN`/`LARK_DOMAIN`
 
 - [ ] **Step 1: 复制上游源码**（本机已有副本，无需联网）：源 `$env:TEMP\robit-feishu-spike-2026-12-08\vendor-src\feishu-ws-0.1.0\src\{client.rs,frame.rs,error.rs,tls.rs}` 与 `tests\fake_feishu.rs`、`LICENSE-MIT`、`LICENSE-APACHE`，按 Files 落位；两份 LICENSE 放 `vendor-licenses/`。
-- [ ] **Step 2: 生成 `mod.rs`**：照 `tools/revendor.ps1:51-62` 的 header 范式（把 weixin 的措辞换成 feishu-ws、URL、并写明 **MIT OR Apache-2.0**），body = 上游 `src/lib.rs` 第 33 行起（`mod client;` 往下，含 `pub use` 两行）。
+- [ ] **Step 1.5（r4 补，Task 1 子代理发现的缺口）: 补齐 vendored 层的依赖登记**。上游 `Cargo.toml.orig` 的依赖是 `prost 0.14`、`reqwest 0.13 (default-features=false, ["rustls-no-provider","json"])`、**`rustls 0.23 (default-features=false, ["std","tls12","logging"])`**、`serde`、`serde_json`、`thiserror 2`、`tokio 1 (["macros","net","sync","time"])`、**`tokio-tungstenite 0.30 (default-features=false, ["connect","rustls-tls-webpki-roots"])`**、`futures-util 0.3 (default-features=false, ["sink","std"])`、`tracing`、`url`、`webpki-roots 1`。要做：
+  1. 根 `Cargo.toml` 新增 `rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }`；
+  2. 根 `Cargo.toml` 既有的 `tokio-tungstenite` 条目 feature 扩成 `["rustls-tls-native-roots", "connect", "rustls-tls-webpki-roots"]`（**不要**加 `default-features = false`：cargo 的特性合并让全图共用同一份 `tokio-tungstenite`，robit-qq 用 `native-roots`、vendored 层用 `webpki-roots`，两者共存即可，见 `tls.rs` 与上游 `client.rs:269-277` 的 `Connector::Rustls`）；
+  3. `crates/robit-feishu/Cargo.toml` 加 `rustls.workspace = true`，并把 `tokio-tungstenite.workspace = true` 用上；`futures-util`/`url`/`tokio` 已在 workspace，按需引用（`tokio` 需 `net` feature，Task 1 已带）。
+  4. `reqwest` **不改**：workspace 的 `["json","multipart","rustls"]` 已覆盖上游要的 `json` + rustls 传输；差异只是 provider 选择（robit 侧带默认 provider），属 §8-5 待实测项，本步只记录不决策。
+  5. 上游的 `aws-lc-rs` / `ring` 两个 feature **不镜像**：vendored 层靠进程默认 provider 工作，`tls.rs` 若拿不到 provider 会报错——把这一点写进 VENDOR.md（Step 5 的信任库说明旁）。
+- [ ] **Step 2: 生成 `mod.rs`**（**r5：必须携带 wechat 那份完整 allow 头**，照 `crates/robit-wechat/src/weixin_agent/mod.rs:1-9` / `tools/revendor.ps1:51-61` 逐条包含 `#![allow(dead_code, unused_imports)]` 与 `#![allow(clippy::all, clippy::pedantic, clippy::missing_errors_doc)]`）：照 `tools/revendor.ps1:51-62` 的 header 范式（把 weixin 的措辞换成 feishu-ws、URL、并写明 **MIT OR Apache-2.0**），body = 上游 `src/lib.rs` 第 33 行起（`mod client;` 往下，含 `pub use` 两行）。
 - [ ] **Step 3: 机械重写**：全部 `.rs` 里 `\bcrate::` → `crate::feishu_ws::`；`fake_feishu.rs` 里 `feishu_ws::` → `crate::feishu_ws::`。
 - [ ] **Step 4: 记录两处非语义改动到 VENDOR.md**：① `mod.rs` 文档示例的 `//! ```no_run` 改为 `//! ```ignore`（doctest 在无 `feishu_ws` crate 名的上下文里无法解析）；② `client.rs` 的 let-chain（`if let Some(payload) = frame.payload.as_deref().filter(..) && ...`，上游 :421-422）展开成嵌套 `if let`。**除此之外不得有任何改动**——写完跑 `cargo test -p robit-feishu --lib`，预期 **8 passed**（6 单测 + `fake_feishu` 2 端到端）。
 - [ ] **Step 5: 写 `VENDOR.md`**，结构照 `crates/robit-wechat/src/weixin_agent/VENDOR.md`：上游仓库 `https://github.com/sycamore792/feishu-ws`、baseline `v0.1.0`（commit/日期）、license（MIT OR Apache-2.0，包内两份）、delta 清单（上面 2 条 + 路径重写 + mod.rs 生成，标注"后两条由 revendor 脚本自动完成"）、信任库说明（用 `webpki-roots`，与 robit-qq 的 `rustls-tls-native-roots` 故意不一致，vendored 层自包含）、revendor runbook（指向 `tools/revendor.ps1 -Package feishu-ws`）。
