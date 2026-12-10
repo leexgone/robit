@@ -11,6 +11,11 @@
 /// Vendored Feishu long-connection SDK (MIT OR Apache-2.0) — deltas & discipline
 /// in `src/feishu_ws/VENDOR.md`. Do not extend; upstream improvements land there
 /// first (design: docs/robit-rfc-feishu-bot-design.md §6.10).
+///
+/// `#[rustfmt::skip]` is the guard that actually holds on stable rustfmt: the
+/// `exclude` entry in `.rustfmt.toml` is nightly-only, so without this the
+/// vendored tree would get reformatted out of byte-faithfulness to upstream.
+#[rustfmt::skip]
 pub(crate) mod feishu_ws;
 
 /// Upstream end-to-end tests against an in-process fake Feishu server; filled
