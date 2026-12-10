@@ -1,0 +1,183 @@
+<#
+.SYNOPSIS
+    Script-level assertions for tools/revendor.ps1: the package table, -DryRun's
+    no-write guarantee, the local-directory (crates.io) import path, and the
+    mod.rs generation rule. Plain pwsh, no Pester.
+
+.USAGE
+    pwsh -File tools/tests/revendor-package-table.ps1
+    # exit 0 = no FAIL; a missing upstream fixture is reported as SKIP, not FAIL.
+
+.NOTES
+    Nothing outside $env:TEMP is written: the replay phase runs the script with a
+    stub workspace root, so the real vendored trees are only ever read/compared.
+#>
+$ErrorActionPreference = 'Continue'
+$script:failed = 0
+$script:skipped = 0
+
+function Assert([bool]$Ok, [string]$What, [string]$Detail = '') {
+    if ($Ok) { Write-Host "  ok    $What" }
+    else {
+        Write-Host "  FAIL  $What" -ForegroundColor Red
+        if ($Detail) { Write-Host '        ---- output ----' -ForegroundColor DarkGray; Write-Host $Detail -ForegroundColor DarkGray }
+        $script:failed++
+    }
+}
+function Skip([string]$What) {
+    Write-Host "  skip  $What" -ForegroundColor Yellow; $script:skipped++
+}
+
+$revendor = (Resolve-Path (Join-Path $PSScriptRoot '..\revendor.ps1')).Path
+$wsRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\')).Path
+$tmp = Join-Path $env:TEMP "revendor-package-table-$PID"
+
+# Hash + mtime of every file under a tree: catches a rewrite that keeps the bytes.
+function Get-Manifest([string]$Root) {
+    if (-not (Test-Path -LiteralPath $Root)) { return "<missing:$Root>" }
+    (Get-ChildItem -LiteralPath $Root -Recurse -File -Force | Sort-Object FullName | ForEach-Object {
+        "{0} {1} {2}" -f $_.FullName, (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.LastWriteTimeUtc.Ticks
+    }) -join "`n"
+}
+
+function Invoke-Revendor([string]$Cwd, [string[]]$Params) {
+    Push-Location -LiteralPath $Cwd
+    try {
+        $out = & pwsh -NoProfile -File $revendor @Params 2>&1 | Out-String
+        @{ Code = $LASTEXITCODE; Out = $out }
+    } finally { Pop-Location }
+}
+
+# Diff two files through git: @{ Same = bool; Text = unified diff }
+function Compare-Files([string]$A, [string]$B) {
+    if ((Test-Path -LiteralPath $A) -and (Test-Path -LiteralPath $B)) {
+        $same = (Get-FileHash -LiteralPath $A).Hash -eq (Get-FileHash -LiteralPath $B).Hash
+    } else { $same = $false }
+    $d = & git -C $wsRoot -c core.safecrlf=false diff --no-index -U1 -- $A $B 2>&1 | Out-String
+    @{ Same = $same; Text = $d }
+}
+
+try {
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $watch = @('feishu', 'wechat') | ForEach-Object { Join-Path $wsRoot "crates\robit-$_" }
+    $before = ($watch | ForEach-Object { Get-Manifest $_ }) -join "`n"
+
+    Write-Host "`n[1] unknown -Package must exit non-zero and list the vendored packages"
+    $r = Invoke-Revendor $wsRoot @('-Package', 'bogus', '-DryRun')
+    Assert ($r.Code -ne 0) "bogus package exits non-zero (exit $($r.Code))"
+    Assert ($r.Out -match 'wechat-agent' -and $r.Out -match 'feishu-ws') 'output names the available packages'
+
+    Write-Host "`n[2] feishu-ws: local directory import (no git metadata), -DryRun writes nothing"
+    $feishuUp = Get-ChildItem "$env:USERPROFILE\.cargo\registry\src\*\feishu-ws-0.1.0" -Directory |
+        Select-Object -First 1
+    if (-not $feishuUp) {
+        Skip 'feishu-ws 0.1.0 unpacked source not found in the cargo registry (cargo install --list? fetch: cargo download / unpack the .crate)'
+    } else {
+        $r = Invoke-Revendor $wsRoot @('-Package', 'feishu-ws', '-Repo', $feishuUp.FullName, '-DryRun')
+        Assert ($r.Code -eq 0) "dir import dry-run exits 0 (exit $($r.Code))" $r.Out
+        foreach ($n in 1..5) { Assert ($r.Out -match "\[$n\]") "dry-run prints step [$n]" }
+        Assert ($r.Out -match 'module doc') 'dry-run reports that the upstream module doc block is kept'
+        Assert ((($watch | ForEach-Object { Get-Manifest $_ }) -join "`n") -eq $before) `
+            'dry-run wrote nothing under crates/robit-{feishu,wechat}'
+    }
+
+    Write-Host "`n[3] wechat-agent stays the default package; a git dry-run must not check out"
+    $weixinUp = Get-ChildItem "$env:USERPROFILE\.cargo\registry\src\*\weixin-agent-0.3.0" -Directory |
+        Select-Object -First 1
+    if (-not $weixinUp) {
+        Skip 'weixin-agent unpacked source not found in the cargo registry'
+    } else {
+        $clone = Join-Path $tmp 'weixin-upstream'
+        New-Item -ItemType Directory -Force -Path $clone | Out-Null
+        Copy-Item (Join-Path $weixinUp.FullName 'src') $clone -Recurse -Force
+        Copy-Item (Join-Path $weixinUp.FullName 'LICENSE') $clone -Force
+        & git -C $clone -c init.defaultBranch=main init --quiet
+        & git -C $clone -c core.safecrlf=false add -A
+        & git -C $clone -c core.safecrlf=false -c user.email=probe@example.com -c user.name=probe commit --quiet -m baseline
+        & git -C $clone checkout --quiet -b delta
+        Add-Content -LiteralPath (Join-Path $clone 'src\lib.rs') -Value '// delta branch only'
+        & git -C $clone -c core.safecrlf=false add -A
+        & git -C $clone -c core.safecrlf=false -c user.email=probe@example.com -c user.name=probe commit --quiet -m delta
+        & git -C $clone checkout --quiet main
+        $cloneBefore = Get-Manifest $clone
+
+        $r = Invoke-Revendor $wsRoot @('-Repo', $clone, '-DryRun')
+        Assert ($r.Code -eq 0) "no-arg dry-run exits 0 (exit $($r.Code))" $r.Out
+        Assert ($r.Out -match 'weixin_agent') '-Package defaults to wechat-agent'
+        Assert ($r.Out -notmatch 'module doc') 'wechat path keeps the legacy mod.rs rule'
+        $head = (& git -C $clone rev-parse --abbrev-ref HEAD).Trim()
+        Assert ($head -eq 'main') "clone still on its original branch ($head)"
+        Assert ((Get-Manifest $clone) -eq $cloneBefore) 'dry-run left the clone working tree untouched'
+        Assert ((($watch | ForEach-Object { Get-Manifest $_ }) -join "`n") -eq $before) `
+            'dry-run wrote nothing under crates/robit-{feishu,wechat}'
+    }
+
+    Write-Host "`n[4] replay: script output vs the hand-vendored tree (deltas from VENDOR.md only)"
+    if (-not $feishuUp) {
+        Skip 'replay needs the feishu-ws unpacked source'
+    } else {
+        $sb = Join-Path $tmp 'sandbox'
+        $sbSrc = Join-Path $sb 'crates\robit-feishu\src'
+        New-Item -ItemType Directory -Force -Path $sbSrc | Out-Null
+        Set-Content -LiteralPath (Join-Path $sb 'Cargo.toml') -Value '# stub workspace root: replay sandbox'
+        Copy-Item (Join-Path $wsRoot 'crates\robit-feishu\src\feishu_ws') $sbSrc -Recurse -Force
+        Copy-Item (Join-Path $wsRoot 'crates\robit-feishu\src\fake_feishu.rs') $sbSrc -Force
+        Copy-Item (Join-Path $wsRoot 'crates\robit-feishu\vendor-licenses') `
+            (Join-Path $sb 'crates\robit-feishu') -Recurse -Force
+        # controller ruling: the script must NEVER write a crate's src/lib.rs (the
+        # #[rustfmt::skip] guard on the vendored `mod` lives there and is robit-owned)
+        Set-Content -LiteralPath "$sbSrc\lib.rs" -Value "// sentinel: not a vendored artifact"
+        $r = Invoke-Revendor $sb @('-Package', 'feishu-ws', '-Repo', $feishuUp.FullName)
+        Assert ((Get-Content -Raw "$sbSrc\lib.rs").StartsWith('// sentinel')) 'src/lib.rs untouched by the replay'
+        Assert ($r.Code -eq 0) "replay exits 0 (exit $($r.Code))" $r.Out
+        Assert ((($watch | ForEach-Object { Get-Manifest $_ }) -join "`n") -eq $before) `
+            'replay only wrote inside the TEMP sandbox'
+
+        # mod.rs: the template already carries Step 6.5's `module-wide` wording; the
+        # hand-vendored header still says `crate-wide` (Step 8.5 fixes that file), so
+        # exactly that one line is allowed to differ.
+        $d = Compare-Files "$sbSrc\feishu_ws\mod.rs" "$wsRoot\crates\robit-feishu\src\feishu_ws\mod.rs"
+        $lines = @($d.Text -split "`n" | Where-Object { $_ -match '^[-+]' -and $_ -notmatch '^(---|\+\+\+)' })
+        $onlyWording = ($lines.Count -eq 2) -and (@($lines | Where-Object { $_ -match 'crate-wide|module-wide' }).Count -eq 2)
+        Assert ($d.Same -or $onlyWording) `
+            'mod.rs = vendoring header + upstream doc block (delta 1) + body; only the crate-wide->module-wide wording may differ'
+
+        foreach ($f in @(
+                @{ gen = "$sbSrc\feishu_ws\error.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\error.rs"; why = 'error.rs has no delta' },
+                @{ gen = "$sbSrc\feishu_ws\frame.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\frame.rs"; why = 'frame.rs has no delta' },
+                @{ gen = "$sbSrc\fake_feishu.rs"; hand = "$wsRoot\crates\robit-feishu\src\fake_feishu.rs"; why = 'fake_feishu.rs: rewrite rule only' },
+                @{ gen = "$sb\crates\robit-feishu\vendor-licenses\feishu-ws-LICENSE-MIT"; hand = "$wsRoot\crates\robit-feishu\vendor-licenses\feishu-ws-LICENSE-MIT"; why = 'MIT license copy' },
+                @{ gen = "$sb\crates\robit-feishu\vendor-licenses\feishu-ws-LICENSE-APACHE"; hand = "$wsRoot\crates\robit-feishu\vendor-licenses\feishu-ws-LICENSE-APACHE"; why = 'Apache license copy' })) {
+            $d = Compare-Files $f.gen $f.hand
+            Assert $d.Same "zero diff: $([IO.Path]::GetFileName($f.gen)) — $($f.why)"
+        }
+
+        # manual deltas (2 and 3) are re-applied by hand by design, so the replay must
+        # differ from the hand product there — while differing from UPSTREAM by nothing
+        # but the mechanical rules (that is what proves the rule set is complete).
+        foreach ($f in @(
+                @{ gen = "$sbSrc\feishu_ws\client.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\client.rs"; up = "$($feishuUp.FullName)\src\client.rs"; delta = 'delta 2 (let-chain, manual)' },
+                @{ gen = "$sbSrc\feishu_ws\tls.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\tls.rs"; up = "$($feishuUp.FullName)\src\tls.rs"; delta = 'delta 3 (TLS gating, manual)' })) {
+            $name = [IO.Path]::GetFileName($f.gen)
+            Assert (-not (Compare-Files $f.gen $f.hand).Same) "$name still differs from the hand product ($($f.delta) is not scripted)"
+            $du = Compare-Files $f.gen $f.up
+            $left = @($du.Text -split "`n" | Where-Object { $_ -match '^[-+]' -and $_ -notmatch '^(---|\+\+\+)' -and $_ -notmatch 'crate::' })
+            Assert ($left.Count -eq 0) "$name vs upstream: only the mechanical crate:: rewrite ($($f.delta) is what a human re-applies)"
+        }
+
+        $gen = Get-ChildItem $sbSrc -Recurse -Filter '*.rs' | Get-Content -Raw
+        Assert (@($gen | Where-Object { $_ -match 'crate::(?!feishu_ws::)' }).Count -eq 0) `
+            'no un-rewritten bare crate:: paths left in the replayed tree'
+        Assert (@($gen | Where-Object { $_ -match '```no_run' }).Count -eq 0) '```no_run became ```ignore (delta 1 scripted)'
+    }
+} finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+}
+
+Write-Host ''
+if ($script:failed) {
+    Write-Host "$($script:failed) assertion(s) FAILED, $script:skipped skipped" -ForegroundColor Red
+    exit 1
+}
+Write-Host "all assertions passed ($script:skipped skipped)"
+exit 0

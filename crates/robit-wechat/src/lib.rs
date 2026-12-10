@@ -16,6 +16,11 @@ mod typing;
 /// Vendored Weixin iLink Bot protocol SDK (MIT) — deltas & discipline in
 /// `src/weixin_agent/VENDOR.md`. Do not extend; upstream improvements land
 /// there first (design: docs/robit-rfc-weixin-agent-vendoring.md).
+///
+/// `#[rustfmt::skip]` is the guard that actually holds on stable rustfmt: the
+/// `exclude` entry in `.rustfmt.toml` is nightly-only, so without this the
+/// vendored tree would get reformatted out of byte-faithfulness to upstream.
+#[rustfmt::skip]
 pub(crate) mod weixin_agent;
 
 pub use platform::{

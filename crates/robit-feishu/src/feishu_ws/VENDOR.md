@@ -22,7 +22,7 @@
 
 ## Delta 清单（相对上游 0.1.0 的全部差异）
 
-1. **文档示例代码块 ```` ```no_run ```` → ```` ```ignore ````**（`mod.rs`，上游 `src/lib.rs:9`）：doctest 在没有名为 `feishu_ws` 的 crate 的上下文里解析不了（`no_run` 仍要**编译**，`ignore` 既不编译也不运行）。纯文档层，不影响代码语义。这条 delta 是**必需的**，不是保险：`cargo test -p robit-feishu --doc` 确实会收到这个 `pub(crate)` 模块里的示例（输出 `src/lib.rs - feishu_ws (line 36) ... ignored`，exit 0）。
+1. **文档示例代码块 ```` ```no_run ```` → ```` ```ignore ````**（`mod.rs`，上游 `src/lib.rs:9`）：doctest 在没有名为 `feishu_ws` 的 crate 的上下文里解析不了（`no_run` 仍要**编译**，`ignore` 既不编译也不运行）。纯文档层，不影响代码语义。这条 delta 是**必需的**，不是保险：`cargo test -p robit-feishu --doc` 确实会收到这个 `pub(crate)` 模块里的示例（输出 `src/lib.rs - feishu_ws (line 36) ... ignored`，exit 0）。**已脚本化**：`tools/revendor.ps1` 的 `feishu-ws` 行第三条重写规则自动做这个替换，无需人工重打。
 2. **let-chain 展开成嵌套 `if let`**（`client.rs:421-430`，上游 `client.rs:421-422`）：let chains 只在 edition 2024 及以后合法（独立包在 edition 2021 下实测报 `error: let chains are only allowed in Rust 2024 or later`），workspace 现在是 `edition = "2021"`。展开后 guard 顺序与 body 逐字等价（先判 `type == pong`，再取非空 `payload`，再 `serde_json::from_slice::<ClientConfig>` 调参）。上游若迁到 edition 2024，本条删除。
 3. **TLS crypto provider 门控拆除**（`tls.rs:6-10` 与 `tls.rs:31-35`，上游 `src/tls.rs:6-7` / `:28-36`）：
    - **改了什么**：删掉 `#[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))] compile_error!(...)`；把上游两个 cfg 变体的 `fn provider()` 合并为**无条件**的 `rustls::crypto::aws_lc_rs::default_provider()`（上游的 `ring` 兜底分支删除）。`pub fn config()` 本体**零改动**，`CryptoProvider::get_default()` 仍然优先。
@@ -30,9 +30,11 @@
    - **前提**：正确性依赖"合并后的 rustls 确实带 `aws_lc_rs` feature"这一实测结论，见"provider 合并"。失败模式是显式的：`Client::new` 返回 `Error::Tls`（且 `is_permanent() == true`），不会静默降级。
    - **被删的 `ring` 分支在上游不是死代码**：上游 `ci.yml:18` 跑 `cargo clippy --no-default-features --features ring --all-targets -- -D warnings`，即 `ring`-only 是上游**支持的一个配置**；本 delta 等于放弃了这个配置（robit 依赖图里用不到它）。revendor 时若上游扩了 provider 选择（例如 `custom-provider`），需重评本条。
    - **陈旧的保留句**：`tls.rs:12-15` 的 `config()` 文档仍写 "else the one this crate's features pick" —— delta 3 之后它已不准确（模块没有 feature，兜底是硬编码 `aws_lc_rs`）。按**逐字保真**原则不改，靠其上方的 delta 注释解释。
-4. **路径重写 + `mod.rs` 生成**（vendoring 机械变换，**当前为手工步骤，非脚本自动化**）：所有 `.rs` 里 `crate::` → `crate::feishu_ws::`（实际命中 `client.rs` 3 处：`use crate::Error`、`use crate::frame::{...}`、`crate::tls::config()`）；`src/fake_feishu.rs` 里 `feishu_ws::` → `crate::feishu_ws::`（2 个 `use`）；上游 `src/lib.rs` → `mod.rs`：vendoring 头注释 + allow 集（`#![allow(dead_code, unused_imports)]`、`#![allow(clippy::all, clippy::pedantic, clippy::missing_errors_doc)]`）+ 上游模块文档块保留（除 delta 1）+ 文档块之后的模块声明与两行 `pub use` 原样搬入。
+4. **路径重写 + `mod.rs` 生成**（vendoring 机械变换，**现由 `tools/revendor.ps1 -Package feishu-ws` 自动执行**）：所有 `.rs` 里 `crate::` → `crate::feishu_ws::`（实际命中 `client.rs` 3 处：`use crate::Error`、`use crate::frame::{...}`、`crate::tls::config()`）；`src/fake_feishu.rs` 里 `feishu_ws::` → `crate::feishu_ws::`（2 个 `use`）；上游 `src/lib.rs` → `mod.rs`：vendoring 头注释 + allow 集（`#![allow(dead_code, unused_imports)]`、`#![allow(clippy::all, clippy::pedantic, clippy::missing_errors_doc)]`）+ 上游模块文档块保留（除 delta 1）+ 文档块之后的模块声明与两行 `pub use` 原样搬入。
    - **allow 集是"新增"而非"替换"**：上游 `src/lib.rs:1-39` 里**没有任何 crate 级属性**，这两行在 vendored 树里没有上游对应物——revendor 时不要去找"被替换掉的上游属性"。
-   - **与现有脚本的截取规则不同（Task 3 需对齐）**：`tools/revendor.ps1:48-50` 的 body 规则是"从第一条 `^(pub )?mod ` 行起截取"，那样会丢掉本目录特意保留的 31 行上游模块文档，而 **delta 1 就活在那段文档里**——naive 跑脚本会让 delta 1 失去主体。feishu 的规则是"头 + allow 集 + **上游 lib.rs 全文档块（含示例）** + 文档块之后的原样内容"。
+   - **与脚本的截取规则（Task 3 已对齐）**：`tools/revendor.ps1` 现按包查表，本包 `keepDocs = $true`，规则是"头 + allow 集 + **上游 lib.rs 全文档块（含示例，除 delta 1）** + 文档块之后的原样内容 + 结尾换行"，与手工产物一致。`wechat-agent` 那条保持旧规则（从第一条 `^(pub )?mod ` 行起截取，连同上游文档块与 crate 级属性一并丢弃）——**两条规则故意不同，别互相"对齐"**。
+   - **路径重写不碰 `mod.rs` 的文档块**：示例里的 `feishu_ws::`（上游 `src/lib.rs:10` / `:21`）保持原名。脚本的重写规则带 `skipDocs` 标记，只作用于代码文件与 `src/fake_feishu.rs`：文档示例已是 ```` ```ignore ````，改了只会无谓地偏离上游。
+   - **一处预期内的头注释差异**：脚本模板按 Step 6.5 写的是 `Lints are relaxed module-wide`，本目录 `mod.rs:10` 现状仍是手工落地的 `crate-wide`（计划 Step 8.5 收尾）。在那之前重放脚本，只有这一行会不同、其余字节逐字相同——它属本文已登记的差异，不代表重写规则不全。
 
 清单外的其余字节（含注释、措辞、测试代码、`unreachable` 分支、`tracing` 文案）与上游逐字一致。
 
@@ -68,20 +70,20 @@
 
 ## 重新同步（revendor）步骤
 
-目标形态是 `tools/revendor.ps1 -Package feishu-ws`（多包查表 + `use feishu_ws::` 重写规则由 Task 3 落地；Task 3 还要把 `mod.rs` 的生成规则对齐 delta 4 —— 现脚本"从第一条 `mod` 行起截取"会吞掉上游文档块和 delta 1）。在该脚本改造完成之前，走手工步骤：
+目标形态是 `tools/revendor.ps1 -Package feishu-ws`（**Task 3 已落地**：多包查表 + 本地已解包目录导入 + `keepDocs` 保留上游文档块 + 三条重写规则）。脚本负责机械部分——`src/**` 复制、`tests/fake_feishu.rs` → `src/fake_feishu.rs`、`mod.rs` 生成、`crate::` / `feishu_ws::` 路径重写、```` ```no_run ```` → ```` ```ignore ````（delta 1）、两份 license 拷贝；**脚本永不写 `crates/robit-feishu/src/lib.rs`**（那里的 `#[rustfmt::skip]` 是唯一有效的 fmt 守卫，也是本目录不被重排的前提）。delta 2 / 3 按下面的步骤 4 人工重打。
 
 ```powershell
-# 1) 取上游：crates.io 的 feishu-ws-<新版本>.crate 解包，或 git clone https://github.com/sycamore792/feishu-ws
-# 2) 复制：src/{client,frame,error,tls}.rs → crates/robit-feishu/src/feishu_ws/
-#          tests/fake_feishu.rs          → crates/robit-feishu/src/fake_feishu.rs
-#          LICENSE-MIT / LICENSE-APACHE  → crates/robit-feishu/vendor-licenses/feishu-ws-LICENSE-*
-# 3) 机械变换（delta 4）：crate:: → crate::feishu_ws::；fake_feishu.rs 的 feishu_ws:: → crate::feishu_ws::；
-#    上游 src/lib.rs → mod.rs（vendoring 头 + allow 集 + 上游模块文档 + 模块声明/重导出原样保留）
-# 4) 人工重打 delta 1 / 2 / 3：
-#      - 上游若已迁 edition 2024，delta 2 删除（let-chain 原样保留）
-#      - 上游若改了 tls.rs / provider 选择，重评 delta 3 并重跑"provider 合并"两条 cargo tree
-# 5) git diff —— 每个 hunk 必须能落到本清单某一条
-# 6) cargo test -p robit-feishu --lib        # 8 passed（端到端偶发失败见"测试：本地门禁"）
+# 1) 取上游：crates.io 的 feishu-ws-<新版本>.crate 解包（基线即发布物），
+#    或 git clone https://github.com/sycamore792/feishu-ws（有 .git 则按 ref 检出，无 .git 按目录导入）
+# 2) 预演：pwsh -File tools/revendor.ps1 -Package feishu-ws -Repo <上游目录> -DryRun   # 只打印 5 步，不写任何文件
+# 3) 执行：pwsh -File tools/revendor.ps1 -Package feishu-ws -Repo <上游目录>
+# 4) 人工重打 delta 2 / 3（脚本故意不做，见各条说明）：
+#      - client.rs 的 let-chain 展开成嵌套 if let（上游迁 edition 2024 后本条删除，let-chain 原样保留）
+#      - tls.rs 的 provider 门控拆除 + ring 分支合并；改完重跑"provider 合并"两条 cargo tree
+# 5) 改 tools/revendor.ps1 里 feishu-ws 行的 version（会写进 mod.rs 头注释），并按新基线更新本文件表格
+# 6) git diff —— 每个 hunk 必须能落到本清单某一条（含 delta 4 记录的那处头注释措辞差）
+# 7) cargo test -p robit-feishu --lib        # 8 passed（端到端偶发失败见"测试：本地门禁"）
 #    cargo clippy -p robit-feishu --all-targets
 #    cargo fmt -p robit-feishu -- --check     # 守卫没掉则 exit 0
+# 断言（含"脚本重放产物 vs 本目录现状"的逐文件比对）：pwsh -File tools/tests/revendor-package-table.ps1
 ```
