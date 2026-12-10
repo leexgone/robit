@@ -161,6 +161,7 @@
   - `pub(crate) fn classify_reject(code: i64, http: u16, reset_hdr: Option<u64>) -> Reject`，`enum Reject { RateLimited { retry_after: Option<Duration> }, TokenInvalid, NotWritable(&'static str), Permanent(&'static str), Unknown }`
   - `pub(crate) fn send_uuid(turn_tag: &str, seq: u32) -> String`（≤50 字符）
 
+- [ ] **Step 0（r8 补，Task 4 确立的秘密卫生纪律，Task 8/10 全程适用）**：任何把**飞书响应体 / `msg` / 远端可控字符串**拼进 `AgentError`、日志或出站消息的地方，一律走 `token::body_preview` 式的"截断 + 掩蔽（键名小写后含 `token`/`secret`/`ticket` 的值 → `***`）"，禁止裸 `{body}` / 裸 `msg={}`；并给每条这样的路径配一条"错误串不含该值"的反向断言。同时：`response.text()` 之前应有尺寸上限（Task 4 留的口子：160B 的 cap 只保护错误串、不保护内存）。
 - [ ] **Step 1: 写失败测试**（同文件 `mod tests`，全部纯函数、无 HTTP）：
   - `build_card_content_is_json2_with_shared_update_flag`：解析回 `serde_json::Value`，断言 `schema=="2.0"`、`config.update_multi==true`、`body.elements[0].tag=="markdown"`、`content` 与输入逐字相等。
   - `card_envelope_overhead_is_under_120_bytes`：`build_card_content("").len() < 120`（钉住 §6.3 的算术前提）。
