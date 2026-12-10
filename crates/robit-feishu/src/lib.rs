@@ -4,7 +4,7 @@
 //! platform (WebSocket long connection for inbound events + HTTP `im/v1` for
 //! outbound messages) and ships the `robit-feishu` binary.
 //!
-//! Skeleton only for now: `protocol` / `token` / `dedup` / `platform` /
+//! Skeleton only for now: `protocol` / `dedup` / `platform` /
 //! `config` (and the `FeishuConfig` / `FeishuPlatformAdapter` re-exports) land
 //! with later tasks — design: docs/robit-rfc-feishu-bot-design.md.
 
@@ -27,3 +27,9 @@ pub(crate) mod feishu_ws;
 #[rustfmt::skip]
 #[cfg(test)]
 mod fake_feishu;
+
+/// `tenant_access_token` cache (fetch + in-memory cache + refresh before expiry +
+/// single flight). Used by the outbound layer (`platform.rs`, Task 10) — hence
+/// the `dead_code` allowance until that lands.
+#[allow(dead_code)] // wired up by Task 10 (design: docs/robit-rfc-feishu-bot-design.md §6.4)
+mod token;
