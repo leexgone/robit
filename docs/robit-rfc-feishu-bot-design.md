@@ -3,7 +3,7 @@
 > 状态：**待批准**（已含 builder-check 与官方文档核查两轮修订）
 > 日期：2026-12-08
 > Related: [[PlatformAdapter trait]] · [[robit-chatbot]] · [[robit-qq]] · [[robit-wechat]] · [[weixin-agent vendoring RFC]]
-> 取证材料：`$env:TEMP\robit-feishu-spike-2026-12-08/`（spike-A/B/C/D/G/H：Cargo.toml、已编译通过的胶水代码、`cargo check` 日志、`logs/dep-analysis.csv`、`logs/timings.csv`、`vendor-src/` 上游源码副本）
+> 取证材料：本机临时归档 `%TEMP%\robit-feishu-spike-2026-12-08\`（**非仓库内容，仅本机存在**：spike-A/B/C/D/G/H 的 Cargo.toml 与已编译通过胶水代码、`cargo check` 日志、`logs/dep-analysis.csv`、`logs/timings.csv`、`vendor-src/` 上游源码副本；下表结论的证据均已摘要进本文档）
 > 修订记录：
 > - r1 初稿（含三条路线评估）
 > - r2 builder-check 采纳 B1–B13（§6.8 触点补漏、revendor 脚本真实形态、edition delta、算术口径）
