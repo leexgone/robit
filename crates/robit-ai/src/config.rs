@@ -339,6 +339,8 @@ pub struct ChannelsConfig {
     pub qq_bot: Option<QqBotConfig>,
     /// WeChat iLink Bot channel.
     pub wechat_bot: Option<WechatBotConfig>,
+    /// Feishu/Lark Bot channel.
+    pub feishu_bot: Option<FeishuBotConfig>,
 }
 
 /// QQ Official Bot credentials (from `[channels.qq_bot]`).
@@ -384,6 +386,44 @@ pub struct WechatBotConfig {
     /// which keep the limiter enabled.
     #[serde(default)]
     pub rate_limit: RateLimitSection,
+}
+
+/// Feishu/Lark Bot channel settings (from `[channels.feishu_bot]`).
+///
+/// Credentials are the **enterprise self-built app's** `app_id` / `app_secret`
+/// (both support `${ENV_VAR}` substitution, resolved by [`load_config`]). Long
+/// connections are only offered to self-built apps, and one `app_id` pushes
+/// events to a single client, so two `robit-feishu` instances must not share a
+/// credential (design §3 C1).
+///
+/// Only the configuration surface lives here; turning these values into a
+/// runtime send budget is the platform crate's job
+/// (`robit_feishu::FeishuConfig::from_config`), because Feishu paces differently
+/// than WeChat — see `crates/robit-feishu/src/config.rs`.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct FeishuBotConfig {
+    /// App ID of the self-built application (required, e.g. `cli_a1b2c3d4`).
+    pub app_id: String,
+    /// App Secret (required; supports `${ENV_VAR}` substitution).
+    pub app_secret: String,
+    /// Open-platform base URL (optional). Default is the vendored layer's
+    /// `FEISHU_DOMAIN` = `https://open.feishu.cn`; international Lark uses
+    /// `https://open.larksuite.com`. Trailing `/` is trimmed by the resolver.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// Outbound send budget (`[channels.feishu_bot.rate_limit]`). Absent means
+    /// **Feishu's own** defaults (250ms spacing, 20 sends / 30s window, 15s
+    /// cooldown, 5s max wait) — not the WeChat-shaped
+    /// `ThrottleConfig::default()`; the values are filled in and merged
+    /// per-field inside `robit-feishu`, matching Feishu's documented
+    /// 5 QPS per user/group limit (design §3 C8).
+    #[serde(default)]
+    pub rate_limit: RateLimitSection,
+    /// Minimum spacing between two edits of the **same** card, milliseconds
+    /// (default 250, aligning with the "单卡片更新 5 QPS" limit; 0 = no pacing).
+    /// Independent from `rate_limit.min_interval_ms`, which paces sends per chat.
+    #[serde(default)]
+    pub edit_min_interval_ms: Option<u64>,
 }
 
 /// Outbound rate-limit settings (`[channels.<x>_bot.rate_limit]`).
@@ -547,6 +587,10 @@ pub fn load_config(workdir: Option<&std::path::Path>) -> Result<RobitConfig, Llm
             if let Some(token) = wechat_bot.bot_token.as_mut() {
                 *token = resolve_env_var(token);
             }
+        }
+        if let Some(ref mut feishu_bot) = channels.feishu_bot {
+            feishu_bot.app_id = resolve_env_var(&feishu_bot.app_id);
+            feishu_bot.app_secret = resolve_env_var(&feishu_bot.app_secret);
         }
     }
 
@@ -1420,10 +1464,86 @@ mod tests {
         assert!(config.app.is_none() || config.app.as_ref().unwrap().bot.is_none());
     }
 
+    /// `[channels.feishu_bot]` 的 serde 面：必填凭据 + 可选 domain / edit 间隔 +
+    /// `rate_limit` 子表逐项解析；缺段的老配置照常解析；只写半套凭据则报错。
+    /// （运行期缺省值与 `${ENV_VAR}` 的接线分别由 `robit-feishu` 的
+    /// `defaults_do_not_inherit_wechat_window` 与 `env_var_substitution_works_for_app_secret` 钉住。）
+    #[test]
+    fn test_parse_feishu_bot_config_section() {
+        let toml_str = r#"
+            [providers]
+
+            [channels.feishu_bot]
+            app_id = "cli_a1b2c3"
+            app_secret = "${FEISHU_APP_SECRET}"
+            domain = "https://open.larksuite.com"
+            edit_min_interval_ms = 300
+
+            [channels.feishu_bot.rate_limit]
+            enabled = false
+            min_interval_ms = 250
+            window_sends = 20
+            window_secs = 30
+            cooldown_secs = 15
+            max_wait_ms = 5000
+        "#;
+        let config: RobitConfig = toml::from_str(toml_str).unwrap();
+        let feishu = config
+            .channels
+            .as_ref()
+            .and_then(|c| c.feishu_bot.as_ref())
+            .expect("feishu_bot config missing");
+        assert_eq!(feishu.app_id, "cli_a1b2c3");
+        assert_eq!(feishu.app_secret, "${FEISHU_APP_SECRET}");
+        assert_eq!(feishu.domain.as_deref(), Some("https://open.larksuite.com"));
+        assert_eq!(feishu.edit_min_interval_ms, Some(300));
+        let rl = &feishu.rate_limit;
+        assert_eq!(rl.enabled, Some(false));
+        assert_eq!(rl.min_interval_ms, Some(250));
+        assert_eq!(rl.window_sends, Some(20));
+        assert_eq!(rl.window_secs, Some(30));
+        assert_eq!(rl.cooldown_secs, Some(15));
+        assert_eq!(rl.max_wait_ms, Some(5000));
+
+        // 只写凭据：其余可选项全 None / 全默认段。
+        let minimal: RobitConfig = toml::from_str(
+            r#"
+            [providers]
+
+            [channels.feishu_bot]
+            app_id = "cli_only_creds"
+            app_secret = "s"
+            "#,
+        )
+        .unwrap();
+        let feishu = minimal
+            .channels
+            .as_ref()
+            .unwrap()
+            .feishu_bot
+            .as_ref()
+            .unwrap();
+        assert!(feishu.domain.is_none());
+        assert!(feishu.edit_min_interval_ms.is_none());
+        // 缺省段 = 每个字段都 None（由平台 crate 填飞书默认，见 robit-feishu/config.rs）。
+        assert!(feishu.rate_limit.enabled.is_none());
+        assert!(feishu.rate_limit.min_interval_ms.is_none());
+        assert!(feishu.rate_limit.window_sends.is_none());
+
+        // 缺 app_secret 是解析期错误（必填字段），不能被静默吞成空串。
+        let missing = toml::from_str::<RobitConfig>(
+            "[providers]\n\n[channels.feishu_bot]\napp_id = \"cli_x\"\n",
+        );
+        let err = missing.unwrap_err();
+        assert!(
+            err.to_string().contains("app_secret"),
+            "报错应点名字段: {err}"
+        );
+    }
+
     // ------------------------------------------------------------------
     // Image provider config tests
     // ------------------------------------------------------------------
-
     fn make_image_test_config() -> RobitConfig {
         let toml_str = r#"
             default_image_model = "wanxiang/wan2.7-image-pro"

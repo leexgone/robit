@@ -4,9 +4,9 @@
 //! platform (WebSocket long connection for inbound events + HTTP `im/v1` for
 //! outbound messages) and ships the `robit-feishu` binary.
 //!
-//! Skeleton only for now: `dedup` / `platform` / `config` (and the
-//! `FeishuConfig` / `FeishuPlatformAdapter` re-exports) land with later tasks —
-//! design: docs/robit-rfc-feishu-bot-design.md.
+//! Public surface is intentionally narrow (design §6.1): [`FeishuConfig`] now,
+//! plus `FeishuPlatformAdapter` when the adapter lands — `dedup` / `platform`
+//! come with Tasks 8–10. Design: docs/robit-rfc-feishu-bot-design.md.
 
 /// Vendored Feishu long-connection SDK (MIT OR Apache-2.0) — deltas & discipline
 /// in `src/feishu_ws/VENDOR.md`. Do not extend; upstream improvements land there
@@ -47,3 +47,8 @@ mod protocol;
 /// 设计：docs/robit-rfc-feishu-bot-design.md §6.3（含 7400 的算术）、§3 C6/C10。
 #[allow(dead_code)] // wired up by Task 10 (design: docs/robit-rfc-feishu-bot-design.md §6.3)
 mod outbound_budget;
+
+/// `[channels.feishu_bot]` → 运行期 [`FeishuConfig`]（含飞书自己的出站预算缺省）。
+pub mod config;
+
+pub use config::FeishuConfig;
