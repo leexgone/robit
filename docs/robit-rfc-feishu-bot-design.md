@@ -158,6 +158,7 @@ crates/robit-feishu/
 
   @ 剥离只处理入站 `text` 里形如 `@_user_N` 的占位（`@_user_\d+`）与 `mentions[].key` 逐字删除；不对入站做通用 `<at>` 处理（真实 `<at>` 不出现在入站 text）。
 - **媒体下载（C11/C12、G4）**：`GET /open-apis/im/v1/messages/{message_id}/resources/{file_key}?type=image|file` + `Authorization`；**成功是二进制流不是 JSON**，`content_type` 取响应头；写入 `{working_dir}/media/{filename}`（沿用 `media_retention` 策略）；填 `local_path`；累加字节超 `max_media_bytes` 拒收并 best-effort 提示；`234004`（机器人不在会话内）与 `234003`（key/message_id 不匹配）按不可写族记日志。
+  **空正文口径（r7 用户裁定）**：只 @ 机器人没有正文、或只有图片/文件时，**照常起一个回合并给一条中文提示**（`AT_ONLY_HINT`），不丢弃。理由：用户可见的"我在线，但需要你说明要做什么"比省一次模型调用重要。**已知不统一**：微信是"空正文且无附件直接 `return`"（`robit-wechat/src/platform.rs:1097-1099`），QQ 与基座 `handle_message` 都没有空文本判断（空串会原样进模型）⇒ 三平台三样，统一需另开基座任务，已记 roadmap 候选。
 - 单实例告警（C1）：启动时 `warn!` 一次"同一 app_id 的多实例只会有一台收到事件"——`DirectoryLock` 只锁同 workdir，锁不住跨目录并行部署。
 
 ### 6.3 出站
