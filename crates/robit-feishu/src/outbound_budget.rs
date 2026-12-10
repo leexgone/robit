@@ -17,10 +17,14 @@
 //!                                     │
 //!                    Task 10: build_card_content → 飞书 `content` 字段的值 = L1
 //!                                     │
-//!                    Task 10: {"receive_id","msg_type","content","uuid"} = L2
+//!                    Task 10: request_body_for(...) → {"receive_id","msg_type","content","uuid"} = L2
 //!                                     │
 //!                    body_over_limit（**L2 字节**口径，发前最终闸门）
 //! ```
+//!
+//! 第二道**贴着 L1 预算收尾**，而外层还要再吃"固定 147B + 每处引号/反斜杠 2B + 每个换行
+//! 1B"（见 [`REQUEST_ENVELOPE_ALLOWANCE`] 的实测式子），所以**第二道过 ≠ 终闸过**：
+//! `escape_dense_reply_passes_l1_but_fails_l2` 钉的就是这条常态路径，回退重切归 Task 10。
 //!
 //! 本模块只返回**未过 envelope 的正文**（envelope 归 Task 10 调
 //! [`build_card_content`]，在这里 envelope 就是双重编码），也不做任何错误映射
@@ -33,21 +37,37 @@
 
 use robit_chatbot::adapter::PlatformCaps;
 use robit_chatbot::outbound::{prepare_outbound, TRUNCATION_MARKER};
+use tracing::debug;
 
 use crate::protocol::{build_card_content, CARD_BODY_BYTE_LIMIT};
 
 /// 第二道闸门从 30000 字节里预留出来的**外层请求体头寸**。
 ///
 /// 理由：第二道只能看到 L1（卡片 JSON 串），而线上真正被飞书计量的是 L2 —— 外面还要再
-/// 包一层 JSON（`receive_id` / `msg_type` / `uuid` 的键名与真实 id 值），并且内层每个
-/// `"` 和 `\` 在外层再翻一倍（Task 5 实测膨胀系数 ≈1.997×，见 `protocol.rs` 的
-/// `wrapping_the_card_into_a_request_body_inflates_it_past_the_limit`）。512B 覆盖典型
-/// 请求体的外层开销（键名 + 一个 32 位 `oc_`/`ou_` id + uuid 实测 143B，再加卡片 JSON 自己
-/// 那十几个结构字符被转义），让"第二道过 ⇒ 终闸几乎必然过"成立，终闸因此只做兜底而非常
-/// 态回退。
+/// 包一层 JSON（[`request_body_for`] 的 `receive_id` / `msg_type` / `content` / `uuid`），
+/// 并且 L1 里的每个 `"` 和 `\` 在外层再翻一倍（Task 5 实测膨胀系数 ≈1.997×，见
+/// `protocol.rs` 的 `wrapping_the_card_into_a_request_body_inflates_it_past_the_limit`）。
 ///
-/// 头寸**不**覆盖转义密集正文的二倍膨胀（正文里上万处 `"`/`\` 时 L2 仍可能 > 30000），
-/// 那正是 [`body_over_limit`] 存在的理由（见 `l1_legal_body_can_be_l2_illegal`）。
+/// **L2 与 L1 的差是可以用式子写出来的**（`outer` 与两处增量都由测试实测，见
+/// `request_envelope_allowance_covers_the_measured_outer_layer` 的两个断言，以及
+/// `escape_dense_reply_passes_l1_but_fails_l2` 在典型正文上的同式校验）：
+///
+/// ```text
+/// L2 − L1 = outer + 2×(正文里 `"` 与 `\` 的个数) + 1×(正文里换行与控制字符的个数)
+/// ```
+///
+/// `outer` = 空正文时外层净增（键名 + receive_id + send_uuid 产物 + 卡片自身结构字符被
+/// 再转义），本模块 fixture（`oc_`+32hex 的 receive_id、seq=3 的 send_uuid）实测 **147B**，
+/// 真线上随 id/uuid 实际长度小幅浮动。
+///
+/// 于是头寸的真实**适用面**只有 `512 − 147 = 365` 个转义增量，也就是：
+///
+/// - 正文里 **≤182 个 `"`/`\`**，或 **≤365 个换行/控制字符**（或等价混编）时，"第二道过 ⇒
+///   终闸过"成立——注意第二道是**贴着 29488 收尾**的（`truncation_marker_is_counted_in_budget`
+///   的贴近断言正是钉这一点），预算本身不留额外余量；
+/// - 超出这个密度就 **第二道过 ≠ 终闸过** —— 一条 29KB 级、带几百行代码/引号的常态
+///   agent 回复就会撞到这里（`escape_dense_reply_passes_l1_but_fails_l2` 钉的正是它），
+///   **Task 10 必须按 L2 回退重切**（设计 §6.3），不能只 warn。
 ///
 /// **真机若出现 `230025`，先查这个头寸**（设计 §8-3：分母是 `content` 还是整个请求体、
 /// 30KB 是 1000 还是 1024 进制，都还没在真机上钉死）。
@@ -58,7 +78,8 @@ const L1_BYTE_BUDGET: usize = CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE;
 
 /// 第二道回退循环的次数上限（防死循环）。触顶那一轮改用"砍 `over` 个字符"的保守砍法
 /// ——每个标量在 L1 里至少占 1 字节，所以砍 `over` 个字符必然省 ≥ `over` 字节，下一轮
-/// 必收敛。正常输入用不到它：`over / 4` 一轮就砍掉超出量的 1/4，几何收敛。
+/// 必返回；返回前有 `debug_assert!(iterations <= MAX_SHRINK_ITERATIONS)` 把"上限被突破"
+/// 变成可见失败（正常输入用不到它：`over / 4` + 每轮最多砍一半，几何收敛）。
 const MAX_SHRINK_ITERATIONS: usize = 64;
 
 /// 第二道闸门：在 [`prepare_outbound`] 的字符闸门之上，把正文收紧到**卡片 JSON（L1）
@@ -68,28 +89,45 @@ const MAX_SHRINK_ITERATIONS: usize = 64;
 ///
 /// - `build_card_content(&out).len() <= CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE`
 ///   —— 边界取"包含"，与 `protocol::fits_card_budget` 的 `<=` 以及设计 §6.3"超过 30000
-///   才回退"同一严格性（控制器的 `<` 写法按此口径落地，差一字节无实质影响）；
-/// - 截断点落在 char 边界上，绝不劈开 emoji / 4 字节标量（[`head_chars`]）；
-/// - `out.chars().count() <= caps.max_message_length`：`TRUNCATION_MARKER` 自身占的
-///   13 个字符、以及它在 L1 里占的字节，都算进预算（先拼标记再量，见实现）；
-/// - 幂等：`shrink(shrink(x)) == shrink(x)`，与 `prepare_outbound` 的幂等前提一致；
+///   才回退"同一严格性（裁定语的 `<` 与 brief 的 `<=` 冲突，按 `<=` 落地，差一字节）；
+/// - 截断点落在 char 边界上，绝不劈开标量（[`head_chars`] 只按 `char_indices` 偏移切）；
+/// - **`caps.max_message_length != 0` 时** `out.chars().count() <= caps.max_message_length`：
+///   `TRUNCATION_MARKER` 自身占的 13 个字符、以及它在 L1 里占的字节，都算进预算（先拼标记
+///   再量，见实现）。`max_message_length == 0` 在基座语义里是"不限"（`outbound.rs:94-95`），
+///   此时不加这条上限；
+/// - 幂等：`shrink(shrink(x)) == shrink(x)`，与 `prepare_outbound` 的幂等前提一致
+///   （`outbound.rs:21-23`）；
 /// - 不需要收紧时**原样返回**，不追加截断标记（空正文也就保持为空）。
 ///
+/// **第二道过 ≠ 终闸（L2）过**：预算把正文贴到 29488，而外层还要再吃 147B + 每处引号/
+/// 反斜杠 2B（见 [`REQUEST_ENVELOPE_ALLOWANCE`] 的公式），所以转义密集的长回复仍会超 30000。
+/// 调用方（Task 10）必须在 [`request_body_for`] 之后再用 [`body_over_limit`] 复核并回退重切。
+///
 /// `shortcut:` 两处已知的保守近似，升级时机都在设计 §6.3 / roadmap：
-/// 1. 每字符成本按 UTF-8 scalar 上限 **4 字节**估（不是精确计费）——根治需
-///    `prepare_outbound` 字节化，本期不改公共函数语义，故在平台侧补这道闸门；
-/// 2. `caps.max_message_length` 小于标记本身（<13 字符）时，输出会带标记并超出该上限;
+/// 1. 每轮砍字按 **4 字节/scalar** 估，而 L1 的实际上限是 **6 字节**（控制字符编成
+///    `\u00XX`），估高了会一轮砍空，故每轮最多砍 `chars / 2` 兜住（
+///    `control_chars_cost_six_bytes_and_must_not_empty_the_body`）；真正的根治是
+///    `prepare_outbound` 字节化，本期不改公共函数语义，才在平台侧补这道闸门；
+/// 2. `caps.max_message_length` 小于标记本身（<13 字符）时，输出会带标记并超出该上限；
 ///    这种 caps 不是飞书会用的量级（设计 §6.3 取 7400）。
 pub(crate) fn shrink_to_card_budget(text: &str, caps: &PlatformCaps) -> String {
     // 第一道：字符闸门（基座口径，含 Markdown 投影）。这里要的是**单条卡片**的正文，所以
     // 取第一段——飞书是可编辑平台（`PlatformCaps::feishu().supports_edit == true`），
     // `prepare_outbound` 在编辑平台上只截断不分段，恒为一段。传入非编辑 caps 时后续段会被
-    // 丢弃，那是调用方的 caps 用错了（Task 10 传 feishu caps）。
-    let mut body = prepare_outbound(text, caps)
-        .segments
-        .into_iter()
-        .next()
-        .unwrap_or_default();
+    // 丢弃，那是调用方的 caps 用错了（Task 10 传 feishu caps）；下面的 debug_assert 把这种
+    // 静默丢段变成开发期可见的失败。
+    let prepared = prepare_outbound(text, caps);
+    debug_assert_eq!(
+        prepared.segments.len(),
+        1,
+        "卡片是一条消息，但 prepare_outbound 分了 {} 段：caps.supports_edit 用错了，第 2 段起会被静默丢弃",
+        prepared.segments.len()
+    );
+    debug_assert!(
+        !prepared.segments.is_empty(),
+        "prepare_outbound 从不返回零段"
+    );
+    let mut body = prepared.segments.into_iter().next().unwrap_or_default();
 
     // 常见路径：第一道的产物已经落进第二道的字节预算，原样返回，不加截断标记。
     if build_card_content(&body).len() <= L1_BYTE_BUDGET {
@@ -100,39 +138,73 @@ pub(crate) fn shrink_to_card_budget(text: &str, caps: &PlatformCaps) -> String {
     let mut chars = body.chars().count();
     let mut iterations = 0usize;
     loop {
-        // 标记先拼上再量，它占的字节和字符就都自动算进预算（不会砍完再随手贴上撑爆）。
+        // 标记先拼上再量，它占的字节和字符就都算进预算（不会砍完再随手贴上撑爆）。
         let candidate = format!("{}{}", body, TRUNCATION_MARKER);
         let over = build_card_content(&candidate)
             .len()
             .saturating_sub(L1_BYTE_BUDGET);
         if over == 0 {
+            debug_assert!(
+                iterations <= MAX_SHRINK_ITERATIONS,
+                "回退轮数 {iterations} 超过上限 {MAX_SHRINK_ITERATIONS}：触顶轮的保守砍法没生效，预算/膨胀常数可能被改坏"
+            );
             return candidate;
         }
         iterations += 1;
-        // 批量回退：`over / 4` 用设计 §6.3 的 4 字节/scalar 上限估每字符成本，CJK 与
-        // emoji 基本一轮收敛。触顶那轮改用 `over`——每个标量在 L1 里至少占 1 字节，砍
-        // `over` 个字符必然省 ≥ `over` 字节，下一轮必返回，所以这里不会死循环。
+        // 每标量在 L1 至少占 1 字节，所以砍 `over` 个字符必然省 ≥ `over` 字节，下一轮必返回。
         let drop = if iterations >= MAX_SHRINK_ITERATIONS {
+            debug!(
+                iterations,
+                over, "字节闸门触顶，改用砍 over 个字符的保守回退（正常输入不该到这里）"
+            );
             over.max(1)
         } else {
-            (over / 4).max(1)
+            // `over / 4` 是设计 §6.3 的 4 字节/scalar 上限启发（CJK/emoji 一轮就收敛）。
+            // 但**上限其实是 6**（控制字符在 L1 编成 `\u00XX`），高估会让一轮砍掉比正文还多
+            // 的字符、把正文砍空，所以每轮最多砍一半（也保证 `drop ≥ 1` 的单调递减）。
+            (over / 4).max(1).min((chars / 2).max(1))
         };
         let mut keep = chars.saturating_sub(drop);
         if caps.max_message_length != 0 {
-            // 标记的字符数同样要留在 `max_message_length` 里面（幂等的前提）。
+            // 标记的字符数同样要留在 `max_message_length` 里面（幂等的前提）；
+            // `max_message_length == 0` 是基座的"不限"语义，此时不强加。
             keep = keep.min(caps.max_message_length.saturating_sub(marker_chars));
         }
-        // `keep <= chars - drop`：clamp 只会砍得更多，所以本轮单调递减 + 触顶轮必收敛。
+        // `keep <= chars - 1`（`drop ≥ 1`，clamp 只会砍更多），所以循环必然推进。
         body = head_chars(&body, keep).to_string();
         chars = keep;
     }
 }
 
+/// 拼出 `POST /im/v1/messages` 的**请求体 JSON**（L2），供 [`body_over_limit`] 计量。
+///
+/// Task 10 发送与本地计量都必须走这里：外层键集合与 id/uuid 的真实长度决定了 L2 相对 L1
+/// 的净增（本模块测试实测 147B），拼装的形状一改，那个数和终闸判定就一起跟着变——把拼装
+/// 收在一个函数里，才不会出现"测试用手工串、线上用另一个串"的假精度。
+///
+/// - `receive_id` 必须是**已剥掉我们 `chat:`/`user:` 前缀**的平台 id（`receive_id_type_for`
+///   只负责 query 参数，前缀剥离归 Task 8/10，本函数不猜规则）；
+/// - `uuid` 用 [`crate::protocol::send_uuid`] 的产物即可（≤50 字符上限，设计 §6.4）；
+/// - `content` 是 [`crate::protocol::build_card_content`] 的返回值（L1，JSON 字符串）。
+pub(crate) fn request_body_for(receive_id: &str, content_json: &str, uuid: &str) -> String {
+    serde_json::json!({
+        "receive_id": receive_id,
+        "msg_type": "interactive",
+        "content": content_json,
+        "uuid": uuid,
+    })
+    .to_string()
+}
+
 /// 终闸（**L2**）：整个序列化后的请求体是否已超飞书硬限。
 ///
-/// Task 10 在真正 `serde_json` 出请求体之后、发 HTTP 之前调用——它量的是包含
+/// Task 10 在 [`request_body_for`] 拼出请求体之后、发 HTTP 之前调用——它量的是包含
 /// `receive_id` / `msg_type` / `uuid` 的整个 POST body，是第二道（L1）覆盖不到的那层
 /// 转义膨胀的最终兜底。边界与 `protocol::fits_card_budget` 一致：**`<=` 通过**。
+///
+/// 注意分母：这里复用的 `protocol::CARD_BODY_BYTE_LIMIT` 在 C6 里说的是"卡片**请求体**
+/// ≤30KB"，本函数把它当 **L2 分母**用（这才是飞书原话的口径）；而第二道用的是
+/// `L2 分母 − 头寸` 去量 L1。同一个常量在两处扮演两个层的分母，别看成同一层。
 pub(crate) fn body_over_limit(request_body_json: &str) -> bool {
     request_body_json.len() > CARD_BODY_BYTE_LIMIT
 }
@@ -148,7 +220,7 @@ fn head_chars(text: &str, keep: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::fits_card_budget;
+    use crate::protocol::{fits_card_budget, send_uuid};
     use robit_chatbot::adapter::MarkdownFeatures;
 
     /// 自建 caps：刻意不读 `PlatformCaps::feishu()` 的 `max_message_length`（当前是
@@ -171,15 +243,30 @@ mod tests {
         build_card_content(body).len()
     }
 
-    /// 一个形状贴近真实的 L2 请求体（Task 10 的拼装形态，键名与 id 长度都对齐）。
+    /// L2 请求体的拼装**必须走生产函数** [`request_body_for`]（Task 10 也用它），否则
+    /// "外层净增 147B"只是测试里手搓的假精度。id 取真实长度（`oc_` + 32 hex），uuid 取
+    /// [`send_uuid`] 的产物（设计 §6.4 的 ≤50 字符形态）。
+    const FIXTURE_RECEIVE_ID: &str = "oc_a0deea595d5f4f15c0e3a4d33ac59d2b";
+
     fn request_body(card: &str) -> String {
-        serde_json::json!({
-            "receive_id": "chat:ocabcdefghijklmnopqrstuvwx",
-            "msg_type": "interactive",
-            "content": card,
-            "uuid": "robit-fs-0123456789abcdef-3",
-        })
-        .to_string()
+        request_body_for(FIXTURE_RECEIVE_ID, card, &send_uuid("task-6-fixture", 3))
+    }
+
+    /// 空正文时 L2 相对 L1 的净增（外层键名 + receive_id + uuid + L1 结构字符被再转义）。
+    /// 这是 `REQUEST_ENVELOPE_ALLOWANCE` 要覆盖的固定开销，两条 L2 测试都用它。
+    fn outer_overhead() -> usize {
+        let l1 = build_card_content("");
+        request_body(&l1).len() - l1.len()
+    }
+
+    /// 非恒真的 char 边界检查：`head` 必须是 `hay` 的**整标量前缀**——即 `head` 的字节长度
+    /// 在 `hay` 里落在一个标量的起始处。`str::is_char_boundary(self.len())` 对
+    /// `index == len` 恒真（std 语义），所以拿它量返回值本身是**空断言**，必须拿原文量。
+    fn head_is_scalar_aligned(hay: &str, head: &str) -> bool {
+        match hay.as_bytes().get(head.len()) {
+            Some(&b) => !(128..=191).contains(&b),
+            None => hay.len() == head.len(),
+        }
     }
 
     // ------------------------------------------------------- 第一道 / 第二道分工
@@ -287,34 +374,67 @@ mod tests {
     // ----------------------------------------------------------- 截断点安全性
 
     #[test]
+    fn alignment_check_is_not_a_tautology() {
+        // 这条是 Important-2 的证据本体：旧写法 `out.is_char_boundary(out.len())` 对**任何**
+        // 合法 &str 都恒真（std 规定 index == len 即为边界），所以它钉不住"砍点劈开标量"；
+        // 新写法拿**原正文**量砍点的字节偏移，才能把劈开的标量判出来。
+        let s = "🚀中";
+        assert!(head_is_scalar_aligned(s, "🚀"), "对齐的前缀必须判真");
+        // 劈开 🚀（4 字节）后 lossy 补出来的产物：旧断言恒真，新断言必须判假。
+        let split = String::from_utf8_lossy(&s.as_bytes()[..3]).to_string();
+        assert!(
+            split.is_char_boundary(split.len()),
+            "旧断言对劈开的产物也说真 —— 这正是它没牙齿的原因"
+        );
+        assert!(
+            !head_is_scalar_aligned(s, &split),
+            "新断言必须把劈开标量的产物判假：{split:?}"
+        );
+        // 完整前缀仍然判真（不误报）。
+        assert!(head_is_scalar_aligned(s, ""));
+        assert!(head_is_scalar_aligned(s, s));
+    }
+
+    #[test]
     fn never_splits_a_scalar() {
-        let caps = card_caps(7400);
-        // 混合 4B/3B/1B 标量，走"不需要收紧"的路径。
-        let unit: Vec<char> = vec!['🚀', '中', 'a'];
-        for len in 1..=7400usize {
-            let text: String = (0..len).map(|i| unit[i % unit.len()]).collect();
-            let out = shrink_to_card_budget(&text, &caps);
-            assert!(out.is_char_boundary(out.len()), "len {len} 截在非边界");
-            assert!(!out.is_empty(), "len {len} 输出为空");
-        }
-        // 纯 emoji 且字节超限，走"收紧"的路径（收紧时才是真的在切字符串）。
+        // 4 字节标量为主的混合正文（平均 3.75B/字），字符上限放到 9000，于是
+        // len ≳ 7838 的长度**必然**走收紧路径——收紧才是真的在切字符串。
+        // 断言的比较对象是"砍点的字节偏移在原正文里是否落在标量起始处"，不是返回值自身的
+        // `is_char_boundary(len)`：std 规定 index == len 恒为边界，那条对任何 &str 都真。
+        let caps = card_caps(9000);
+        let unit: Vec<char> = vec!['🚀', '🚀', '🚀', '中'];
         let mut cut_runs = 0usize;
-        for len in 7000..=7400usize {
-            let text = "🚀".repeat(len);
+        for len in 1..=9000usize {
+            let text: String = (0..len).map(|i| unit[i % unit.len()]).collect();
+            let candidate = prepare_outbound(&text, &caps)
+                .segments
+                .into_iter()
+                .next()
+                .unwrap();
             let out = shrink_to_card_budget(&text, &caps);
-            assert!(out.is_char_boundary(out.len()), "len {len} 截在非边界");
             assert!(!out.is_empty(), "len {len} 输出为空");
+            let head = out.strip_suffix(TRUNCATION_MARKER).unwrap_or(&out);
             assert!(
-                out.chars()
-                    .all(|c| c == '🚀' || TRUNCATION_MARKER.contains(c)),
-                "len {len} 收紧后混进了残缺标量"
+                candidate.starts_with(head),
+                "len {len} 保留段不是原文的连续前缀（head={}B cand={}B）",
+                head.len(),
+                candidate.len()
             );
-            if out.chars().count() < len {
+            assert!(
+                head_is_scalar_aligned(&candidate, head),
+                "len {len} 砍点落在标量内部（byte {}）",
+                head.len()
+            );
+            assert!(
+                !out.contains('\u{FFFD}'),
+                "len {len} 产物里有替换符 ⇒ 有标量被劈开后又被凑数"
+            );
+            if head.len() < candidate.len() {
                 cut_runs += 1;
             }
         }
-        // 一段都没砍就说明字节闸门没在这批长度上生效，上面的边界断言就是空跑。
-        assert!(cut_runs > 0, "7000..=7400 没有一条被收紧，边界断言是空跑");
+        // 一条都没砍就说明字节闸门没在这批长度上生效，上面的边界断言就是空跑。
+        assert!(cut_runs > 0, "1..=9000 没有一条被收紧，边界断言是空跑");
     }
 
     #[test]
@@ -405,31 +525,50 @@ mod tests {
 
     #[test]
     fn request_envelope_allowance_covers_the_measured_outer_layer() {
-        // `REQUEST_ENVELOPE_ALLOWANCE = 512` 的依据必须是量出来的，不是散文：
-        // 空正文时 L2 相对 L1 的净增 = 外层键名 + 真实 id + uuid + L1 自身结构字符被
-        // 再转义一次。这个净额必须远小于头寸，否则"第二道过 ⇒ 终闸几乎必然过"不成立。
+        // `REQUEST_ENVELOPE_ALLOWANCE = 512` 的依据必须是量出来的，不是散文：空正文时
+        // L2 相对 L1 的净增 = 外层键名 + 真实长度 receive_id + send_uuid 产物 + L1 自身
+        // 结构字符被再转义。头寸要为它留出足够余量。
         let l1 = build_card_content("");
-        let body = request_body(&l1);
-        let outer = body.len() - l1.len();
+        let outer = outer_overhead();
         assert_eq!(
             l1.len(),
             101,
             "空信封 101B 是 §6.3 算术的前提（Task 5 实测）"
         );
         assert_eq!(
-            outer, 143,
-            "外层请求体净增变了（本 fixture 的 id/uuid 长度）"
+            outer,
+            147,
+            "外层请求体净增变了（receive_id {}B + send_uuid 产物）",
+            FIXTURE_RECEIVE_ID.len()
         );
         assert!(
             outer * 2 < REQUEST_ENVELOPE_ALLOWANCE,
             "外层净额 {outer}B 相对头寸 {}B 太紧",
             REQUEST_ENVELOPE_ALLOWANCE
         );
+
+        // 头寸的真实适用面：`L2 − L1 = outer + 2×(正文里 `"`/`\` 数) + 1×(换行数)`。
+        // 用一个独立实测点校验这个式子（1000 个引号），式子错了 doc 就得改。
+        let dense = build_card_content(&"\"".repeat(1000));
+        let dense_body = request_body(&dense);
+        assert_eq!(
+            dense_body.len() - dense.len(),
+            outer + 2 * 1000,
+            "L2−L1 的转义增量式子与实测不符：l1={}, l2={}",
+            dense.len(),
+            dense_body.len()
+        );
+        // 于是留给正文转义的净头寸只有这么多（写进 doc，别当"反正有 512"）：
+        assert_eq!(
+            REQUEST_ENVELOPE_ALLOWANCE - outer,
+            365,
+            "第二道贴着预算收尾，超出这个转义增量就必须靠 Task 10 的 L2 回退"
+        );
     }
 
     #[test]
     fn l1_legal_body_can_be_l2_illegal() {
-        // 两层 JSON（C10 / §6.3 r9）：转义密集的正文过得了 L1 闸门仍可能过不了 L2，
+        // 两层 JSON（C10 / §6.3 r9）：极端转义密集的正文过得了 L1 闸门却远过不了 L2，
         // 这就是 body_over_limit 不能被第二道（L1）替代的原因。
         let caps = card_caps(30_000);
         let text = "\"".repeat(14_000);
@@ -447,16 +586,104 @@ mod tests {
             l1.len(),
             body.len()
         );
-        // 对照：典型正文（CJK + emoji，少量结构字符）过第二道后 L2 也自然过——
-        // 头寸 512B 的作用就在这里。
-        let typical = format!("{}{}", "中文说明".repeat(1800), "🚀".repeat(200));
-        let typical_out = shrink_to_card_budget(&typical, &caps);
-        let typical_body = request_body(&build_card_content(&typical_out));
+    }
+
+    #[test]
+    fn escape_dense_reply_passes_l1_but_fails_l2() {
+        // 真·典型的长回复：几百行代码式文本，每行带引号与换行。**不需要**任何对抗性输入，
+        // 第二道按 L1 贴着 29488 收尾，外层再转义一次就把 L2 顶过 30000。
+        // 这条是给 Task 10 的输入：第二道过 ≠ 终闸过，撞到这里必须回退重切，不能只 warn。
+        let caps = card_caps(30_000);
+        let text = (0..1100)
+            .map(|i| format!("let msg{i} = \"第{i}行说明\"; // 注释\n"))
+            .collect::<String>();
+        let out = shrink_to_card_budget(&text, &caps);
+        let l1 = build_card_content(&out);
+        let body = request_body(&l1);
+
+        let quotes = out.matches('"').count();
+        let newlines = out.matches('\n').count();
+        assert!(quotes > 300, "fixture 得有数百处引号才是常态密度：{quotes}");
         assert!(
-            !body_over_limit(&typical_body),
-            "典型正文不该走到 L2 回退：l2={}",
-            typical_body.len()
+            newlines > 300,
+            "fixture 得有数百处换行才是常态密度：{newlines}"
         );
+        assert!(
+            l1.len() <= CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE,
+            "这条的前提是第二道放行：l1={}",
+            l1.len()
+        );
+        assert_eq!(
+            body.len() - l1.len(),
+            outer_overhead() + 2 * quotes + newlines,
+            "L2−L1 增量式子在典型正文上不成立：l1={}, l2={}, quotes={quotes}, nl={newlines}",
+            l1.len(),
+            body.len()
+        );
+        assert!(
+            body_over_limit(&body),
+            "典型 29KB 级密集回复本应撞终闸（Task 10 得回退）：l1={}, l2={}",
+            l1.len(),
+            body.len()
+        );
+
+        // 对照：短到 L2 也用不完头寸时，两道一起过——头寸不是摆设。
+        let short = (0..200)
+            .map(|i| format!("let msg{i} = \"第{i}行说明\"; // 注释\n"))
+            .collect::<String>();
+        let short_out = shrink_to_card_budget(&short, &caps);
+        assert_eq!(short_out, short, "短文两道都不该动手");
+        assert!(!body_over_limit(&request_body(&build_card_content(
+            &short_out
+        ))));
+    }
+
+    #[test]
+    fn control_chars_cost_six_bytes_and_must_not_empty_the_body() {
+        // `over / 4` 的 4 字节/scalar 假设在 **L1 口径**下不成立：serde_json 把 0x00-0x1F
+        // 里除 `\n`/`\r`/`\t` 外的控制字符编成 `\u00XX` = **6 字节**。此时 `over / 4`
+        // 会高估每字符成本 → 一轮砍掉比正文还多的"字符" → 正文被砍空、只剩标记。
+        let one = build_card_content("\u{1}");
+        assert_eq!(
+            one.len(),
+            107,
+            "单个控制字符在 L1 占 6 字节（101 信封 + 6）"
+        );
+
+        let caps = card_caps(30_000);
+        let text = "\u{1}".repeat(20_000);
+        let candidate = prepare_outbound(&text, &caps)
+            .segments
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(
+            l1_len(&candidate) > CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE,
+            "fixture 必须超预算，否则测不到回退：l1={}",
+            l1_len(&candidate)
+        );
+        assert_eq!(
+            candidate.chars().count(),
+            20_000,
+            "投影必须原样保住这 20000 个控制字符（口径前提）"
+        );
+
+        let marker_chars = TRUNCATION_MARKER.chars().count();
+        let out = shrink_to_card_budget(&text, &caps);
+        assert!(
+            out.chars().count() > marker_chars,
+            "正文被砍到只剩标记：chars={}",
+            out.chars().count()
+        );
+        // 理论可保留上限（推算）：(29_488 - 101 - 38 标记) / 6 ≈ 4891 个字符。
+        // 保守砍法只要留住这个量级的正文就算达标，不能被 4 字节假设误伤成空。
+        assert!(
+            out.chars().count() >= 4_500,
+            "砍得过狠（远少于可保留量）：chars={}",
+            out.chars().count()
+        );
+        assert!(l1_len(&out) <= CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE);
+        assert!(out.ends_with(TRUNCATION_MARKER));
     }
 
     #[test]
