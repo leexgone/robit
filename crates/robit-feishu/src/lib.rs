@@ -41,3 +41,9 @@ mod token;
 /// the outbound layer, not here.
 #[allow(dead_code)] // wired up by Tasks 6/10 (design: docs/robit-rfc-feishu-bot-design.md §6.3)
 mod protocol;
+
+/// 长度双闸门：`prepare_outbound` 之后的卡片字节复核（`shrink_to_card_budget`，量 L1）
+/// 与发前的请求体闸门（`body_over_limit`，量 L2）。
+/// 设计：docs/robit-rfc-feishu-bot-design.md §6.3（含 7400 的算术）、§3 C6/C10。
+#[allow(dead_code)] // wired up by Task 10 (design: docs/robit-rfc-feishu-bot-design.md §6.3)
+mod outbound_budget;
