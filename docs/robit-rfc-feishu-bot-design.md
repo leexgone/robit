@@ -173,6 +173,7 @@ crates/robit-feishu/
 - **长度（C6 + C10）**：`PlatformCaps::feishu().max_message_length = 7400`（**字符**）。
   算术（r2 修正 r1 的 9000）：卡片文本穿两层 JSON——信封（`schema`/`config.update_multi`/`body.elements[].tag` ≈100B）+ 逐字符 L2 成本按 **UTF-8 scalar 上限 4 字节**（CJK 3B、emoji 4B、`\n`→`\\n` 3B、`"` 4B、`\` 4B）计，最坏 `7400×4 + 100 ≈ 29.7KB < 30KB`。（r1 的 `9000×3` 有两处错：scalar 上限是 4 不是 3，且完全没算 JSON 转义。）
   另外 **`protocol.rs` 在序列化出请求体后实测 `body.len()`，> 30000 字节则按字节回退重切一次**（约 15 行 + 1 个用例）——这是本平台的**第二道闸门**，与"长度闸门只在 `prepare_outbound` 收口"的叙事构成一处**明示例外**，理由：字符口径与"渲染后消息体字节"永远对不齐（C6）。§6.9-3 的"投影后字节 < 30KB 黄金例"钉的是第二道。
+  **r5 补充（Task 6 实测，采纳评审员结论）**：两道闸门的量纲分别是 **L1 = 卡片 JSON 字符串**（`outbound_budget::shrink_to_card_budget` 保证 `L1 ≤ 30000 − 512`）与 **L2 = 整个序列化后的请求体**（`body_over_limit` 作发前终闸）。**512 头寸不调大**，理由：`max_message_length = 7400` 落地后任意混编正文满足 **`L2 ≤ 101 + 147 + 4 × 7400 = 29848 < 30000`**，只有"每标量占 6 字节的控制字符"（`serde_json` 把 0x00–0x1F 除 `\n\r\t` 编为 `\u00XX`）才可能越过终闸 ⇒ **L2 回退是控制字符兜底路径，不是常态**；但今天 caps 仍是 30000（Task 11 未落地），过渡期内代码式长回复会高频触发，Task 10 不要据此把二次回退设计成主路径。若将来要把"第二道过 ⇒ 终闸过"变成硬性质，便宜做法是加一个直接量 L2 的 `shrink_to_request_budget`，而非加大常数。
   `shortcut:` 字符/字节口径错配是 `robit-chatbot` 层面的真问题（QQ/微信侧也存在，只是限额宽松撞不到）。本期用"保守常数 + 平台侧字节复核"绕过；`prepare_outbound` 字节化另立 RFC 进 roadmap，不在本特性改公共函数语义。
 - **出站节流（C7/C8，用户裁定）**：**两个独立预算面**——
   - `send_message` / `send_message_best_effort`：**per-chat 令牌桶**（`HashMap<chat_id, Arc<SendLimiter>>`；`SendLimiter` 不可 Clone），对齐"同一用户/同一群组 5 QPS"。
