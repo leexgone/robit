@@ -632,10 +632,23 @@ mod tests {
     fn not_writable_code_beats_a_429_status() {
         // 互斥优先：不可写码即便配着 429 也必须保持不可写，否则 Task 10 会对
         // "机器人不在会话"起冷却并无限重试（设计 §6.4：处置互斥）。
-        for code in [230031, 230072, 230002, 234004, 234003, 230017, 230025] {
+        for code in [
+            230031, 230072, 230071, 230075, 230002, 234004, 234003, 230017, 230025,
+        ] {
             assert!(
                 matches!(classify_reject(code, 429, Some(30)), Reject::NotWritable(_)),
                 "code={code} arrived with 429 and must still be NotWritable"
+            );
+        }
+        for code in [99991662, 99991664] {
+            let got = classify_reject(code, 429, Some(30));
+            assert!(
+                matches!(got, Reject::Permanent(_)),
+                "code={code} arrived with 429 and must still be Permanent, got {got:?}"
+            );
+            assert!(
+                !matches!(got, Reject::RateLimited { .. } | Reject::TokenInvalid),
+                "code={code} must not become retryable because of the status, got {got:?}"
             );
         }
         assert_eq!(classify_reject(99991663, 429, None), Reject::TokenInvalid);

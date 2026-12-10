@@ -68,6 +68,22 @@ function Compare-Files([string]$A, [string]$B) {
     @{ Same = $same; Text = $d }
 }
 
+# Drop 1-based inclusive line ranges from a line array. $Key picks which side of a
+# registered delta span to cut ('hand' or 'replay'), so two files that differ only
+# inside the registered spans come out identical.
+function Cut-Lines([string[]]$Lines, $Regions, [string]$Key) {
+    $drop = New-Object bool[] $Lines.Count
+    foreach ($r in $Regions) {
+        $span = $r.$Key
+        for ($i = [Math]::Max(1, $span[0]); $i -le [Math]::Min($Lines.Count, $span[1]); $i++) {
+            $drop[$i - 1] = $true
+        }
+    }
+    $out = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $Lines.Count; $i++) { if (-not $drop[$i]) { $out.Add($Lines[$i]) } }
+    return $out.ToArray()
+}
+
 $clone = $null   # synthetic weixin-agent git clone, reused by phase [5]
 
 try {
@@ -192,7 +208,16 @@ try {
                 # fake_feishu.rs used to be a pure-rewrite file (it was in the zero-diff
                 # list above); delta 5 made it a manual one. Its rewrite went through the
                 # `feishu_ws::` rule, not the `crate::` one, so the undo differs.
-                @{ gen = "$sbSrc\fake_feishu.rs"; hand = "$wsRoot\crates\robit-feishu\src\fake_feishu.rs"; up = "$($feishuUp.FullName)\tests\fake_feishu.rs"; delta = 'delta 5 (e2e shutdown timing, manual)'; undo = @('crate::feishu_ws::', 'feishu_ws::') })) {
+                # `regions` pairs each delta-5 span in the HAND file with the span it
+                # replaced in the replay (= upstream + rewrite), measured with
+                # `git diff -U0` against 901872d. The three positional state asserts (hand
+                # 204-206) are deliberately NOT inside a region: they must stay verbatim.
+                @{ gen = "$sbSrc\fake_feishu.rs"; hand = "$wsRoot\crates\robit-feishu\src\fake_feishu.rs"; up = "$($feishuUp.FullName)\tests\fake_feishu.rs"; delta = 'delta 5 (e2e shutdown timing, manual)'; undo = @('crate::feishu_ws::', 'feishu_ws::');
+                    regions = @(
+                        @{ hand = @(139, 149); replay = @(139, 139) },
+                        @{ hand = @(155, 183); replay = @(145, 146) },
+                        @{ hand = @(197, 203); replay = @(160, 163) }
+                    ) })) {
             $name = [IO.Path]::GetFileName($f.gen)
             Assert (-not (Compare-Files $f.gen $f.hand).Same) "$name still differs from the hand product ($($f.delta) is not scripted)"
             # undo the rewrite mechanically: whatever is left must be upstream exactly.
@@ -200,6 +225,25 @@ try {
             $undone = (Get-Content -Raw -LiteralPath $f.gen) -replace [regex]::Escape($f.undo[0]), $f.undo[1]
             Assert ($undone -eq (Get-Content -Raw -LiteralPath $f.up)) `
                 "$name is upstream + nothing but the rewrite rule ($($f.delta) is what a human re-applies)"
+            if (-not $f.regions) { continue }
+            # The constraint the removed zero-diff line used to carry. The two assertions
+            # above only constrain the REPLAY (gen != hand is near-always true, and the
+            # undo compares gen, never hand), so compare the hand product against the
+            # replay after cutting out exactly the registered delta spans from each side.
+            # Any edit outside those spans shifts the sequence and fails here.
+            $handLines = @(Get-Content -LiteralPath $f.hand)
+            $genLines = @(Get-Content -LiteralPath $f.gen)
+            $kept = Cut-Lines $handLines $f.regions 'hand'
+            $base = Cut-Lines $genLines $f.regions 'replay'
+            $firstDiff = -1
+            for ($i = 0; $i -lt [Math]::Max($kept.Count, $base.Count); $i++) {
+                if ($kept[$i] -ne $base[$i]) { $firstDiff = $i + 1; break }
+            }
+            Assert ($firstDiff -lt 0) `
+                "$name outside its registered delta regions is the replay line-for-line" `
+                $(if ($firstDiff -gt 0) {
+                    "first difference at line $firstDiff`n  hand: $($kept[$firstDiff - 1])`n  replay: $($base[$firstDiff - 1])`n  (hand $($kept.Count) lines vs replay $($base.Count) lines)"
+                } else { "hand $($kept.Count) lines vs replay $($base.Count) lines" })
         }
 
         $gen = Get-ChildItem $sbSrc -Recurse -Filter '*.rs' | Get-Content -Raw
