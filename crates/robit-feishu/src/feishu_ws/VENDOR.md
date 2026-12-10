@@ -28,7 +28,11 @@
    - **改了什么**：删掉 `#[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))] compile_error!(...)`；把上游两个 cfg 变体的 `fn provider()` 合并为**无条件**的 `rustls::crypto::aws_lc_rs::default_provider()`（上游的 `ring` 兜底分支删除）。`pub fn config()` 本体**零改动**，`CryptoProvider::get_default()` 仍然优先。
    - **为什么**：vendored 层是 `robit-feishu` 的一个**模块**而不是 crate，没有自己的 cargo features，上游那两个 `#[cfg(feature = ...)]` 恒为 false → `compile_error!` 直接炸。上游独立包能编译，是因为它有 `[features] default = ["aws-lc-rs"]`；本目录**不镜像** `aws-lc-rs` / `ring` 两个 feature（见下面"信任库说明"）。
    - **前提**：正确性依赖"合并后的 rustls 确实带 `aws_lc_rs` feature"这一实测结论，见"provider 合并"。失败模式是显式的：`Client::new` 返回 `Error::Tls`（且 `is_permanent() == true`），不会静默降级。
-4. **路径重写 + `mod.rs` 生成**（vendoring 机械变换，**由 `tools/revendor.ps1` 自动完成**）：所有 `.rs` 里 `crate::` → `crate::feishu_ws::`（实际命中 `client.rs` 3 处：`use crate::Error`、`use crate::frame::{...}`、`crate::tls::config()`）；`src/fake_feishu.rs` 里 `feishu_ws::` → `crate::feishu_ws::`（2 个 `use`）；上游 `src/lib.rs` 的模块声明 + 两行 `pub use` 搬进 `mod.rs`，crate 级属性替换为 mod 级 allow 集（`#![allow(dead_code, unused_imports)]`、`#![allow(clippy::all, clippy::pedantic, clippy::missing_errors_doc)]`）与 vendoring 头注释，上游模块文档整块保留（除 delta 1）。
+   - **被删的 `ring` 分支在上游不是死代码**：上游 `ci.yml:18` 跑 `cargo clippy --no-default-features --features ring --all-targets -- -D warnings`，即 `ring`-only 是上游**支持的一个配置**；本 delta 等于放弃了这个配置（robit 依赖图里用不到它）。revendor 时若上游扩了 provider 选择（例如 `custom-provider`），需重评本条。
+   - **陈旧的保留句**：`tls.rs:12-15` 的 `config()` 文档仍写 "else the one this crate's features pick" —— delta 3 之后它已不准确（模块没有 feature，兜底是硬编码 `aws_lc_rs`）。按**逐字保真**原则不改，靠其上方的 delta 注释解释。
+4. **路径重写 + `mod.rs` 生成**（vendoring 机械变换，**当前为手工步骤，非脚本自动化**）：所有 `.rs` 里 `crate::` → `crate::feishu_ws::`（实际命中 `client.rs` 3 处：`use crate::Error`、`use crate::frame::{...}`、`crate::tls::config()`）；`src/fake_feishu.rs` 里 `feishu_ws::` → `crate::feishu_ws::`（2 个 `use`）；上游 `src/lib.rs` → `mod.rs`：vendoring 头注释 + allow 集（`#![allow(dead_code, unused_imports)]`、`#![allow(clippy::all, clippy::pedantic, clippy::missing_errors_doc)]`）+ 上游模块文档块保留（除 delta 1）+ 文档块之后的模块声明与两行 `pub use` 原样搬入。
+   - **allow 集是"新增"而非"替换"**：上游 `src/lib.rs:1-39` 里**没有任何 crate 级属性**，这两行在 vendored 树里没有上游对应物——revendor 时不要去找"被替换掉的上游属性"。
+   - **与现有脚本的截取规则不同（Task 3 需对齐）**：`tools/revendor.ps1:48-50` 的 body 规则是"从第一条 `^(pub )?mod ` 行起截取"，那样会丢掉本目录特意保留的 31 行上游模块文档，而 **delta 1 就活在那段文档里**——naive 跑脚本会让 delta 1 失去主体。feishu 的规则是"头 + allow 集 + **上游 lib.rs 全文档块（含示例）** + 文档块之后的原样内容"。
 
 清单外的其余字节（含注释、措辞、测试代码、`unreachable` 分支、`tracing` 文案）与上游逐字一致。
 
@@ -44,8 +48,10 @@
 
 ## 信任库与依赖登记说明
 
+- **共享 feature 的副作用落在 robit-qq 上（重要）**：`rustls-tls-webpki-roots` 加进 workspace 的 `tokio-tungstenite` 后，robit-qq 经 `.workspace = true` 一并继承；而 robit-qq 调的是**不带显式 Connector** 的 `connect_async`（`crates/robit-qq/src/platform.rs:205`），走的是 tokio-tungstenite 的自动装配路径（`tokio-tungstenite-0.30.0/src/tls.rs:95-123`）→ 它的信任库从此是 **native roots ∪ webpki roots**，并且"OS 信任库为空即硬错"那条保护（同文件 `:110-113` 的 `#[cfg(not(feature = "rustls-tls-webpki-roots"))]`）被编译掉。实际无害（Mozilla roots 就是 web 信任基线，且并集只会更宽），但**这是对另一个平台的行为变更**，不属于本任务该决定的范围；根治办法（给 robit-qq 显式注入 `Connector::Rustls(Arc<ClientConfig>)`，native roots，让这份 feature 列表对它不再有语义）由控制器登记在 Task 12 的 roadmap 改动计划里，本任务**只记录事实、未改 robit-qq 代码**。
 - vendored 层自建 `RootCertStore`：`webpki_roots::TLS_SERVER_ROOTS`（Mozilla 内置根），经 `tokio_tungstenite::Connector::Rustls(Arc<ClientConfig>)` 显式注入，HTTP 侧则经 `reqwest::ClientBuilder::tls_backend_preconfigured` 复用同一份 `ClientConfig`。这与 robit-qq 的 `rustls-tls-native-roots`（读系统根）**故意不一致**：vendored 层要自包含、跨平台行为一致（设计文档 §6.10）。
 - 上游的 `aws-lc-rs` / `ring` 两个 cargo feature **不镜像**：模块没有自己的 features，provider 由"进程默认 provider 优先 + `aws_lc_rs` 兜底"决定（delta 3）。若合并后的 rustls 里没有 `aws_lc_rs`，`tls.rs` 会**编译失败**（找不到 `rustls::crypto::aws_lc_rs`），是显式错误。
+  风险面收敛说明：`feishu_ws` 是 `pub(crate)` 且 `robit-feishu` 目前 `publish = false`，**外部宿主无法要求一份 ring-only 构建**，所以真正的触发条件只有 workspace 内部的 reqwest / rustls feature 变化（见上一节"重测触发条件"），不存在"第三方拿 ring 树来用会炸"这种外场风险。
 - 依赖登记（Step 1.5）：根 `Cargo.toml` 新增 `rustls = { version = "0.23", default-features = false, features = ["std","tls12","logging"] }`，并把既有 `tokio-tungstenite` 的 feature 扩成 `["rustls-tls-native-roots","connect","rustls-tls-webpki-roots"]`（**不加** `default-features = false`：cargo 的 feature 合并让全图共用同一份 `tokio-tungstenite`，robit-qq 用 native-roots、vendored 层用 webpki-roots，两套并存）。`crates/robit-feishu/Cargo.toml` 相应引用 `rustls` / `tokio-tungstenite` / `futures-util` / `prost` / `webpki-roots` / `url` / `tokio(net)`。**`reqwest` 那一行不改**：workspace 的 `["json","multipart","rustls"]` 已覆盖上游要的 `json` + rustls 传输，provider 差异见上一节。
 
 ## 测试：本地门禁
@@ -57,10 +63,12 @@
   - 本仓库（vendored）空载连跑 8 次：**6 绿 2 失败**；
   - 上游原包独立工程（`edition = "2021"` + 同一条 let-chain 改动，`tests/fake_feishu.rs` 与上游逐字相同）连跑 12 次：**8 绿 4 失败**，同一断言同一行。
   → 失败与 vendoring 无关，是上游测试自身的竞态；机器越忙（并行编译/负载）失败率越高。上游修法：服务端 accept 后先等客户端第二个 `Connected`（或在 `run` 的 `select!` 上加 `biased;` 固定优先级）。在此之前，本目录的验收标准是"6 单测必绿 + 2 端到端可绿（偶发失败重跑）"。
+- **协议层语义没问题，别把它读成缺陷**：`Client::run` 的契约是"跑到 `shutdown` 完成为止"，shutdown 一到就返回 `Ok(())`，此时丢掉一个尚未落地的尾部 `Connected` 是**合法行为**；错的是测试用"accept 成功"当作"客户端已重连完成"的代理信号。
+- **建议向上游提 issue**（其 `ci.yml:19` 的 `cargo test` 自己就会撞到同一竞态，只是概率随机器负载浮动，上游那边暂时是绿的）。本任务**只登记、不联网提交**；真要提时把上面的复现比例与两处行号（`tests/fake_feishu.rs:134-135` 与 `src/client.rs` 的 `select!`）附上即可。
 
 ## 重新同步（revendor）步骤
 
-目标形态是 `tools/revendor.ps1 -Package feishu-ws`（多包查表 + `use feishu_ws::` 重写规则由 Task 3 落地）。在该脚本改造完成之前，走手工步骤：
+目标形态是 `tools/revendor.ps1 -Package feishu-ws`（多包查表 + `use feishu_ws::` 重写规则由 Task 3 落地；Task 3 还要把 `mod.rs` 的生成规则对齐 delta 4 —— 现脚本"从第一条 `mod` 行起截取"会吞掉上游文档块和 delta 1）。在该脚本改造完成之前，走手工步骤：
 
 ```powershell
 # 1) 取上游：crates.io 的 feishu-ws-<新版本>.crate 解包，或 git clone https://github.com/sycamore792/feishu-ws
