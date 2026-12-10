@@ -23,8 +23,10 @@
 //! ```
 //!
 //! 第二道**贴着 L1 预算收尾**，而外层还要再吃"固定 147B + 每处引号/反斜杠 2B + 每个换行
-//! 1B"（见 [`REQUEST_ENVELOPE_ALLOWANCE`] 的实测式子），所以**第二道过 ≠ 终闸过**：
-//! `escape_dense_reply_passes_l1_but_fails_l2` 钉的就是这条常态路径，回退重切归 Task 10。
+//! 1B"（见 [`REQUEST_ENVELOPE_ALLOWANCE`] 的实测式子）。"第二道过 ⇒ 终闸过"是否成立**取决于
+//! `caps.max_message_length`**：今天 30000 时带引号换行的长回复常态化撞 L2（过渡期现象），
+//! Task 11 落地 7400 后 `L2 ≤ 248 + 4×7400 = 29848 < 30000` 基本闭合，只剩控制字符这一条路。
+//! 回退重切的动作归 Task 10。
 //!
 //! 本模块只返回**未过 envelope 的正文**（envelope 归 Task 10 调
 //! [`build_card_content`]，在这里 envelope 就是双重编码），也不做任何错误映射
@@ -60,14 +62,22 @@ use crate::protocol::{build_card_content, CARD_BODY_BYTE_LIMIT};
 /// 再转义），本模块 fixture（`oc_`+32hex 的 receive_id、seq=3 的 send_uuid）实测 **147B**，
 /// 真线上随 id/uuid 实际长度小幅浮动。
 ///
-/// 于是头寸的真实**适用面**只有 `512 − 147 = 365` 个转义增量，也就是：
+/// 于是头寸的真实**适用面**只有 `512 − 147 = 365` 个转义增量（第二道是**贴着 29488 收尾**的，
+/// 预算自身不留余量；`truncation_marker_is_counted_in_budget` 的贴近断言钉的就是这点）。
+/// **能不能靠它兜住，取决于 `caps.max_message_length` 是多少**：
 ///
-/// - 正文里 **≤182 个 `"`/`\`**，或 **≤365 个换行/控制字符**（或等价混编）时，"第二道过 ⇒
-///   终闸过"成立——注意第二道是**贴着 29488 收尾**的（`truncation_marker_is_counted_in_budget`
-///   的贴近断言正是钉这一点），预算本身不留额外余量；
-/// - 超出这个密度就 **第二道过 ≠ 终闸过** —— 一条 29KB 级、带几百行代码/引号的常态
-///   agent 回复就会撞到这里（`escape_dense_reply_passes_l1_but_fails_l2` 钉的正是它），
-///   **Task 10 必须按 L2 回退重切**（设计 §6.3），不能只 warn。
+/// - **今天（`max_message_length = 30000`，`adapter.rs:188`）**：正文长度不受字符闸门约束，
+///   第二道把 L1 贴到 29488，于是几百行带引号/换行的典型长回复**常态化**撞 L2 ——
+///   `escape_dense_reply_passes_l1_but_fails_l2` 钉的正是这个**过渡期**现象（实测过第二道
+///   却 `body_over_limit == true`）。
+/// - **Task 11 落地 7400 之后**（设计 §6.3 r5 的复算）：每个标量在 L2 至多 **4 字节**
+///   （CJK 3、emoji 4、`"`/`\` 4、`\n` 3），于是
+///   `L2 = 101 + 147 + Σ ≤ 248 + 4×7400 = 29848 < 30000` —— 第二道过就等于终闸过，
+///   **Task 10 不必按"永远要走二次回退"来设计**（这条不等式也是 512 不必调大的依据）。
+/// - **剩下的唯一出路是控制字符**：一个 U+0001 在 L1 是 `\u0001`（6B）、在 L2 是 `\\u0001`
+///   （7B），4 字节上限不成立；即便第二道把它收到约 4891 字（推算），L2 仍约 34.5KB
+///   （实测：`control_chars_cost_six_bytes_and_must_not_empty_the_body` 的终闸断言）
+///   ⇒ **终闸与控制字符回退必须保留**，不能因为 7400 落地就删。
 ///
 /// **真机若出现 `230025`，先查这个头寸**（设计 §8-3：分母是 `content` 还是整个请求体、
 /// 30KB 是 1000 还是 1024 进制，都还没在真机上钉死）。
@@ -99,9 +109,10 @@ const MAX_SHRINK_ITERATIONS: usize = 64;
 ///   （`outbound.rs:21-23`）；
 /// - 不需要收紧时**原样返回**，不追加截断标记（空正文也就保持为空）。
 ///
-/// **第二道过 ≠ 终闸（L2）过**：预算把正文贴到 29488，而外层还要再吃 147B + 每处引号/
-/// 反斜杠 2B（见 [`REQUEST_ENVELOPE_ALLOWANCE`] 的公式），所以转义密集的长回复仍会超 30000。
-/// 调用方（Task 10）必须在 [`request_body_for`] 之后再用 [`body_over_limit`] 复核并回退重切。
+/// **第二道过 ≠ 终闸（L2）过 —— 取决于 caps**：预算把正文贴到 29488，而外层还要再吃
+/// 147B + 每处引号/反斜杠 2B（见 [`REQUEST_ENVELOPE_ALLOWANCE`] 的公式与 caps 条件式说明）。
+/// 今天 `max_message_length = 30000` 时这是常态路径，Task 11 落地 7400 后只剩控制字符一条路。
+/// 调用方（Task 10）仍必须在 [`request_body_for`] 之后用 [`body_over_limit`] 复核并保留回退。
 ///
 /// `shortcut:` 两处已知的保守近似，升级时机都在设计 §6.3 / roadmap：
 /// 1. 每轮砍字按 **4 字节/scalar** 估，而 L1 的实际上限是 **6 字节**（控制字符编成
@@ -181,6 +192,8 @@ pub(crate) fn shrink_to_card_budget(text: &str, caps: &PlatformCaps) -> String {
 /// Task 10 发送与本地计量都必须走这里：外层键集合与 id/uuid 的真实长度决定了 L2 相对 L1
 /// 的净增（本模块测试实测 147B），拼装的形状一改，那个数和终闸判定就一起跟着变——把拼装
 /// 收在一个函数里，才不会出现"测试用手工串、线上用另一个串"的假精度。
+/// **Task 10 的发送路径必须复用本函数**，否则 `101 / 147 / 365` 三处测量立刻退化为假精度
+/// （计划 Task 10 Step 3.5 要求断言"实际收到的 body == 本函数输出"）。
 ///
 /// - `receive_id` 必须是**已剥掉我们 `chat:`/`user:` 前缀**的平台 id（`receive_id_type_for`
 ///   只负责 query 参数，前缀剥离归 Task 8/10，本函数不猜规则）；
@@ -398,20 +411,48 @@ mod tests {
     #[test]
     fn never_splits_a_scalar() {
         // 4 字节标量为主的混合正文（平均 3.75B/字），字符上限放到 9000，于是
-        // len ≳ 7838 的长度**必然**走收紧路径——收紧才是真的在切字符串。
+        // len ≳ 7827（阈值推算见下）的长度**必然**走收紧路径——收紧才是真的在切字符串。
         // 断言的比较对象是"砍点的字节偏移在原正文里是否落在标量起始处"，不是返回值自身的
         // `is_char_boundary(len)`：std 规定 index == len 恒为边界，那条对任何 &str 都真。
         let caps = card_caps(9000);
         let unit: Vec<char> = vec!['🚀', '🚀', '🚀', '中'];
-        let mut cut_runs = 0usize;
-        for len in 1..=9000usize {
+        let (mut coarse_cuts, mut dense_cuts) = (0usize, 0usize);
+        // 成本分配（实测，不是猜）：非收紧区每条 1.7ms，收紧区每条 9~21ms（每轮都要
+        // `format!` + `build_card_content` 量一遍 30KB），所以贵的恰恰是**收紧区**。
+        // 200 条逐条扫 = 22.2s；下面这套采样把同一条测试压到 ~1.2s，覆盖不减：
+        // - 阈值附近 7801..=7812 逐条（边界行为最密）；
+        // - 7801..=9000 按步长 37 采样：37 mod 4 == 1（字符周期 4）、37 mod 15 == 7
+        //   （字节周期 15），所以每一轮都落到不同的对齐相位上，4 个字符相位与 15 个字节
+        //   相位都被反复覆盖。
+        for len in (1..=7800usize).step_by(97) {
+            coarse_cuts += scan(len, &unit, &caps) as usize;
+        }
+        for len in 7801..=7812usize {
+            dense_cuts += scan(len, &unit, &caps) as usize;
+        }
+        for len in (7813..=9000usize).step_by(37) {
+            dense_cuts += scan(len, &unit, &caps) as usize;
+        }
+        // 阈值反推：一个周期 4 字 = 15B（3×4B emoji + 1×3B CJK ⇒ 3.75B/字），正文要
+        // > 29488 − 101(信封) − 38(标记 L1 成本，推算) = 29349B 才触发 ⇒ len ≥ 约 7827 字。
+        // 两侧都钉住，免得将来改夹具/预算后"逐条扫的其实是空跑"。
+        assert_eq!(coarse_cuts, 0, "大步长区出现了收紧 ⇒ 阈值算低了");
+        assert!(
+            dense_cuts > 20,
+            "收紧区只有 {dense_cuts} 条被砍 ⇒ 阈值算高了，采样在扫空跑"
+        );
+
+        /// 跑一条长度：钉住"砍点对齐 / 是原文前缀 / 没有 U+FFFD / 非空"，返回是否真被收紧。
+        /// 阈值推算：一个周期 4 字 = 15B（3×4B emoji + 1×3B CJK ⇒ 3.75B/字），
+        /// `(29488 预算 − 101 信封 − 38 标记) / 3.75 ≈ 7827` 字以下根本不触发第二道。
+        fn scan(len: usize, unit: &[char], caps: &PlatformCaps) -> bool {
             let text: String = (0..len).map(|i| unit[i % unit.len()]).collect();
-            let candidate = prepare_outbound(&text, &caps)
+            let candidate = prepare_outbound(&text, caps)
                 .segments
                 .into_iter()
                 .next()
                 .unwrap();
-            let out = shrink_to_card_budget(&text, &caps);
+            let out = shrink_to_card_budget(&text, caps);
             assert!(!out.is_empty(), "len {len} 输出为空");
             let head = out.strip_suffix(TRUNCATION_MARKER).unwrap_or(&out);
             assert!(
@@ -429,12 +470,8 @@ mod tests {
                 !out.contains('\u{FFFD}'),
                 "len {len} 产物里有替换符 ⇒ 有标量被劈开后又被凑数"
             );
-            if head.len() < candidate.len() {
-                cut_runs += 1;
-            }
+            head.len() < candidate.len()
         }
-        // 一条都没砍就说明字节闸门没在这批长度上生效，上面的边界断言就是空跑。
-        assert!(cut_runs > 0, "1..=9000 没有一条被收紧，边界断言是空跑");
     }
 
     #[test]
@@ -472,6 +509,12 @@ mod tests {
         }
         // 至少一条 fixture 真的走过字节闸门（标记只有第二道会贴），否则这条只是在测
         // pass-through，测不到"截断之后再截断"的幂等。
+        // 绊线：数的是"返回值以 TRUNCATION_MARKER 结尾"，而标记只有第二道会贴。
+        // 上面 6 条 fixture 里**只有 `"🚀".repeat(7400)` 走第二道**（实测 L1=29701 > 29488，
+        // 见 `truncation_marker_is_counted_in_budget`）；`"中".repeat(7400)`（实测 22301B，
+        // 本模块 `pure_cjk_7400_chars_fits_budget` 钉住）与 `"\"".repeat(20_000)`、
+        // `"x\"y\\z\n".repeat(5000)` 都只被第一道截断（后两条 L1 远在预算内，推算）。
+        // 换掉或调小 emoji 那条 fixture 会让本断言静默失效 ⇒ 改夹具必须回来看这行。
         assert!(byte_gated >= 1, "没有 fixture 走到字节闸门，幂等断言是空跑");
     }
 
@@ -684,6 +727,15 @@ mod tests {
         );
         assert!(l1_len(&out) <= CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE);
         assert!(out.ends_with(TRUNCATION_MARKER));
+        // 控制字符就是"caps 落地到 7400 之后仍能破 L2"的那条路：每字 L1 6B / L2 7B，
+        // 贴着 L1 预算收尾的产物包成请求体后照样超 30000（实测，支撑头寸 doc 的结论）。
+        let body = request_body(&build_card_content(&out));
+        assert!(
+            body_over_limit(&body),
+            "控制字符正文应破终闸，否则头寸 doc 的『只剩控制字符』要说错：l1={}, l2={}",
+            l1_len(&out),
+            body.len()
+        );
     }
 
     #[test]
