@@ -1,16 +1,17 @@
 <#
 .SYNOPSIS
     Script-level assertions for tools/revendor.ps1: the package table, -DryRun's
-    no-write guarantee, the local-directory (crates.io) import path, and the
-    mod.rs generation rule. Plain pwsh, no Pester.
+    no-write guarantee, the local-directory (crates.io) import path, VENDOR.md
+    preservation, and the mod.rs generation/rewrite rules. Plain pwsh, no Pester.
 
 .USAGE
     pwsh -File tools/tests/revendor-package-table.ps1
-    # exit 0 = no FAIL; a missing upstream fixture is reported as SKIP, not FAIL.
+    # exit 0 = no FAIL. A missing upstream fixture is reported as SKIP and the run
+    # ends with "degraded: N skipped" — the skipped comparisons did NOT run.
 
 .NOTES
-    Nothing outside $env:TEMP is written: the replay phase runs the script with a
-    stub workspace root, so the real vendored trees are only ever read/compared.
+    Nothing outside $env:TEMP is written: every non-dry phase runs the script with a
+    stub workspace root, so the real vendored trees are only read/compared.
 #>
 $ErrorActionPreference = 'Continue'
 $script:failed = 0
@@ -31,19 +32,29 @@ function Skip([string]$What) {
 $revendor = (Resolve-Path (Join-Path $PSScriptRoot '..\revendor.ps1')).Path
 $wsRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\')).Path
 $tmp = Join-Path $env:TEMP "revendor-package-table-$PID"
+# last single-package revision of tools/revendor.ps1 (the wechat behaviour pin, [5])
+$legacyRev = '97928ce'
 
-# Hash + mtime of every file under a tree: catches a rewrite that keeps the bytes.
-function Get-Manifest([string]$Root) {
+# Manifest of a tree: relative path + sha256 (+ mtime, which catches a rewrite that
+# kept the bytes). -HashOnly drops mtime so two directories can be compared.
+function Get-Manifest([string]$Root, [switch]$HashOnly) {
     if (-not (Test-Path -LiteralPath $Root)) { return "<missing:$Root>" }
     (Get-ChildItem -LiteralPath $Root -Recurse -File -Force | Sort-Object FullName | ForEach-Object {
-        "{0} {1} {2}" -f $_.FullName, (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.LastWriteTimeUtc.Ticks
+        $rel = $_.FullName.Substring($Root.Length + 1)
+        $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+        if ($HashOnly) { '{0} {1}' -f $rel, $hash } else { '{0} {1} {2}' -f $rel, $hash, $_.LastWriteTimeUtc.Ticks }
     }) -join "`n"
 }
 
-function Invoke-Revendor([string]$Cwd, [string[]]$Params) {
+function New-StubWorkspace([string]$Root, [string]$Crate) {
+    New-Item -ItemType Directory -Force (Join-Path $Root "crates\$Crate\vendor-licenses") | Out-Null
+    Set-Content -LiteralPath (Join-Path $Root 'Cargo.toml') -Value '# stub workspace root: nothing real is written here'
+}
+
+function Invoke-Revendor([string]$Cwd, [string[]]$Params, [string]$Script = $revendor) {
     Push-Location -LiteralPath $Cwd
     try {
-        $out = & pwsh -NoProfile -File $revendor @Params 2>&1 | Out-String
+        $out = & pwsh -NoProfile -File $Script @Params 2>&1 | Out-String
         @{ Code = $LASTEXITCODE; Out = $out }
     } finally { Pop-Location }
 }
@@ -56,6 +67,8 @@ function Compare-Files([string]$A, [string]$B) {
     $d = & git -C $wsRoot -c core.safecrlf=false diff --no-index -U1 -- $A $B 2>&1 | Out-String
     @{ Same = $same; Text = $d }
 }
+
+$clone = $null   # synthetic weixin-agent git clone, reused by phase [5]
 
 try {
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -71,12 +84,13 @@ try {
     $feishuUp = Get-ChildItem "$env:USERPROFILE\.cargo\registry\src\*\feishu-ws-0.1.0" -Directory |
         Select-Object -First 1
     if (-not $feishuUp) {
-        Skip 'feishu-ws 0.1.0 unpacked source not found in the cargo registry (cargo install --list? fetch: cargo download / unpack the .crate)'
+        Skip 'feishu-ws 0.1.0 unpacked source not found in the cargo registry'
     } else {
         $r = Invoke-Revendor $wsRoot @('-Package', 'feishu-ws', '-Repo', $feishuUp.FullName, '-DryRun')
         Assert ($r.Code -eq 0) "dir import dry-run exits 0 (exit $($r.Code))" $r.Out
         foreach ($n in 1..5) { Assert ($r.Out -match "\[$n\]") "dry-run prints step [$n]" }
         Assert ($r.Out -match 'module doc') 'dry-run reports that the upstream module doc block is kept'
+        Assert ($r.Out -match 'VENDOR\.md preserved') 'dry-run says it keeps VENDOR.md'
         Assert ((($watch | ForEach-Object { Get-Manifest $_ }) -join "`n") -eq $before) `
             'dry-run wrote nothing under crates/robit-{feishu,wechat}'
     }
@@ -125,13 +139,31 @@ try {
         Copy-Item (Join-Path $wsRoot 'crates\robit-feishu\vendor-licenses') `
             (Join-Path $sb 'crates\robit-feishu') -Recurse -Force
         # controller ruling: the script must NEVER write a crate's src/lib.rs (the
-        # #[rustfmt::skip] guard on the vendored `mod` lives there and is robit-owned)
-        Set-Content -LiteralPath "$sbSrc\lib.rs" -Value "// sentinel: not a vendored artifact"
+        # #[rustfmt::skip] guard on the vendored `mod` lives there, robit-owned)
+        Set-Content -LiteralPath "$sbSrc\lib.rs" -Value '// sentinel: not a vendored artifact'
+        $vendorMd = "$sbSrc\feishu_ws\VENDOR.md"
+        $treeBefore = Get-Manifest "$sbSrc\feishu_ws"
+        $vendorStamp = (Get-Item -LiteralPath $vendorMd).LastWriteTimeUtc.Ticks
+        $vendorHash = (Get-FileHash -LiteralPath $vendorMd).Hash
+
+        $bad = Invoke-Revendor $sb @('-Package', 'feishu-ws', '-Repo', "$tmp\no-such-upstream")
+        Assert ($bad.Code -ne 0) "a missing upstream exits non-zero (exit $($bad.Code))" $bad.Out
+        Assert ((Get-Manifest "$sbSrc\feishu_ws") -eq $treeBefore) `
+            'a failed import leaves the vendored tree untouched (preflight before any wipe)'
+
         $r = Invoke-Revendor $sb @('-Package', 'feishu-ws', '-Repo', $feishuUp.FullName)
-        Assert ((Get-Content -Raw "$sbSrc\lib.rs").StartsWith('// sentinel')) 'src/lib.rs untouched by the replay'
         Assert ($r.Code -eq 0) "replay exits 0 (exit $($r.Code))" $r.Out
+        Assert ((Get-Content -Raw "$sbSrc\lib.rs").StartsWith('// sentinel')) 'src/lib.rs untouched by the replay'
         Assert ((($watch | ForEach-Object { Get-Manifest $_ }) -join "`n") -eq $before) `
             'replay only wrote inside the TEMP sandbox'
+        # C1: VENDOR.md is robit's own record (baseline + deltas + runbook) and may
+        # carry uncommitted edits when a re-vendor starts — it must survive the wipe.
+        Assert ($r.Out -match 'VENDOR\.md preserved') 'replay reports that VENDOR.md is preserved'
+        Assert ((Test-Path -LiteralPath $vendorMd) -and (Get-FileHash -LiteralPath $vendorMd).Hash -eq $vendorHash) `
+            'VENDOR.md still there and byte-identical after the replay'
+        Assert ((Test-Path -LiteralPath $vendorMd) -and
+            (Get-Item -LiteralPath $vendorMd).LastWriteTimeUtc.Ticks -eq $vendorStamp) `
+            'VENDOR.md mtime preserved (round-tripped, not regenerated)'
 
         # mod.rs: the template already carries Step 6.5's `module-wide` wording; the
         # hand-vendored header still says `crate-wide` (Step 8.5 fixes that file), so
@@ -170,6 +202,62 @@ try {
             'no un-rewritten bare crate:: paths left in the replayed tree'
         Assert (@($gen | Where-Object { $_ -match '```no_run' }).Count -eq 0) '```no_run became ```ignore (delta 1 scripted)'
     }
+
+    Write-Host "`n[5] the wechat path still produces what the single-package script produced"
+    if (-not $clone) {
+        Skip 'wechat legacy comparison needs the synthetic weixin-agent clone from phase [3]'
+    } else {
+        $legacy = Join-Path $tmp 'revendor-legacy.ps1'
+        & git -C $wsRoot show "${legacyRev}:tools/revendor.ps1" | Set-Content -LiteralPath $legacy -Encoding utf8NoBOM
+        # Set-Content joins with CRLF; the repo's working copy is LF, and those CRLFs
+        # leak out of the script's here-string header into the mod.rs it generates —
+        # which would make this comparison differ on line endings instead of behaviour.
+        if (Test-Path -LiteralPath $legacy) {
+            (Get-Content -Raw -LiteralPath $legacy) -replace "`r`n", "`n" |
+                Set-Content -NoNewline -LiteralPath $legacy -Encoding utf8NoBOM
+        }
+        if (-not (Test-Path -LiteralPath $legacy) -or (Get-Content -Raw $legacy).Length -lt 500) {
+            Skip "could not extract tools/revendor.ps1 at $legacyRev (shallow clone?)"
+        } else {
+            $trees = @()
+            foreach ($side in @{ n = 'legacy'; s = $legacy }, @{ n = 'current'; s = $revendor }) {
+                $s = Join-Path $tmp "wechat-$($side.n)"
+                New-StubWorkspace $s 'robit-wechat'
+                $rr = Invoke-Revendor $s @('-Repo', $clone) -Script $side.s
+                Assert ($rr.Code -eq 0) "$($side.n) run exits 0 (exit $($rr.Code))" $rr.Out
+                $trees += , (Get-Manifest "$s\crates" -HashOnly)
+            }
+            Assert ($trees[0] -eq $trees[1]) 'legacy and current scripts write byte-identical wechat output' `
+                (Compare-Object ($trees[0] -split "`n") ($trees[1] -split "`n") | Out-String)
+            $modRss = @($trees[0] -split "`n" | Where-Object { $_ -match '(^|[\\/])mod\.rs ' })
+            Assert ($modRss.Count -eq 8) `
+                '8 mod.rs produced: 1 generated from lib.rs + 7 upstream sub-module ones (api/cdn/media/messaging/monitor/qr_login/util)'
+        }
+    }
+
+    Write-Host "`n[6] upstream sub-module mod.rs gets rewritten too (leaf-name exemption bug)"
+    $tiny = Join-Path $tmp 'tiny-upstream'
+    New-Item -ItemType Directory -Force "$tiny\src\api" | Out-Null
+    @(
+        '//! tiny upstream crate root',
+        '#![warn(missing_docs)]',
+        '',
+        'pub mod api;',
+        'mod hidden;',
+        '',
+        'pub use api::Thing;'
+    ) | Set-Content -LiteralPath "$tiny\src\lib.rs" -Encoding utf8NoBOM
+    'pub use crate::types::Error as ApiError;' | Set-Content -LiteralPath "$tiny\src\api\mod.rs" -Encoding utf8NoBOM
+    'pub struct Thing;' | Set-Content -LiteralPath "$tiny\src\hidden.rs" -Encoding utf8NoBOM
+    'MIT (tiny fixture)' | Set-Content -LiteralPath "$tiny\LICENSE" -Encoding utf8NoBOM
+    $sb6 = Join-Path $tmp 'sandbox-tiny'
+    New-StubWorkspace $sb6 'robit-wechat'
+    $r6 = Invoke-Revendor $sb6 @('-Package', 'wechat-agent', '-Repo', $tiny)
+    Assert ($r6.Code -eq 0) "tiny upstream imports cleanly (exit $($r6.Code))" $r6.Out
+    Assert ((Get-Content -Raw "$sb6\crates\robit-wechat\src\weixin_agent\api\mod.rs") -match 'crate::weixin_agent::types::Error') `
+        'api/mod.rs was rewritten instead of being exempted as "mod.rs"'
+    Assert ((Get-Content -Raw "$sb6\crates\robit-wechat\src\weixin_agent\mod.rs") -match 'pub use api::Thing;') `
+        'generated mod.rs carries the upstream body (this package keeps no doc block: keepDocs = false)'
 } finally {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
 }
@@ -179,5 +267,9 @@ if ($script:failed) {
     Write-Host "$($script:failed) assertion(s) FAILED, $script:skipped skipped" -ForegroundColor Red
     exit 1
 }
-Write-Host "all assertions passed ($script:skipped skipped)"
+if ($script:skipped) {
+    Write-Host "degraded: no FAIL, but $script:skipped comparison(s) were SKIPPED (missing fixture) — the replay did not run here" -ForegroundColor Yellow
+} else {
+    Write-Host 'all assertions passed (0 skipped)'
+}
 exit 0

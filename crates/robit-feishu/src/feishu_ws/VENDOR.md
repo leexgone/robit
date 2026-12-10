@@ -73,17 +73,24 @@
 目标形态是 `tools/revendor.ps1 -Package feishu-ws`（**Task 3 已落地**：多包查表 + 本地已解包目录导入 + `keepDocs` 保留上游文档块 + 三条重写规则）。脚本负责机械部分——`src/**` 复制、`tests/fake_feishu.rs` → `src/fake_feishu.rs`、`mod.rs` 生成、`crate::` / `feishu_ws::` 路径重写、```` ```no_run ```` → ```` ```ignore ````（delta 1）、两份 license 拷贝；**脚本永不写 `crates/robit-feishu/src/lib.rs`**（那里的 `#[rustfmt::skip]` 是唯一有效的 fmt 守卫，也是本目录不被重排的前提）。delta 2 / 3 按下面的步骤 4 人工重打。
 
 ```powershell
-# 1) 取上游：crates.io 的 feishu-ws-<新版本>.crate 解包（基线即发布物），
-#    或 git clone https://github.com/sycamore792/feishu-ws（有 .git 则按 ref 检出，无 .git 按目录导入）
+# 1) 取上游：crates.io 的 feishu-ws-<新版本>.crate 解包 —— 包表里 feishu-ws 行 ref 为空，
+#    因为上游只有一个 commit、没有 tag，发布物才是基线。真要用 git clone，必须显式给
+#    -UpstreamRef <sha/tag>（脚本会拒绝"无 ref 的 git 源"并这样提示，不会去猜 main/master）
 # 2) 预演：pwsh -File tools/revendor.ps1 -Package feishu-ws -Repo <上游目录> -DryRun   # 只打印 5 步，不写任何文件
 # 3) 执行：pwsh -File tools/revendor.ps1 -Package feishu-ws -Repo <上游目录>
+#      （脚本会保留本文件：清空 src/feishu_ws/ 前把 VENDOR.md 备份到 %TEMP%、重建后原样
+#       回位，字节与 mtime 都不变，所以未提交的 delta 标注不会被 re-vendor 毁掉）
 # 4) 人工重打 delta 2 / 3（脚本故意不做，见各条说明）：
 #      - client.rs 的 let-chain 展开成嵌套 if let（上游迁 edition 2024 后本条删除，let-chain 原样保留）
 #      - tls.rs 的 provider 门控拆除 + ring 分支合并；改完重跑"provider 合并"两条 cargo tree
-# 5) 改 tools/revendor.ps1 里 feishu-ws 行的 version（会写进 mod.rs 头注释），并按新基线更新本文件表格
+# 5) 更新本文件的 baseline / 日期行（其余内容不用重写），并把 tools/revendor.ps1 里
+#    feishu-ws 行的 version 改成新发布号（它会写进 mod.rs 头注释）
 # 6) git diff —— 每个 hunk 必须能落到本清单某一条（含 delta 4 记录的那处头注释措辞差）
 # 7) cargo test -p robit-feishu --lib        # 8 passed（端到端偶发失败见"测试：本地门禁"）
 #    cargo clippy -p robit-feishu --all-targets
 #    cargo fmt -p robit-feishu -- --check     # 守卫没掉则 exit 0
 # 断言（含"脚本重放产物 vs 本目录现状"的逐文件比对）：pwsh -File tools/tests/revendor-package-table.ps1
+# 局限：该断言脚本取 cargo registry 里的 feishu-ws-0.1.0 / weixin-agent-0.3.0 当 fixture；
+#       两者不在本机时相关阶段会 SKIP 并打印 "degraded: N skipped"（exit 仍是 0）——
+#       那表示重放比对没跑，先把 .crate 解进 registry 再跑一次才算数。
 ```

@@ -43,6 +43,8 @@
 # 1) 更新上游克隆：git -C E:\GitHub\weixin-agent-sdk-rs fetch --all --tags
 # 2) 预演：pwsh -File tools/revendor.ps1 -Package wechat-agent -UpstreamRef <新tag或commit> -DryRun   # 只打印 5 步，不写文件（也不检出 clone）
 #    运行：同上去掉 -DryRun（-Package 缺省即 wechat-agent；robit 侧 delta 用 -DeltaRef 指向 fork ref 的树）
-# 3) 人工审阅 git diff，确认仅含 delta 清单所列差异
+#    （脚本会保留本 VENDOR.md：清空 src/weixin_agent/ 前把它备份到 %TEMP%、重建后原样
+#      回位，字节与 mtime 不变——包括尚未提交的手工标注；也永不写 ../lib.rs 的 #[rustfmt::skip]）
+# 3) 人工审阅 git diff，确认仅含 delta 清单所列差异（baseline 行按新 ref 更新即可，无需重写本文件）
 # 4) cargo test -p robit-wechat（含上游随迁单测）
 ```

@@ -14,13 +14,17 @@
     -Repo accepts a git clone (the import ref is checked out, then restored) or an
     unpacked directory such as a crates.io .crate. Directory import is the normal
     path for feishu-ws: that release has one commit, no tags, and our baseline is
-    the published package — not a ref.
+    the published package — not a ref (the row's `ref` is empty on purpose, so a
+    clone without -UpstreamRef fails with that advice instead of a git error).
 
-    This script NEVER writes a crate's src/lib.rs. The `#[rustfmt::skip]` above the
-    vendored `mod` declaration in lib.rs is robit-owned code and the only fmt guard
-    that holds on stable rustfmt (`exclude` in .rustfmt.toml is nightly-only and
-    here just warns); regenerating lib.rs would drop the guard and let `cargo fmt`
-    reformat the vendored tree away from byte-faithfulness to upstream.
+    What this script writes is upstream output plus the generated mod.rs and the
+    license copies. It never writes a crate's src/lib.rs — the `#[rustfmt::skip]`
+    above the vendored `mod` declaration there is robit-owned code and the only fmt
+    guard that holds on stable rustfmt (`exclude` in .rustfmt.toml is nightly-only
+    and here just warns); losing it would let `cargo fmt` reformat the vendored tree
+    away from byte-faithfulness to upstream. It also keeps the target directory's
+    VENDOR.md across the rebuild: that file is robit's own record and may carry
+    uncommitted edits when a re-vendor starts.
 
 .NOTES
     After running, REVIEW the git diff: it must contain only changes explained by
@@ -47,6 +51,11 @@ param(
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
+
+# shortcut: -DryRun previews upstream text read out of git's stdout, and a non-UTF8
+# console codepage (typical on zh-CN Windows) mangles CJK doc lines in that preview.
+# The real run reads files from disk with Get-Content and is unaffected.
+if ($DryRun) { try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { } }
 
 $HEADER_WECHAT = @'
 //! Vendored copy of `weixin-agent` (MIT) — pure protocol SDK for the Weixin
@@ -77,6 +86,10 @@ $HEADER_FEISHU = @'
 #![allow(clippy::all, clippy::pedantic, clippy::missing_errors_doc)]
 '@
 
+# Every key below is required (validated further down): a row that silently falls
+# back to a default would change what lands — a missing `keepDocs` in particular
+# means "drop the upstream module doc block", which is the bug Step 6.5 exists to
+# prevent, and a missing `lic` means the license copy quietly never happens.
 $PACKAGES = [ordered]@{
     'wechat-agent' = @{
         name     = 'weixin-agent'
@@ -90,13 +103,15 @@ $PACKAGES = [ordered]@{
         # This package's mod.rs carries a rewritten doc header instead of upstream's
         # module docs (VENDOR.md delta 2), and its body starts at the first `mod`
         # line — the rule the single-package version of this script used. Do not
-        # "align" it with feishu-ws: the two trees record their doc blocks differently.
+        # "align" it with feishu-ws: the two trees record their doc blocks differently
+        # (upstream weixin-agent DOES have a leading //! block; it is dropped on
+        # purpose, together with its crate-level #![...] attributes).
         keepDocs = $false
         rewrite  = @(
             @{ from = '\bcrate::'; to = 'crate::weixin_agent::' }
         )
         check    = @(
-            'cargo test -p robit-wechat --lib'
+            'cargo test -p {crate} --lib'
         )
     }
     'feishu-ws' = @{
@@ -104,6 +119,9 @@ $PACKAGES = [ordered]@{
         crate    = 'robit-feishu'
         version  = '0.1.0'
         repo     = ''
+        # No default ref: upstream has no tags and our baseline is the published
+        # package. Pass -UpstreamRef <sha> explicitly if you clone it instead.
+        ref      = ''
         dst      = 'crates\robit-feishu\src\feishu_ws'
         lic      = @(
             @{ up = 'LICENSE-MIT'; to = 'crates\robit-feishu\vendor-licenses\feishu-ws-LICENSE-MIT' },
@@ -125,9 +143,9 @@ $PACKAGES = [ordered]@{
             @{ from = '```no_run'; to = '```ignore' }
         )
         check    = @(
-            'cargo test -p robit-feishu --lib   # 8 passed; e2e flakes are upstream race, see VENDOR.md'
-            'cargo clippy -p robit-feishu --all-targets'
-            'cargo fmt -p robit-feishu -- --check   # exit 0 = the #[rustfmt::skip] guard still holds'
+            'cargo test -p {crate} --lib   # 8 passed; e2e flakes are the upstream race, see VENDOR.md'
+            'cargo clippy -p {crate} --all-targets'
+            'cargo fmt -p {crate} -- --check   # exit 0 = the #[rustfmt::skip] guard still holds'
         )
     }
 }
@@ -137,6 +155,12 @@ if (-not $PACKAGES.Contains($Package)) {
     exit 2
 }
 $pkg = $PACKAGES[$Package]
+foreach ($key in 'name', 'crate', 'repo', 'ref', 'dst', 'lic', 'extra', 'header', 'keepDocs', 'rewrite', 'check') {
+    if (-not $pkg.ContainsKey($key)) { throw "package row '$Package' is missing required key '$key'" }
+}
+if ($pkg.header -match '__VERSION__' -and -not $pkg.version) {
+    throw "package row '$Package' has __VERSION__ in its header but no version key"
+}
 
 $wsRoot = (Get-Location).Path
 if (-not (Test-Path (Join-Path $wsRoot 'Cargo.toml'))) {
@@ -151,7 +175,17 @@ if (-not $isGit -and ($UpstreamRef -or $DeltaRef)) {
     Write-Warning "$Repo has no .git: -UpstreamRef/-DeltaRef are ignored, the directory tree is imported as-is"
 }
 $importRef = if ($DeltaRef) { $DeltaRef } elseif ($UpstreamRef) { $UpstreamRef } elseif ($isGit) { $pkg.ref } else { '' }
+if ($isGit -and -not $importRef) {
+    throw "'$Package' has no default ref (upstream publishes no tags; the crates.io package is the baseline). Import the unpacked crate directory, or pass -UpstreamRef <sha>."
+}
 $dst = Join-Path $wsRoot $pkg.dst
+# the only recursive delete in this script: keep it inside the workspace's crates/
+if (-not $dst.StartsWith((Join-Path $wsRoot 'crates') + [IO.Path]::DirectorySeparatorChar,
+                         [StringComparison]::OrdinalIgnoreCase)) {
+    throw "refusing to rebuild a target outside the workspace crates/: $dst"
+}
+$vendoredDoc = Join-Path $dst 'VENDOR.md'
+$docBackup = Join-Path ([IO.Path]::GetTempPath()) ("revendor-VENDOR-{0}.md" -f [guid]::NewGuid())
 
 function Convert-ToNative([string]$Rel) { $Rel -replace '/', [IO.Path]::DirectorySeparatorChar }
 
@@ -208,17 +242,29 @@ if ($isGit) {
 }
 
 try {
-    # 2) wipe + copy src/** except lib.rs, plus the package's extra files
+    # 2) rebuild src/** except lib.rs (mirrored to mod.rs below), plus the extras.
+    #    VENDOR.md is not upstream output — park it outside $dst, restore afterwards.
     $srcRels = @(Get-UpstreamSrcFiles)
+    $hasDoc = Test-Path -LiteralPath $vendoredDoc
     $extraNote = ($pkg.extra | ForEach-Object { " + $($_.up) -> $($_.to)" }) -join ''
     Write-Host "[2] replacing $dst with $($srcRels.Count) files from src/$extraNote"
-    if (-not $DryRun) {
+    if ($DryRun) {
+        if ($hasDoc) { Write-Host '    VENDOR.md preserved (dry run: nothing copied or deleted)' }
+    } else {
+        if ($hasDoc) { Copy-Item -LiteralPath $vendoredDoc -Destination $docBackup -Force }
         if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
         $copies = @($srcRels | ForEach-Object { @{ up = $_; to = (Join-Path $dst (Convert-ToNative ($_ -replace '^src/', ''))) } }) +
             @($pkg.extra | ForEach-Object { @{ up = $_.up; to = Join-Path $wsRoot $_.to } })
         foreach ($c in $copies) {
             New-Item -ItemType Directory -Force -Path (Split-Path $c.to) | Out-Null
             Copy-Item -LiteralPath (Join-Path $Repo (Convert-ToNative $c.up)) -Destination $c.to -Force
+        }
+        if ($hasDoc) {
+            New-Item -ItemType Directory -Force -Path $dst | Out-Null
+            Copy-Item -LiteralPath $docBackup -Destination $vendoredDoc -Force
+            Write-Host '    VENDOR.md preserved'
+        } else {
+            Write-Host "    no VENDOR.md yet: write one before committing (see $($pkg.name) runbook)"
         }
     }
 
@@ -229,10 +275,19 @@ try {
     $body = Convert-VendoredText ($libLines[($firstMod - 1)..($libLines.Count - 1)] -join "`n")
     $header = $pkg.header
     if ($header -match '__VERSION__') { $header = $header -replace '__VERSION__', $pkg.version }
+    $modRsPath = Join-Path $dst 'mod.rs'
     if ($pkg.keepDocs) {
         $docEnd = 0
         while ($docEnd -lt $libLines.Count -and $libLines[$docEnd] -match '^//!') { $docEnd++ }
         if (-not $docEnd) { throw "upstream lib.rs: no leading //! module doc block, but $($pkg.name) is marked keepDocs" }
+        if ($docEnd -lt $firstMod - 1) {
+            # anything between the doc block and the first `mod` would be dropped by
+            # this rule; that is a table decision, not something to swallow silently
+            $dropped = @($libLines[$docEnd..($firstMod - 2)] | Where-Object { $_ -notmatch '^\s*$' })
+            if ($dropped.Count) {
+                throw "upstream lib.rs lines $($docEnd + 1)-$($firstMod - 1) hold non-doc content ('$($dropped[0])') that this rule would drop; decide explicitly (keepDocs row) instead of losing it"
+            }
+        }
         $docs = Convert-VendoredText (($libLines[0..($docEnd - 1)] -join "`n")) -Docs
         # trailing newline kept: upstream lib.rs ends with one, like every copied file
         $modRs = "$header`n`n$docs`n`n$body`n"
@@ -244,15 +299,18 @@ try {
     if ($DryRun) {
         Write-Host '    (not written)'
     } else {
-        Set-Content -LiteralPath (Join-Path $dst 'mod.rs') -Value $modRs -NoNewline -Encoding utf8NoBOM
+        Set-Content -LiteralPath $modRsPath -Value $modRs -NoNewline -Encoding utf8NoBOM
     }
 
-    # 4) mechanical path rewrite; mod.rs is already final from step 3
+    # 4) mechanical path rewrite. Only the generated mod.rs is exempt (step 3 already
+    #    applied the rules to its body and docs); upstream sub-module mod.rs files,
+    #    like weixin_agent/api/mod.rs, are rewritten like any other file.
     $rules = ($pkg.rewrite | ForEach-Object { "'$($_.from)' -> '$($_.to)'" }) -join ', '
     if ($DryRun) {
-        Write-Host "[4] rewrite $($srcRels.Count + $pkg.extra.Count) files (mod.rs excluded): $rules"
+        Write-Host "[4] rewrite $($srcRels.Count + @($pkg.extra).Count) files (generated mod.rs excluded): $rules"
     } else {
-        $files = @(Get-ChildItem $dst -Recurse -Filter '*.rs' | Where-Object { $_.Name -ne 'mod.rs' }) +
+        $files = @(Get-ChildItem $dst -Recurse -Filter '*.rs' |
+            Where-Object { $_.FullName -ne $modRsPath }) +
             @($pkg.extra | ForEach-Object { Get-Item -LiteralPath (Join-Path $wsRoot $_.to) })
         $n = 0
         foreach ($f in $files) {
@@ -276,8 +334,9 @@ try {
         }
     }
 } finally {
-    # restore the clone's original checkout state
+    # restore the clone's original checkout state, and the parked VENDOR.md's temp copy
     if ($isGit -and -not $DryRun) { git -C $Repo checkout --quiet $head 2>$null }
+    if (Test-Path -LiteralPath $docBackup) { Remove-Item -LiteralPath $docBackup -Force }
 }
 
 # 6) reminder: update VENDOR.md's baseline row + delta list if the rev changed
@@ -287,10 +346,10 @@ if ($DryRun) {
     Write-Host 'done. follow-up checklist:'
 }
 $verNote = if ($pkg.ContainsKey('version')) { ", and tools/revendor.ps1's version row (now $($pkg.version))" } else { '' }
-Write-Host "  1. update $(Split-Path $dst -Leaf)\VENDOR.md: baseline = $baseline, date$verNote"
+Write-Host "  1. update $(Split-Path $dst -Leaf)\VENDOR.md (preserved by this script): baseline = $baseline, date$verNote"
 Write-Host @'
   2. git diff — the diff must contain ONLY the deltas listed in VENDOR.md; any
      unexplained hunk means upstream changed: re-read VENDOR.md. Deltas recorded
      there as manual steps (e.g. let-chain, TLS provider gating) are re-applied by hand.
 '@
-foreach ($c in $pkg.check) { Write-Host "  3. $c" }
+foreach ($c in $pkg.check) { Write-Host "  3. $($c -replace '\{crate\}', $pkg.crate)" }
