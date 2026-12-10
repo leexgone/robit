@@ -177,26 +177,29 @@ try {
         foreach ($f in @(
                 @{ gen = "$sbSrc\feishu_ws\error.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\error.rs"; why = 'error.rs has no delta' },
                 @{ gen = "$sbSrc\feishu_ws\frame.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\frame.rs"; why = 'frame.rs has no delta' },
-                @{ gen = "$sbSrc\fake_feishu.rs"; hand = "$wsRoot\crates\robit-feishu\src\fake_feishu.rs"; why = 'fake_feishu.rs: rewrite rule only' },
                 @{ gen = "$sb\crates\robit-feishu\vendor-licenses\feishu-ws-LICENSE-MIT"; hand = "$wsRoot\crates\robit-feishu\vendor-licenses\feishu-ws-LICENSE-MIT"; why = 'MIT license copy' },
                 @{ gen = "$sb\crates\robit-feishu\vendor-licenses\feishu-ws-LICENSE-APACHE"; hand = "$wsRoot\crates\robit-feishu\vendor-licenses\feishu-ws-LICENSE-APACHE"; why = 'Apache license copy' })) {
             $d = Compare-Files $f.gen $f.hand
             Assert $d.Same "zero diff: $([IO.Path]::GetFileName($f.gen)) — $($f.why)"
         }
 
-        # manual deltas (2 and 3) are re-applied by hand by design, so the replay must
-        # differ from the hand product there — while differing from UPSTREAM by nothing
+        # manual deltas (2, 3 and 5) are re-applied by hand by design, so the replay must
+        # differ from the hand product there - while differing from UPSTREAM by nothing
         # but the mechanical rules (that is what proves the rule set is complete).
         foreach ($f in @(
-                @{ gen = "$sbSrc\feishu_ws\client.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\client.rs"; up = "$($feishuUp.FullName)\src\client.rs"; delta = 'delta 2 (let-chain, manual)' },
-                @{ gen = "$sbSrc\feishu_ws\tls.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\tls.rs"; up = "$($feishuUp.FullName)\src\tls.rs"; delta = 'delta 3 (TLS gating, manual)' })) {
+                @{ gen = "$sbSrc\feishu_ws\client.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\client.rs"; up = "$($feishuUp.FullName)\src\client.rs"; delta = 'delta 2 (let-chain, manual)'; undo = @('crate::feishu_ws::', 'crate::') },
+                @{ gen = "$sbSrc\feishu_ws\tls.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\tls.rs"; up = "$($feishuUp.FullName)\src\tls.rs"; delta = 'delta 3 (TLS gating, manual)'; undo = @('crate::feishu_ws::', 'crate::') },
+                # fake_feishu.rs used to be a pure-rewrite file (it was in the zero-diff
+                # list above); delta 5 made it a manual one. Its rewrite went through the
+                # `feishu_ws::` rule, not the `crate::` one, so the undo differs.
+                @{ gen = "$sbSrc\fake_feishu.rs"; hand = "$wsRoot\crates\robit-feishu\src\fake_feishu.rs"; up = "$($feishuUp.FullName)\tests\fake_feishu.rs"; delta = 'delta 5 (e2e shutdown timing, manual)'; undo = @('crate::feishu_ws::', 'feishu_ws::') })) {
             $name = [IO.Path]::GetFileName($f.gen)
             Assert (-not (Compare-Files $f.gen $f.hand).Same) "$name still differs from the hand product ($($f.delta) is not scripted)"
             # undo the rewrite mechanically: whatever is left must be upstream exactly.
-            # A stray edit that happens to sit on a crate:: line cannot hide here.
-            $undone = (Get-Content -Raw -LiteralPath $f.gen) -replace 'crate::feishu_ws::', 'crate::'
+            # A stray edit that happens to sit on a rewritten line cannot hide here.
+            $undone = (Get-Content -Raw -LiteralPath $f.gen) -replace [regex]::Escape($f.undo[0]), $f.undo[1]
             Assert ($undone -eq (Get-Content -Raw -LiteralPath $f.up)) `
-                "$name is upstream + nothing but the crate:: rewrite ($($f.delta) is what a human re-applies)"
+                "$name is upstream + nothing but the rewrite rule ($($f.delta) is what a human re-applies)"
         }
 
         $gen = Get-ChildItem $sbSrc -Recurse -Filter '*.rs' | Get-Content -Raw

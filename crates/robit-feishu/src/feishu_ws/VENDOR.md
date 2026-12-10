@@ -36,7 +36,14 @@
    - **路径重写不碰 `mod.rs` 的文档块**：示例里的 `feishu_ws::`（上游 `src/lib.rs:10` / `:21`）保持原名。脚本的重写规则带 `skipDocs` 标记，只作用于代码文件与 `src/fake_feishu.rs`：文档示例已是 ```` ```ignore ````，改了只会无谓地偏离上游。
    - **一处预期内的头注释差异**：脚本模板按 Step 6.5 写的是 `Lints are relaxed module-wide`，本目录 `mod.rs:10` 现状仍是手工落地的 `crate-wide`（计划 Step 8.5 收尾）。在那之前重放脚本，只有这一行会不同、其余字节逐字相同——它属本文已登记的差异，不代表重写规则不全。
 
-清单外的其余字节（含注释、措辞、测试代码、`unreachable` 分支、`tracing` 文案）与上游逐字一致。
+5. **端到端测试的收尾时机：等第二个 `Connected` 落地再结束 `run`**（`crates/robit-feishu/src/fake_feishu.rs:139-184` 与 `:197-206`，对应上游 `tests/fake_feishu.rs:139-151` 的 run 组装与 `:160-166` 的状态断言；Task 5 评审 I-3）：
+   - **改了什么**：① shutdown future 从 `async { let _ = reconnected_rx.await; }` 变成"收到 `reconnected_rx` 之后继续从 `states` 通道收状态，直到出现**第二个** `State::Connected`（或 10 s 兜底超时）"，收集容器改为 `Arc<Mutex<Vec<State>>>`；② 断言前加一条 `assert!(states.len() >= 5, …)`，把越界 panic 变成"打印实际状态序列"的可读失败。**三条位置断言（`states[..2]` / `states[2]` / `states[3..5]`）与上游逐字相同，一条都没放松。**
+   - **为什么**：见下面"测试：本地门禁"里的竞态取证——`Client::run` 的 `select!` 分支轮询顺序随机（`client.rs:197`），而测试把"服务端 accept 成功"当作"客户端已重连完成"的代理信号，于是第 5 个状态有时根本没被记录，`states[3..5]` 就在约一半的运行里 panic（`range end index 5 out of range for slice of length 4`）。这条 delta 只动**测试自己的收尾时机**，不动被测代码、不动断言语义。
+   - **为什么不算"新增上游没有的功能"**（硬纪律第 20 行）：它不是协议层能力，是把上游测试里一个已被自己文档承认的竞态消掉；登记在此而非静默修改，正是该纪律要求的做法。
+   - **闸门同步（必做，否则 Task 3 的门禁会红）**：本 delta 让 `fake_feishu.rs` 从"纯重写文件"变成"人工 delta 文件"，`tools/tests/revendor-package-table.ps1` 已把它从前面的"零差异"清单挪进下面的"人工 delta"循环，回退比对的规则按本包第二条重写写成 `crate::feishu_ws::` → `feishu_ws::`（client.rs / tls.rs 用的是 `crate::feishu_ws::` → `crate::`）。实测 `pwsh -File tools/tests/revendor-package-table.ps1` → **all assertions passed (0 skipped)**，其中两条新断言证明"重放产物 = 上游 + 仅机械重写"，即 delta 5 是本文件唯一的非机械差异。
+   - **上游同一竞态**：上游 `ci.yml:19` 的 `cargo test` 跑的就是这份测试，负载越高越容易撞；修法建议同上（accept 后等第二个 `Connected`，或给 `run` 的 `select!` 加 `biased;`）。**已建议向上游提 issue**（见下节），本仓库先以 delta 形式落地，revendor 时人工重打。
+
+清单外的其余字节（含注释、措辞、`client.rs` / `frame.rs` 的测试代码、`unreachable` 分支、`tracing` 文案）与上游逐字一致；`src/fake_feishu.rs` 的端到端测试除 delta 5 登记的两处之外逐字一致。
 
 ## provider 合并（设计文档 §8-5 收尾实测，2026-12-10）
 
@@ -61,16 +68,17 @@
 8 个测试全在树内：`client.rs` 4 个 + `frame.rs` 2 个单测，`src/fake_feishu.rs` 2 个端到端。
 
 - **两个端到端测试是本地门禁**：要 `bind` 127.0.0.1 临时端口并起 wiremock（本仓库有"沙箱禁 bind"的先例，见 `docs/robit-rfc-outbound-error-families-design.md:100`），且 `.github/workflows` 目前只有 `release.yml`——所以设计文档 §10 的"`cargo test --workspace` 全绿"在 CI 里跑不到，只能本地跑。本机的实测结果：bind 未被拒（2026-12-10，Windows 本地）。
-- **已知上游测试竞态（勿改测试逻辑求绿）**：`fake_feishu::receives_acknowledges_pings_and_reconnects` 偶发失败于 `src/fake_feishu.rs:166`（`range end index 5 out of range for slice of length 4`）。根因：`Client::run` 的 `tokio::select!`（`client.rs:197`）默认随机分支轮询顺序，而测试服务端在 `accept_async` 成功后**立刻** `reconnected_tx.send(())`（`fake_feishu.rs:134-135`）触发 shutdown；若该轮 shutdown 分支先被轮询且已 Ready，`run` 直接返回 `Ok(())`，客户端第 5 个状态 `Connected` 就不会被记录。取证：
+- **上游测试竞态（已由 delta 5 消除）**：`fake_feishu::receives_acknowledges_pings_and_reconnects` 曾偶发失败于 `src/fake_feishu.rs:166`（**delta 5 之前的行号**；`range end index 5 out of range for slice of length 4`）。根因：`Client::run` 的 `tokio::select!`（`client.rs:197`）默认随机分支轮询顺序，而测试服务端在 `accept_async` 成功后**立刻** `reconnected_tx.send(())`（`fake_feishu.rs:134-135`）触发 shutdown；若该轮 shutdown 分支先被轮询且已 Ready，`run` 直接返回 `Ok(())`，客户端第 5 个状态 `Connected` 就不会被记录。取证：
   - 本仓库（vendored）空载连跑 8 次：**6 绿 2 失败**；
   - 上游原包独立工程（`edition = "2021"` + 同一条 let-chain 改动，`tests/fake_feishu.rs` 与上游逐字相同）连跑 12 次：**8 绿 4 失败**，同一断言同一行。
-  → 失败与 vendoring 无关，是上游测试自身的竞态；机器越忙（并行编译/负载）失败率越高。上游修法：服务端 accept 后先等客户端第二个 `Connected`（或在 `run` 的 `select!` 上加 `biased;` 固定优先级）。在此之前，本目录的验收标准是"6 单测必绿 + 2 端到端可绿（偶发失败重跑）"。
+  - Task 5 复核期再测（delta 5 之前）：全量 `cargo test -p robit-feishu --lib` 连跑 10 次 **5 绿 5 失败**、单跑该用例 **3 次里 2 次失败**，panic 位置与消息完全相同；同一份改动加进来前后各测一轮，比例同量级 → 与该任务新增的纯函数模块无关，是调度敏感。
+  → 失败与 vendoring 无关，是上游测试自身的竞态；机器越忙（并行编译/负载）失败率越高。上游修法：服务端 accept 后先等客户端第二个 `Connected`（或在 `run` 的 `select!` 上加 `biased;` 固定优先级）。**处置（delta 5）**：把"accept 成功"这个代理信号换成"客户端真的记录了第二个 `Connected`"，三条位置断言一字未放松。修后实测：单跑该 e2e **12/12 绿**；`cargo test -p robit-feishu --lib` 连跑 **3/3 全绿（51 passed / 0 failed）**。本目录的验收标准自 delta 5 起为 **8/8 必过（e2e 已确定性化，不再"偶发失败重跑"）**。
 - **协议层语义没问题，别把它读成缺陷**：`Client::run` 的契约是"跑到 `shutdown` 完成为止"，shutdown 一到就返回 `Ok(())`，此时丢掉一个尚未落地的尾部 `Connected` 是**合法行为**；错的是测试用"accept 成功"当作"客户端已重连完成"的代理信号。
 - **建议向上游提 issue**（其 `ci.yml:19` 的 `cargo test` 自己就会撞到同一竞态，只是概率随机器负载浮动，上游那边暂时是绿的）。本任务**只登记、不联网提交**；真要提时把上面的复现比例与两处行号（`tests/fake_feishu.rs:134-135` 与 `src/client.rs` 的 `select!`）附上即可。
 
 ## 重新同步（revendor）步骤
 
-目标形态是 `tools/revendor.ps1 -Package feishu-ws`（**Task 3 已落地**：多包查表 + 本地已解包目录导入 + `keepDocs` 保留上游文档块 + 三条重写规则）。脚本负责机械部分——`src/**` 复制、`tests/fake_feishu.rs` → `src/fake_feishu.rs`、`mod.rs` 生成、`crate::` / `feishu_ws::` 路径重写、```` ```no_run ```` → ```` ```ignore ````（delta 1）、两份 license 拷贝；**脚本永不写 `crates/robit-feishu/src/lib.rs`**（那里的 `#[rustfmt::skip]` 是唯一有效的 fmt 守卫，也是本目录不被重排的前提）。delta 2 / 3 按下面的步骤 4 人工重打。
+目标形态是 `tools/revendor.ps1 -Package feishu-ws`（**Task 3 已落地**：多包查表 + 本地已解包目录导入 + `keepDocs` 保留上游文档块 + 三条重写规则）。脚本负责机械部分——`src/**` 复制、`tests/fake_feishu.rs` → `src/fake_feishu.rs`、`mod.rs` 生成、`crate::` / `feishu_ws::` 路径重写、```` ```no_run ```` → ```` ```ignore ````（delta 1）、两份 license 拷贝；**脚本永不写 `crates/robit-feishu/src/lib.rs`**（那里的 `#[rustfmt::skip]` 是唯一有效的 fmt 守卫，也是本目录不被重排的前提）。delta 2 / 3 / 5 按下面的步骤 4 人工重打。
 
 ```powershell
 # 1) 取上游：crates.io 的 feishu-ws-<新版本>.crate 解包 —— 包表里 feishu-ws 行 ref 为空，
@@ -80,13 +88,14 @@
 # 3) 执行：pwsh -File tools/revendor.ps1 -Package feishu-ws -Repo <上游目录>
 #      （脚本会保留本文件：清空 src/feishu_ws/ 前把 VENDOR.md 备份到 %TEMP%、重建后原样
 #       回位，字节与 mtime 都不变，所以未提交的 delta 标注不会被 re-vendor 毁掉）
-# 4) 人工重打 delta 2 / 3（脚本故意不做，见各条说明）：
+# 4) 人工重打 delta 2 / 3 / 5（脚本故意不做，见各条说明）：
 #      - client.rs 的 let-chain 展开成嵌套 if let（上游迁 edition 2024 后本条删除，let-chain 原样保留）
 #      - tls.rs 的 provider 门控拆除 + ring 分支合并；改完重跑"provider 合并"两条 cargo tree
+#      - fake_feishu.rs 的 delta 5：shutdown future 等第二个 Connected + 状态序列长度守卫（上游那份会带着竞态回来）
 # 5) 更新本文件的 baseline / 日期行（其余内容不用重写），并把 tools/revendor.ps1 里
 #    feishu-ws 行的 version 改成新发布号（它会写进 mod.rs 头注释）
 # 6) git diff —— 每个 hunk 必须能落到本清单某一条（含 delta 4 记录的那处头注释措辞差）
-# 7) cargo test -p robit-feishu --lib        # 8 passed（端到端偶发失败见"测试：本地门禁"）
+# 7) cargo test -p robit-feishu --lib        # 8 passed（delta 5 之后 e2e 已确定性化，见"测试：本地门禁"）
 #    cargo clippy -p robit-feishu --all-targets
 #    cargo fmt -p robit-feishu -- --check     # 守卫没掉则 exit 0
 # 断言（含"脚本重放产物 vs 本目录现状"的逐文件比对）：pwsh -File tools/tests/revendor-package-table.ps1

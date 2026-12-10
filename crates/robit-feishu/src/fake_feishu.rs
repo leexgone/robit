@@ -136,14 +136,51 @@ async fn receives_acknowledges_pings_and_reconnects() {
         tokio::time::sleep(Duration::from_secs(5)).await;
     });
 
-    let (states_tx, mut states_rx) = mpsc::unbounded_channel();
+    // Delta 5 (register: src/feishu_ws/VENDOR.md) — upstream stops the run the moment
+    // the fake server has *accepted* the second socket, which is a beat before the
+    // client records `State::Connected` for it. `Client::run`'s `select!` (client.rs:197)
+    // polls its branches in random order, so the shutdown branch sometimes won and the
+    // 5th transition never landed: the assertions below blew up on `states[3..5]`
+    // ("range end index 5 out of range for slice of length 4") in roughly half of all
+    // runs, on upstream's own `cargo test` too. Collecting the states here and ending
+    // the run only once the reconnect has actually been *reported* makes that tail
+    // deterministic without weakening anything the test asserts.
+    let seen: std::sync::Arc<Mutex<Vec<State>>> = std::sync::Arc::default();
+    let (states_tx, states_rx) = mpsc::unbounded_channel();
     let recorder = Recorder {
         events: Mutex::default(),
         states: states_tx,
     };
     let client = Client::new(Config::new("cli_test", "secret").domain(http.uri())).unwrap();
-    let run = client.run(&recorder, async {
-        let _ = reconnected_rx.await;
+    let run = client.run(&recorder, {
+        let seen = std::sync::Arc::clone(&seen);
+        async move {
+            let _ = reconnected_rx.await;
+            let mut states_rx = states_rx;
+            // Bounded, so a client that never reports the reconnect fails with the
+            // sequence in the assertion below instead of hanging the suite.
+            let deadline = tokio::time::sleep(Duration::from_secs(10));
+            tokio::pin!(deadline);
+            loop {
+                let reconnected = {
+                    let seen = seen.lock().unwrap();
+                    seen.iter()
+                        .filter(|state| matches!(state, State::Connected))
+                        .count()
+                        >= 2
+                };
+                if reconnected {
+                    break;
+                }
+                tokio::select! {
+                    maybe = states_rx.recv() => match maybe {
+                        Some(state) => seen.lock().unwrap().push(state),
+                        None => break,
+                    },
+                    _ = &mut deadline => break,
+                }
+            }
+        }
     });
     tokio::time::timeout(Duration::from_secs(20), run)
         .await
@@ -157,10 +194,13 @@ async fn receives_acknowledges_pings_and_reconnects() {
     assert_eq!(events[0].event_type(), Some("im.message.receive_v1"));
     assert_eq!(events[0].payload, event);
 
-    let mut states = Vec::new();
-    while let Ok(state) = states_rx.try_recv() {
-        states.push(state);
-    }
+    let states = std::mem::take(&mut *seen.lock().unwrap());
+    // Length guard first, so a regression prints the recorded sequence instead of
+    // panicking on the slice index. The positional assertions below are upstream's.
+    assert!(
+        states.len() >= 5,
+        "expected the full bootstrap → connected → drop → reconnect → connected chain, got {states:?}"
+    );
     assert_eq!(states[..2], [State::Connecting, State::Connected]);
     assert!(matches!(states[2], State::Disconnected(_)), "{states:?}");
     assert_eq!(states[3..5], [State::Connecting, State::Connected]);

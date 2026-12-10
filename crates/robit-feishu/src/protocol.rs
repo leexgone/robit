@@ -5,14 +5,16 @@
 //! `docs/robit-rfc-feishu-bot-design.md` §3 (C6/C7/C8), §6.3, §6.4.
 //!
 //! Shape of the returned bodies: [`build_card_content`] and its siblings return
-//! the value of Feishu's `content` field (a JSON **string**), never the whole
-//! request body — the outbound layer (Task 10) wraps them together with
-//! `receive_id_type`, `msg_type` and [`send_uuid`].
+//! the value of Feishu's `content` field (a JSON **string**, layer L1), never the
+//! whole request body (L2). Who does what downstream: Task 6 keeps the **byte
+//! budgets** (`shrink_to_card_budget` on L1, `body_over_limit` on L2), Task 10
+//! builds the actual request — it wraps these strings into
+//! `{"receive_id_type", "msg_type", "content", "uuid", …}` and fires the HTTP.
 //!
-//! Secret hygiene (Task 4's rule, ruling 3): nothing here accepts, stores or
-//! interpolates remote text. [`classify_reject`] takes three already-parsed
-//! scalars (`code`/HTTP status/reset header) and its descriptions are
-//! `&'static str` compile-time constants; [`send_uuid`] hashes its tag, so no
+//! Secret hygiene (plan Task 5 Step 0, the rule Task 4 established): nothing here
+//! accepts, stores or interpolates remote text. [`classify_reject`] takes three
+//! already-parsed scalars (`code`/HTTP status/reset header) and its descriptions
+//! are `&'static str` compile-time constants; [`send_uuid`] hashes its tag, so no
 //! inbound-derived string is ever echoed into an outbound field.
 //!
 //! 真机校准：分族码值取自官方文档（逐条 URL 见 [`code`] 注释），**真机可能不完全
@@ -38,6 +40,9 @@ pub(crate) fn messages_url(domain: &str) -> String {
 }
 
 /// `PUT` (text/post edit, C7) and `PATCH` (card edit, C7) share this URL.
+///
+/// `shortcut:` `message_id` 直接插值，未做百分号编码（与 `robit-qq` 的端点拼装同构）；
+/// 真机若出现带保留字符的 id，升级办法是这两个函数改走 `url::Url` 的 segment 编码。
 pub(crate) fn message_url(domain: &str, message_id: &str) -> String {
     format!("{}/messages/{message_id}", im_root(domain))
 }
@@ -54,6 +59,8 @@ pub(crate) fn files_url(domain: &str) -> String {
 
 /// `GET` a resource attached to a message; `type` is mandatory (C12) and the bot
 /// must be in that chat or it answers `234004` (C11).
+///
+/// `shortcut:` 同样不做百分号编码，理由与升级办法见 [`message_url`]。
 pub(crate) fn message_resource_url(
     domain: &str,
     message_id: &str,
@@ -84,7 +91,7 @@ const CHAT_PREFIX: &str = "chat:";
 /// Returns `open_id` for a `user:`-prefixed id, `chat_id` for `chat:`. Anything
 /// else is a malformed id on our side: `AgentError::InternalError`, and the
 /// message reports only the **length** — the id itself is derived from inbound
-/// platform text and must not be echoed (ruling 3).
+/// platform text and must not be echoed (plan Task 5 Step 0).
 pub(crate) fn receive_id_type_for(chat_id: &str) -> Result<&'static str> {
     if chat_id.starts_with(USER_PREFIX) {
         Ok("open_id")
@@ -133,14 +140,27 @@ pub(crate) fn build_file_content(file_key: &str) -> String {
     serde_json::json!({ "file_key": file_key }).to_string()
 }
 
-/// C6: a card / rich-text message body must stay under 30 KB, counted on the
-/// **rendered** body in bytes. Design §6.3 takes the conservative 30 000 (真机
-/// has to say whether it is 1000- or 1024-based, §8-3).
+/// C6: Feishu's 30 KB card / rich-text ceiling, counted in **bytes** on the body
+/// that actually goes on the wire. Design §6.3 takes the conservative 30 000
+/// (真机 has to say whether it is 1000- or 1024-based, and whether the denominator
+/// is the `content` field or the whole request body — §8-3).
+///
+/// Two gates share this number, on **different layers**: [`fits_card_budget`]
+/// measures L1 (the card JSON string, i.e. the value of `content`) while
+/// shrinking candidates, and Task 6's `body_over_limit` measures L2 (the whole
+/// serialized request body), which is the authoritative one.
 pub(crate) const CARD_BODY_BYTE_LIMIT: usize = 30_000;
 
-/// Byte check on an already-serialized `content` string — the second gate behind
-/// `prepare_outbound`'s character gate (C10: chars ≠ bytes, and the text crosses
-/// two JSON layers).
+/// **L1** byte check: does the card JSON string itself — the value Feishu puts in
+/// the `content` field — fit inside [`CARD_BODY_BYTE_LIMIT`]? Boundary is
+/// inclusive, matching §6.3's "超过 30000 才回退".
+///
+/// This is *not* the wire size. The text crosses a second JSON layer when it is
+/// embedded into the request body, and every `"`/`\` inside L1 doubles again
+/// there, so `fits_card_budget(l1) == true` does **not** imply the request fits:
+/// L2 is Task 6's `body_over_limit` (see the inflation test for the measured
+/// gap). Keeping the two functions on different layers is deliberate — do not
+/// "unify" them by feeding L2 here.
 pub(crate) fn fits_card_budget(content_json: &str) -> bool {
     content_json.len() <= CARD_BODY_BYTE_LIMIT
 }
@@ -161,7 +181,7 @@ mod code {
     /// `99991400` "request trigger frequency limit" — 通用频控码.
     /// <https://open.feishu.cn/document/server-docs/api-call-guide/generic-error-code>
     pub(super) const FREQ_GENERIC: i64 = 99991400;
-    /// `11232` 频控族码值（controller ruling 1）.
+    /// `11232` 频控族码值（设计 §3 C8 码表）.
     /// <https://open.feishu.cn/document/ukTMukTMukTM/uUzN04SN3QjL1cDN>
     pub(super) const FREQ_11232: i64 = 11232;
     /// `11233` 频控族码值（同上页码表）.
@@ -182,6 +202,12 @@ mod code {
     /// `230072` 文本消息编辑达 20 次上限.
     /// <https://open.feishu.cn/document/server-docs/im-v1/message/update>
     pub(super) const TEXT_EDIT_COUNT: i64 = 230072;
+    /// `230071` 只能编辑自己发的消息（msg_id 映射串了就会撞到）.
+    /// <https://open.feishu.cn/document/server-docs/im-v1/message/update>
+    pub(super) const EDIT_FOREIGN_MESSAGE: i64 = 230071;
+    /// `230075` 超出可编辑时长（时长由企业管理员设定，非固定 14 天，C7）.
+    /// <https://open.feishu.cn/document/server-docs/im-v1/message/update>
+    pub(super) const EDIT_WINDOW_PASSED: i64 = 230075;
     /// `230002` 机器人不在该会话内.
     /// <https://open.feishu.cn/document/server-docs/im-v1/message/create>
     pub(super) const BOT_NOT_IN_CHAT: i64 = 230002;
@@ -207,11 +233,17 @@ mod code {
     /// <https://open.feishu.cn/document/server-docs/api-call-guide/generic-error-code>
     pub(super) const TENANT_CODE_INVALID: i64 = 99991665;
 
-    // --- 我们的 bug → `Reject::Permanent`（处置：改代码，重取无用） ---
+    // --- 我们的 bug → `Reject::Permanent`（处置：改代码 / 改配置，重取无用） ---
 
     /// `99991661` Need a token：请求没带 Authorization 或格式不对.
     /// <https://open.feishu.cn/document/server-docs/api-call-guide/generic-error-code>
     pub(super) const MISSING_TOKEN: i64 = 99991661;
+    /// `99991662` app not in use：应用被停用.
+    /// <https://open.feishu.cn/document/server-docs/api-call-guide/generic-error-code>
+    pub(super) const APP_NOT_IN_USE: i64 = 99991662;
+    /// `99991664` invalid app token：凭据类型用错（自建 vs 商店）.
+    /// <https://open.feishu.cn/document/server-docs/api-call-guide/generic-error-code>
+    pub(super) const APP_TOKEN_INVALID: i64 = 99991664;
 }
 
 /// How the outbound layer should treat a Feishu rejection (design §6.4).
@@ -243,36 +275,47 @@ pub(crate) enum Reject {
 /// remote-controlled: honouring `u64::MAX` would park the outbound cooldown for
 /// centuries, which is indistinguishable from a dead bot. A real reset window is
 /// one minute (C8 counts per-minute and per-second), so 1 h is generous.
-pub(crate) const MAX_RETRY_AFTER_SECS: u64 = 3600;
+/// Private on purpose — callers read the clamped [`Reject::RateLimited`] value,
+/// not this constant.
+const MAX_RETRY_AFTER_SECS: u64 = 3600;
 
 /// Bucket a rejected Feishu call.
 ///
 /// Inputs are the three **already-parsed scalars** the caller can read without
 /// touching the body: the JSON `code`, the HTTP status, and
 /// `x-ogw-ratelimit-reset` in seconds. No response text, no `msg`, nothing
-/// remote-controlled beyond those numbers (ruling 3) — the caller keeps the body
-/// for its own masked/capped logging (`token::body_preview`-style).
+/// remote-controlled beyond those numbers (plan Task 5 Step 0) — the caller keeps
+/// the body for its own masked/capped logging (`token::body_preview`-style).
 ///
 /// Order is load-bearing: a code that names a non-waiting remedy wins over the
 /// status, because the official docs only promise 429 for frequency limits and
 /// note that some older APIs answer 400 — so a `230002` riding on a 429 must
-/// still read as "not writable", never as "wait and retry".
+/// still read as "not writable", never as "wait and retry". The status is only
+/// consulted for codes the table does not know: 429 → frequency limit, and
+/// `401`/`403` with no `code` → token problem.
 pub(crate) fn classify_reject(code: i64, http: u16, reset_hdr: Option<u64>) -> Reject {
     let rate_limited = || Reject::RateLimited {
         retry_after: reset_hdr.map(|secs| Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS))),
     };
 
     match code {
-        // 频控类：码命中即频控（HTTP 429，部分旧版 OpenAPI 返回 400 — 双条件任一）。
+        // 频控类：码命中即频控（HTTP 429，部分旧版 OpenAPI 返回 400 — 双条件任一，
+        // 设计 §3 C8 / §6.4）。
         code::FREQ_GENERIC | code::FREQ_11232 | code::FREQ_11233 | code::FREQ_11247 | code::FREQ_IM => {
             rate_limited()
         }
-        // 不可写类：处置与频控互斥，绝不能判成 RateLimited（ruling 1）。
+        // 不可写类：处置与频控互斥，绝不能判成 RateLimited（设计 §6.4）。
         code::CARD_EDIT_WINDOW => Reject::NotWritable(
             "card is older than 14 days and can no longer be patched (230031): send a new message",
         ),
         code::TEXT_EDIT_COUNT => Reject::NotWritable(
             "this message already hit the 20-edit limit for text/post (230072): send a new message",
+        ),
+        code::EDIT_FOREIGN_MESSAGE => Reject::NotWritable(
+            "only the bot's own messages can be edited (230071): this msg_id was not sent by us",
+        ),
+        code::EDIT_WINDOW_PASSED => Reject::NotWritable(
+            "the tenant's edit window has passed for this message (230075): send a new message",
         ),
         code::BOT_NOT_IN_CHAT => {
             Reject::NotWritable("bot is not a member of this chat (230002): it cannot post here")
@@ -289,12 +332,23 @@ pub(crate) fn classify_reject(code: i64, http: u16, reset_hdr: Option<u64>) -> R
         code::BODY_TOO_LARGE => Reject::NotWritable(
             "message body exceeded Feishu's size limit (230025): our byte gate under-counted",
         ),
-        // token 失效：清缓存重取并重试一次（§6.4）。
+        // token 失效：清缓存重取并重试一次（设计 §6.4）。
         code::TOKEN_INVALID | code::TENANT_CODE_INVALID => Reject::TokenInvalid,
         // 没带 / 带错 Authorization：我们的拼装 bug，重取无用，故不是 TokenInvalid。
         code::MISSING_TOKEN => Reject::Permanent(
             "request carried no usable Authorization header (99991661): our assembly bug",
         ),
+        // 应用状态 / 凭据类型：等与重取 tenant token 都不会好，所以不进 Unknown
+        // （设计 §6.4 r4 修订）。
+        code::APP_NOT_IN_USE => Reject::Permanent(
+            "the app is not in use (99991662): check the app status and the credential type (self-built vs marketplace)",
+        ),
+        code::APP_TOKEN_INVALID => Reject::Permanent(
+            "the app token is invalid (99991664): check the app status and the credential type (self-built vs marketplace)",
+        ),
+        // 网关常在不带 body code 的情况下用 401/403 表达 token 过期——落 Unknown 会让
+        // Task 10 起冷却而不是重取 token。真机口径未定，见设计 §6.4 / §8-3。
+        0 if matches!(http, 401 | 403) => Reject::TokenInvalid,
         // 未知码：官方频控页说限流回 429（旧接口 400）——状态命中也按频控。
         _ if http == 429 => rate_limited(),
         // 其余一律 Unknown（Task 10 按频控上报但 warn 明说是猜）。
@@ -469,18 +523,53 @@ mod tests {
         assert!(!fits_card_budget(&over), "one byte over must not fit");
     }
 
+    #[test]
+    fn wrapping_the_card_into_a_request_body_inflates_it_past_the_limit() {
+        // 两层 JSON（设计 §3 C10 / §6.3 r9）：L1 = build_card_content 的卡片串（飞书
+        // `content` 字段的值），L2 = 真正上线的请求体 `{"content":"<L1>"}`。L1 里每个
+        // `"` 和 `\` 在外层再翻一倍，最坏 2×，所以 **L1 ≤ 30000 不蕴含 L2 ≤ 30000**。
+        // fits_card_budget 量的是 L1；L2 闸门是 Task 6 的 `body_over_limit`。
+        let text = "\"".repeat(5000) + &"\\".repeat(5000);
+        let l1 = build_card_content(&text);
+        let l2 = serde_json::json!({ "content": l1 }).to_string();
+
+        assert!(
+            l2.len() > l1.len(),
+            "the outer layer must not shrink the payload: l1={}, l2={}",
+            l1.len(),
+            l2.len()
+        );
+        assert!(
+            l2.len() <= 2 * l1.len() + 32,
+            "outer layer broke the 2x+envelope bound: l1={}, l2={}",
+            l1.len(),
+            l2.len()
+        );
+        assert!(fits_card_budget(&l1), "fixture must be L1-legal");
+        assert!(
+            l2.len() > CARD_BODY_BYTE_LIMIT,
+            "fixture must show L1-legal can still be L2-illegal: l1={}, l2={}",
+            l1.len(),
+            l2.len()
+        );
+    }
+
     // ----------------------------------------------------------- receive_id_type
 
     #[test]
     fn receive_id_type_maps_prefixes() {
         assert_eq!(receive_id_type_for("user:ou_x").unwrap(), "open_id");
         assert_eq!(receive_id_type_for("chat:oc_x").unwrap(), "chat_id");
-        assert!(receive_id_type_for("bogus").is_err());
+        let err = receive_id_type_for("bogus").unwrap_err();
+        assert!(
+            matches!(err, AgentError::InternalError(_)),
+            "unknown prefix must be InternalError, got: {err:?}"
+        );
     }
 
     #[test]
     fn receive_id_type_error_does_not_echo_the_chat_id() {
-        // Ruling 3 (secret hygiene): the offending id may be remote-derived text;
+        // 秘密卫生纪律（plan Task 5 Step 0）：the offending id may be
         // the error names the contract, not the payload.
         let err = receive_id_type_for("raw_ou_leakme_unprefixed")
             .unwrap_err()
@@ -496,7 +585,7 @@ mod tests {
 
     #[test]
     fn reject_splits_rate_limit_from_not_writable() {
-        // 分族表里每个码值在这里都有对应断言（表 ↔ 测试双向钉，ruling 1）。
+        // 分族表里每个码值在这里都有对应断言（表 ↔ 测试双向钉，设计 §6.4）。
         // 频控类: 99991400 / 11232 / 11233 / 11247 / 230020, HTTP 429 或旧接口 400.
         for (code, http) in [
             (99991400, 429),
@@ -542,7 +631,7 @@ mod tests {
     #[test]
     fn not_writable_code_beats_a_429_status() {
         // 互斥优先：不可写码即便配着 429 也必须保持不可写，否则 Task 10 会对
-        // "机器人不在会话"起冷却并无限重试（ruling 1）。
+        // "机器人不在会话"起冷却并无限重试（设计 §6.4：处置互斥）。
         for code in [230031, 230072, 230002, 234004, 234003, 230017, 230025] {
             assert!(
                 matches!(classify_reject(code, 429, Some(30)), Reject::NotWritable(_)),
@@ -554,6 +643,60 @@ mod tests {
             classify_reject(99991661, 429, None),
             Reject::Permanent(_)
         ));
+    }
+
+    #[test]
+    fn edit_guard_codes_stay_not_writable() {
+        // 设计 §3 C7：`230071` 只能编辑自己发的消息、`230075` 可编辑时长由企业管理员
+        // 设定。两者都与"等一会儿再试"无关（设计 §6.4 的 r4/r9 修订）。
+        for code in [230071, 230075] {
+            let got = classify_reject(code, 400, Some(30));
+            assert!(
+                matches!(got, Reject::NotWritable(_)),
+                "code={code} must be NotWritable, got {got:?}"
+            );
+            assert!(
+                !matches!(got, Reject::RateLimited { .. }),
+                "code={code} must never read as retryable, got {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn app_state_codes_are_permanent_not_retryable() {
+        // 设计 §6.4 r4：99991662 / 99991664 是"应用被停用 / app token 非法"，
+        // 等和重取 tenant token 都不会好，所以既不是 RateLimited 也不是 TokenInvalid。
+        for code in [99991662, 99991664] {
+            let got = classify_reject(code, 400, Some(30));
+            assert!(
+                matches!(got, Reject::Permanent(_)),
+                "code={code} must be Permanent, got {got:?}"
+            );
+            assert!(
+                !matches!(got, Reject::RateLimited { .. } | Reject::TokenInvalid),
+                "code={code} must not trigger a cooldown or a token refetch, got {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_status_without_code_is_token_invalid() {
+        // 网关在 token 过期时常直接回 401/403 而没有可读 `code`；落 Unknown 会让
+        // Task 10 起冷却而不是重取 token。真机口径未定，见设计 §6.4 / §8-3。
+        for http in [401u16, 403] {
+            let got = classify_reject(0, http, Some(30));
+            assert_eq!(
+                got,
+                Reject::TokenInvalid,
+                "HTTP {http} must be TokenInvalid"
+            );
+            assert!(
+                !matches!(got, Reject::RateLimited { .. }),
+                "HTTP {http} must not read as retryable-by-waiting"
+            );
+        }
+        // 只有 401/403 走这条；其它状态配 code=0 仍然什么都不知道。
+        assert_eq!(classify_reject(0, 500, None), Reject::Unknown);
     }
 
     #[test]
@@ -583,28 +726,36 @@ mod tests {
             }
         );
         // A remote header must not be able to freeze outbound for a "century".
+        // Literal 3600 on purpose: comparing against the implementation's own
+        // constant would pass even if someone raised it to a useless value.
         assert_eq!(
             classify_reject(230020, 429, Some(u64::MAX)),
             Reject::RateLimited {
-                retry_after: Some(Duration::from_secs(MAX_RETRY_AFTER_SECS))
+                retry_after: Some(Duration::from_secs(3600))
             }
         );
     }
 
     #[test]
     fn bare_429_with_unknown_code_is_rate_limited() {
-        // 码与状态双条件，任一命中即判频控（ruling 1）。
+        // 码与状态双条件，任一命中即判频控（设计 §3 C8 / §6.4）。
         assert_eq!(
             classify_reject(0, 429, Some(7)),
             Reject::RateLimited {
                 retry_after: Some(Duration::from_secs(7))
             }
         );
+        assert_eq!(
+            classify_reject(77777, 429, None),
+            Reject::RateLimited { retry_after: None }
+        );
     }
 
     #[test]
     fn unclassified_code_is_unknown() {
         assert_eq!(classify_reject(77777, 400, None), Reject::Unknown);
+        // 状态也不命中（既不是 429 也不是 401/403）⇒ 仍然什么都不知道。
+        assert_eq!(classify_reject(77777, 500, None), Reject::Unknown);
     }
 
     // ------------------------------------------------------------------ uuid
@@ -632,8 +783,8 @@ mod tests {
 
     #[test]
     fn send_uuid_stays_short_and_charset_safe_for_any_tag() {
-        // Ruling 4: longest input still ≤50 chars, and the uuid never carries a
-        // character Feishu might reject (nor remote text we did not vet).
+        // 设计 §6.4（uuid ≤50 字符）: longest input still ≤50 chars, and the uuid never
+        // carries a character Feishu might reject (nor remote text we did not vet).
         let nasty = "🚀".repeat(400) + "\n\" \\ ?&=#%+ " + &"x".repeat(10_000);
         for tag in [
             "",
