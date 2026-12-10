@@ -188,7 +188,7 @@ crates/robit-feishu/
 - 失效码分族（**处置互斥**，遵循 CLAUDE.md「出站拒绝分族」纪律）：
   - `99991663`（invalid access token：过期或该接口不支持 tenant token）、`99991665`（invalid tenant code）→ **清缓存重取并重试一次**；重取后仍报 → 判为 token 类型/权限问题。
   - `99991661`（Need a token）→ **不重取**：这是"没带/带错 Header"，属我们的拼装 bug，直接 `InternalError` + `error!`。
-  - `99991662`（app not in use）、`99991664`（invalid app token）→ 永久，提示检查应用状态/凭据。
+  - `99991662`（app not in use）、`99991664`（invalid app token）→ **`Permanent`（不进 Unknown）**：应用被停用或 app token 非法，重试与重取 tenant token 都无用，文案提示"检查应用状态与凭据类型（自建 vs 商店）"。 *（r4 修订：原设计把这两个码交给"其余一律 Unknown → 按频控上报"，实现阶段被指出处置不当——Unknown 的默认动作是"等一会儿再试"，而这两条等永远不会好。）*
   - 频控（`429` 或旧接口 `400` + `99991400`/`11232`/`230020`）→ `AgentError::RateLimited`，读 `x-ogw-ratelimit-reset`。
   - 会话不可写（`230002` 机器人不在群、`234004` 下载时会话外、`230017` 非本人上传的 key、`230031` 卡片超 14 天、`230072` 编辑超 20 次）→ 非 `RateLimited`，走 `ConversationNotReady`/`InternalError` 语义并留可诊断日志。
   - 未识别 code → 按频控上报但 `warn!` 明说是猜。

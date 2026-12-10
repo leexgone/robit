@@ -154,10 +154,10 @@
   - `pub(crate) fn images_url(domain: &str) -> String`
   - `pub(crate) fn files_url(domain: &str) -> String`
   - `pub(crate) fn message_resource_url(domain: &str, message_id: &str, file_key: &str, kind: &str) -> String`
-  - `pub(crate) fn receive_id_type_for(chat_id: &str) -> &'static str`（`"user:"` → `open_id`；`"chat:"` → `chat_id`；其他 → `Err` 走 `AgentError::InternalError`）
+  - `pub(crate) fn receive_id_type_for(chat_id: &str) -> Result<&'static str, AgentError>`（r9 订正：plan 原写 `&'static str` 与同句"其他 → Err"自相矛盾；`user:`→`open_id`、`chat:`→`chat_id`、其他→`AgentError::InternalError`，Task 8/10 用 `?`）
   - `pub(crate) fn build_text_content(text: &str) -> String`、`pub(crate) fn build_card_content(text: &str) -> String`、`pub(crate) fn build_image_content(image_key: &str) -> String`、`pub(crate) fn build_file_content(file_key: &str) -> String`
   - `pub(crate) const CARD_BODY_BYTE_LIMIT: usize = 30_000;`
-  - `pub(crate) fn fits_card_budget(content_json: &str) -> bool`
+  - `pub(crate) fn fits_card_budget(content_json: &str) -> bool`（**r9**：doc 必须写死"量的是 L1（卡片 JSON 字符串）"；请求体口径见 Task 6 的 `body_over_limit`，不得让两个函数看起来在同一层）
   - `pub(crate) fn classify_reject(code: i64, http: u16, reset_hdr: Option<u64>) -> Reject`，`enum Reject { RateLimited { retry_after: Option<Duration> }, TokenInvalid, NotWritable(&'static str), Permanent(&'static str), Unknown }`
   - `pub(crate) fn send_uuid(turn_tag: &str, seq: u32) -> String`（≤50 字符）
 
@@ -185,7 +185,7 @@
 
 **Interfaces:**
 - Consumes: `robit_chatbot::outbound::prepare_outbound`、Task 5 的 `build_card_content` / `CARD_BODY_BYTE_LIMIT`
-- Produces: `pub(crate) fn shrink_to_card_budget(text: &str, caps: &PlatformCaps) -> String`（保证 `build_card_content(&out).len() + ENVELOPE_EXTRA < CARD_BODY_BYTE_LIMIT`，且截断点**必须落在 char 边界**）
+- Produces: `pub(crate) fn shrink_to_card_budget(text: &str, caps: &PlatformCaps) -> String`（保证 `build_card_content(&out)` 的 **L1 字节** + `ENVELOPE_EXTRA < CARD_BODY_BYTE_LIMIT`，截断点**必须落在 char 边界**）；**r9 新增** `pub(crate) fn body_over_limit(request_body_json: &str) -> bool` —— 控制器裁定：字节复核的**权威分母是整个序列化后的请求体（L2）**，因为飞书原文是"卡片**请求体** ≤30KB"且"含样式标签时实际消息体长度会大于输入的请求体长度"，L1 ≤ 30000 **不蕴含** 线上 ≤ 30000（内层每个 `"`/`\` 在外层再翻一倍，最坏 2×）。`shrink_to_card_budget` 仍是第一道（按 L1 收敛候选），`body_over_limit` 是发前的最终闸门；`fits_card_budget` 的 doc 必须写清它量的是 L1 还是 L2，`<=` 与 `<` 的严格性与设计 §6.3（"> 30000 才回退"）统一为 **`<=` 通过**。
 
 - [ ] **Step 1: 写失败测试**：
   - `pure_cjk_7400_chars_fits_budget`：`prepare_outbound` 后 `shrink_to_card_budget` 不改内容。
@@ -389,6 +389,7 @@
 - [ ] **Step 7: `docs/architecture.md:59`**：`robit-feishu`（计划）→ 实装；**"确认方式"由"消息卡片按钮"改为"内联关键字（卡片按钮回调见设计文档 §2，后续）"**；分层图加 feishu 分支说明 vendored 层。
 - [ ] **Step 8: `docs/roadmap.md:105`** → `[x]`，并新增三条待办：「卡片按钮式工具确认（长连接 `card.action.trigger`）」、「`prepare_outbound` 字节化口径（收编 feishu 的第二道闸门）」、「**给 robit-qq 显式 `Connector::Rustls(Arc<ClientConfig>)`（native roots）**，使 workspace 的 `tokio-tungstenite` feature 列表对它不再有语义（Task 2 I-1 的后端项）」（VENDOR.md 的指向以这条为准）。
 - [ ] **Step 8.5（r6 补）：VENDOR.md 三处措辞收尾**：① `VENDOR.md:67` 那句"上游那边暂时是绿的"是无取证断言，改成"上游 `cargo test` 在负载低时通常为绿，本仓库按判据视为本地门禁"或删；② `crates/robit-feishu/src/feishu_ws/mod.rs:10` 头注释写的是 "Lints are relaxed **crate-wide**"，实为 mod 级 → 改成 `module-wide`（这行是我们自己加的 header，不算 vendored 上游内容，改它不破坏 delta 保真；同时同步 `tools/revendor.ps1` 的 header 模板以免下次 revendor 又写回）；③ 根 `Cargo.toml:47` 的 `src/tls.rs:95-123` 补上 `tokio-tungstenite-0.30.0/` 前缀（VENDOR.md 已用全称）。
+- [ ] **Step 8.7（r9 补，Task 5 评审 I-3：闸门可信性）**：修 vendored 端到端测试 `crates/robit-feishu/src/fake_feishu.rs:166` 的定长切片（`states[..2]` / `states[3..5]` 在真实时钟下会因 `State` 条数随调度变化而 `range end index out of range`）。做法：改成"先 `assert!(states.len() >= 5)`，再用 `windows`/`matches!` 做**顺序子序列**断言"，保持被测行为不变。**这是第 5 条 VENDOR.md delta**，必须登记（含"为什么偏离上游"与"上游 ci.yml:19 会撞到同一竞态，建议提 issue"）。在此之前，所有 `robit-feishu` 任务的 GREEN 证据一律要求"失败用例集合 ⊆ {该抖动用例}"并贴全量输出。
 - [ ] **Step 9: `CHANGELOG.md` 的 `[Unreleased]`**：Added（robit-feishu 及其能力）+ **Changed 三项行为变更**（`PlatformCaps::feishu()` 取值、`ChatbotFrontend` 编辑语义、feishu 平台侧字节复核），并写"升级提示"给依赖 `robit-chatbot` 的外部宿主。
 - [ ] **Step 10: 验证**：`cargo test -p robit-ai --lib logging` 全绿；`pwsh -c "Select-String -Path .github/workflows/release.yml -Pattern 'robit-feishu' | Measure-Object | Select -Expand Count"` > 6；`git diff --stat` 覆盖全部 §6.8 行。
 - [ ] **Step 11: Commit**：`docs(feishu): 接入发版矩阵、文档五处与日志可见性`
