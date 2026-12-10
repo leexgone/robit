@@ -31,6 +31,7 @@ mod fake_feishu;
 /// `tenant_access_token` cache (fetch + in-memory cache + refresh before expiry +
 /// single flight). Used by the outbound layer (`platform.rs`, Task 10) — hence
 /// the `dead_code` allowance until that lands.
+/// Task 9 没动它：入站媒体下载已在用 `bearer()`，只剩 `invalidate()` 无人调（Task 10）。
 #[allow(dead_code)] // wired up by Task 10 (design: docs/robit-rfc-feishu-bot-design.md §6.4)
 mod token;
 
@@ -39,12 +40,16 @@ mod token;
 /// (design: docs/robit-rfc-feishu-bot-design.md §3 C6/C7/C8, §6.3, §6.4).
 /// Pure functions — no HTTP, no `async`; `Reject` is mapped to `AgentError` by
 /// the outbound layer, not here.
+/// Task 9 没动它：入站只引用 `classify_reject` / `message_resource_url` / `Reject`，
+/// 其余（四个 URL 构造器、`receive_id_type_for`、三个 content 构造器、`send_uuid`、
+/// `fits_card_budget`、`fnv1a64`）仍归 Task 10。
 #[allow(dead_code)] // wired up by Tasks 6/10 (design: docs/robit-rfc-feishu-bot-design.md §6.3)
 mod protocol;
 
 /// 长度双闸门：`prepare_outbound` 之后的卡片字节复核（`shrink_to_card_budget`，量 L1）
 /// 与发前的请求体闸门（`body_over_limit`，量 L2）。
 /// 设计：docs/robit-rfc-feishu-bot-design.md §6.3（含 7400 的算术）、§3 C6/C10。
+/// Task 9 没引用它：整个模块是出站面，无人调（`connect()` 只接 ingress）。
 #[allow(dead_code)] // wired up by Task 10 (design: docs/robit-rfc-feishu-bot-design.md §6.3)
 mod outbound_budget;
 
@@ -56,8 +61,11 @@ pub mod config;
 mod dedup;
 
 /// [`PlatformAdapter`](robit_chatbot::PlatformAdapter) 的飞书实现。Task 8 落的是
-/// **入站面**（事件映射、去重、事件泵里的媒体下载）；`send_message` / `edit_message`
-/// 目前是返回 `Err` 的显式 stub，出站与两个节流面在 Task 10。
+/// **入站面**（事件映射、去重、事件泵里的媒体下载），Task 9 补上 [`connect`] 接线
+/// （取走并消费两条通道 + 长连接重启 supervisor + C1 单实例告警）与二进制入口；
+/// `send_message` / `edit_message` 目前是返回 `Err` 的显式 stub，出站与两个节流面在 Task 10。
+///
+/// [`connect`]: platform::FeishuPlatformAdapter::connect
 pub mod platform;
 
 pub use config::FeishuConfig;

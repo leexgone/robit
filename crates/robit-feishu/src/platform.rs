@@ -1,6 +1,10 @@
-//! `PlatformAdapter` 的飞书实现。本任务只做**入站**（设计 §6.1 / §6.2）：
+//! `PlatformAdapter` 的飞书实现。入站面（设计 §6.1 / §6.2）：
 //! 长连接事件 → 幂等判重（[`dedup`](crate::dedup)）→ 事件泵下载媒体（C11/C12）→
 //! `PlatformEvent` 交给 `ChatbotManager`。
+//!
+//! Task 9 补上了**接线**：[`FeishuPlatformAdapter::connect`] 建适配器、取走并持续
+//! 消费两条无界通道（事件泵 + 连接状态）、起 [`supervisor_loop`] 重启循环，并按 C1
+//! 在启动时 `warn!` 一次单实例告警。出站仍是 Task 10。
 //!
 //! 两条硬约束塑造了这个文件的形状：
 //!
@@ -23,6 +27,7 @@
 //! 不打印 `app_secret`、不回显原始 body。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -36,12 +41,13 @@ use robit_chatbot::adapter::{
 use robit_chatbot::throttle::SendLimiter;
 use serde_json::Value;
 use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::config::FeishuConfig;
 use crate::dedup::{event_key, now_ms, SeenEvents, DEDUP_CAP, DEDUP_WINDOW};
-use crate::feishu_ws::{Event, Handler, State};
+use crate::feishu_ws::{Client, Config as WsConfig, Error as WsError, Event, Handler, State};
 use crate::protocol::{classify_reject, message_resource_url, Reject};
 use crate::token::TokenCache;
 
@@ -626,7 +632,6 @@ impl FeishuPlatformAdapter {
     /// `media_dir` **必须**等于 `ChatbotManager` 的 `working_dir.join("media")`
     /// （`robit-chatbot/src/manager.rs:494`），否则 `[app.bot.media]` 的保留策略
     /// 清不到我们写下的文件。
-    #[allow(dead_code)] // wired by Task 9 (connect)
     pub(crate) fn new(
         config: FeishuConfig,
         media_dir: PathBuf,
@@ -687,21 +692,20 @@ impl FeishuPlatformAdapter {
         })
     }
 
-    /// 交给 `Client::run` 的处理器（Task 9）。
-    #[allow(dead_code)] // wired by Task 9 (connect)
+    /// 交给 `Client::run` 的处理器。`Client::run(&self, handler: &H, ..)` 把 `&H`
+    /// 借给整个会话循环，所以处理器挂在 [`InboundBridge`] 上、由 supervisor 持有。
     pub(crate) fn bridge(&self) -> Arc<InboundBridge> {
         Arc::clone(&self.bridge)
     }
 
     /// 取走桥→泵的事件泵通道。**必须**有人跑 [`Self::run_inbound_pump`]，
-    /// 否则入站事件永远到不了 manager。
-    #[allow(dead_code)] // Task 9 的 connect() 起泵；本任务只有测试在跑泵
+    /// 否则入站事件永远到不了 manager（[`Self::spawn_channels`] 用 `expect` 钉住这条）。
     pub(crate) fn take_pump_receiver(&self) -> Option<mpsc::UnboundedReceiver<InboundFrame>> {
         self.pump_rx.lock().ok()?.take()
     }
 
-    /// 取走连接状态流（Task 9 的 supervisor）。
-    #[allow(dead_code)] // wired by Task 9 (supervisor)
+    /// 取走连接状态流，交给 [`observe_states`] 消费（`on_state` 忽略投递失败，
+    /// 没人取就是一条静默无界增长的第二通道）。
     pub(crate) fn take_state_receiver(&self) -> Option<mpsc::UnboundedReceiver<State>> {
         self.state_rx.lock().ok()?.take()
     }
@@ -710,7 +714,6 @@ impl FeishuPlatformAdapter {
     ///
     /// 媒体下载在泵里而不是 `on_event` 里，是因为 `on_event` 是同步 fn 且坐在 C2 的
     /// 3 秒 ACK 路径上。泵串行处理，因此同一会话的回合顺序不变。
-    #[allow(dead_code)] // Task 9 的 connect() 起泵线程
     pub(crate) async fn run_inbound_pump(
         self: Arc<Self>,
         mut frames: mpsc::UnboundedReceiver<InboundFrame>,
@@ -969,6 +972,206 @@ impl FeishuPlatformAdapter {
         max_media_bytes: u64,
     ) -> Arc<Self> {
         Self::new(config, media_dir, max_media_bytes, CancellationToken::new())
+    }
+}
+
+// ===========================================================================
+// 接线：`connect()`、两条通道的消费任务、长连接 supervisor（设计 §6.1 / §6.2）
+// ===========================================================================
+
+/// 一次长连接尝试的结果：`Client::run` 的原样返回。抽成别名是为了让
+/// [`supervisor_loop`] 的三条出口（正常收尾 / 永久拒绝 / 瞬时重试）能在
+/// **不连真飞书**的情况下被注入测试驱动。
+pub(crate) type RunOutcome = std::result::Result<(), WsError>;
+
+/// 指数退避：2s、4s、8s、16s、32s，之后钉在 60s。
+///
+/// 起点比 robit-qq（1s/封顶 30s）高一档：飞书长连接的 `ReconnectCount` 由服务端下发
+/// （`ClientConfig`，-1 = 无限），本地这一层只管"整次 `Client::run` 返回了"之后的重启
+/// 节拍，太密只会把一个已经恢复的平台再打一遍。
+fn reconnect_backoff(failures: u32) -> Duration {
+    let secs = 2u64 << failures.saturating_sub(1).min(5);
+    Duration::from_secs(secs.min(60))
+}
+
+/// 睡 `dur`；`shutdown` 取消则提前返回 `true`（调用方据此退出，不再重连）。
+async fn sleep_or_shutdown(dur: Duration, shutdown: &CancellationToken) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => false,
+        _ = shutdown.cancelled() => true,
+    }
+}
+
+/// 长连接重启循环。`run_once` 每轮造一次 `Client::run`（真值由 [`Self::connect`] 注入）。
+///
+/// 三条出口照 robit-qq 的 `supervisor_loop` 语义（platform.rs:638-728）：
+/// - `Ok(_)` → `Client::run` 只因关停 future 完成而返回 `Ok`，正常收尾，**不**投事件；
+/// - 永久错误（`Error::is_permanent()`：凭据错 / 无权限 / 连接数超限 / 试尽）→
+///   `error!` 一次 + 投 `PlatformEvent::Disconnected` + **不再重试**（重试是纯浪费，
+///   飞书只会继续拒；且 `Unreachable` 已经是"按服务端允许的次数试尽"）；
+/// - 瞬时错误 → `reconnect_backoff` 退避后重来，退避期间 `select!` 上 `shutdown`。
+async fn supervisor_loop<F, Fut>(
+    events: mpsc::UnboundedSender<PlatformEvent>,
+    mut run_once: F,
+    shutdown: CancellationToken,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = RunOutcome>,
+{
+    let mut failures: u32 = 0;
+    loop {
+        // `biased` 让"这一轮连接结束"优先于关停信号被看见：同一 tick 两者都ready时，
+        // 我们更想先按 run 的结果分类（永久错误要留下那条 error 日志）。
+        let outcome = tokio::select! {
+            biased;
+            result = run_once() => result,
+            _ = shutdown.cancelled() => {
+                debug!("feishu: supervisor 收到关停信号");
+                return;
+            }
+        };
+        match outcome {
+            Ok(()) => {
+                debug!("feishu: 长连接已随关停退出");
+                return;
+            }
+            Err(err) if err.is_permanent() => {
+                error!(
+                    "feishu: 长连接被拒绝且不再重连（检查 app_id/app_secret 与连接数上限）: {err}"
+                );
+                if events.send(PlatformEvent::Disconnected).is_err() {
+                    debug!("feishu: manager 已退出，Disconnected 无人接收");
+                }
+                return;
+            }
+            Err(err) => {
+                failures = failures.saturating_add(1);
+                let backoff = reconnect_backoff(failures);
+                warn!("feishu: 长连接第 {failures} 次以瞬时错误结束，{backoff:?} 后重连: {err}");
+                if sleep_or_shutdown(backoff, &shutdown).await {
+                    debug!("feishu: supervisor 在退避中收到关停信号");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// 状态通道的消费者：把 `on_state` 投出的连接状态**取干**并落日志。
+///
+/// 为什么必须有它：`InboundBridge::on_state` 是 `let _ = send(state)`（`Handler` 同步
+/// 且无失败通路），没人取就是一条**静默无界增长**的第二通道——它不会报错，只会吃掉内存。
+///
+/// 这里**故意不**投 `PlatformEvent::Disconnected`：vendored 层每次掉线（含它自己会重连的
+/// 瞬时掉线）都会投一条 `State::Disconnected(reason)`，照搬过去会让基座在每次网络抖动时
+/// 拆掉会话。事件通道上的 `Disconnected` 只由 [`supervisor_loop`] 在永久错误时投。
+/// 返回观察到的条数，只为让"确实在消费"这件事可断言（`connect()` 里丢弃）。
+async fn observe_states(
+    mut states: mpsc::UnboundedReceiver<State>,
+    shutdown: CancellationToken,
+) -> usize {
+    let mut observed = 0usize;
+    loop {
+        let next = tokio::select! {
+            biased;
+            maybe = states.recv() => maybe,
+            // 关停时把缓冲里剩下的取干净再退，别把已投递的状态无声丢掉。
+            _ = shutdown.cancelled() => states.try_recv().ok(),
+        };
+        let Some(state) = next else { break };
+        observed += 1;
+        match state {
+            State::Connecting => debug!("feishu: 长连接状态 → Connecting"),
+            State::Connected => debug!("feishu: 长连接状态 → Connected"),
+            State::Disconnected(reason) => {
+                warn!("feishu: 长连接状态 → Disconnected: {reason}")
+            }
+        }
+    }
+    debug!("feishu: 状态通道消费结束，共 {observed} 条");
+    observed
+}
+
+impl FeishuPlatformAdapter {
+    /// 接上入站面：建适配器、**取走并消费两条通道**、起长连接 supervisor。
+    ///
+    /// - `media_dir` 固定 `working_dir.join("media")`，与 `ChatbotManager` 同一个目录
+    ///   （`robit-chatbot/src/manager.rs:494`），否则 `[app.bot.media]` 的保留策略扫不到；
+    /// - `max_media_bytes` 由调用方从 `[app.context]` 取（缺省 `DEFAULT_MAX_MEDIA_BYTES`），
+    ///   这里不再定第二套缺省；
+    /// - 启动时 `warn!` 一次 C1 单实例告警——`DirectoryLock` 只锁同一 workdir，
+    ///   锁不住跨目录的并行部署，而飞书长连接是集群模式（不广播），只有其一收到事件。
+    ///
+    /// 日志里不出现 `app_secret`，也不 Debug 整份配置（`FeishuBotConfig` 的 derive Debug
+    /// 会吐出原值；`FeishuConfig` 已遮蔽，但 `RobitConfig` 没有）。
+    pub async fn connect(
+        config: FeishuConfig,
+        working_dir: PathBuf,
+        max_media_bytes: u64,
+        shutdown: CancellationToken,
+    ) -> Result<Arc<Self>> {
+        let app_id = config.app_id.clone();
+        let domain = config.domain.clone();
+        let adapter = Self::new(
+            config,
+            working_dir.join("media"),
+            max_media_bytes,
+            shutdown.clone(),
+        );
+
+        // 先装配客户端再 spawn：`Client::new` 失败时（TLS/HTTP 客户端建不起来）不该
+        // 已经留下了两个跑在后台的任务。
+        // 密钥只在交给 vendored 层的这一行被读出来，不进任何日志或错误串。
+        let ws =
+            WsConfig::new(app_id.clone(), adapter.config.app_secret.clone()).domain(domain.clone());
+        let client = Arc::new(Client::new(ws).map_err(|e| {
+            internal(format!(
+                "feishu: 长连接客户端装配失败（TLS/HTTP 客户端）: {e}"
+            ))
+        })?);
+
+        warn!(
+            "feishu: 已接管 app_id={app_id} 的事件长连接（domain={domain}）——同一 app_id 的多个实例里\
+             只有其一收到事件（长连接为集群模式，不广播），且 DirectoryLock 只锁同一工作目录，\
+             跨目录并行部署不会被拦住"
+        );
+
+        let (_pump, _states) = adapter.spawn_channels();
+
+        let bridge = adapter.bridge();
+        let token = shutdown.clone();
+        let events = adapter.tx.clone();
+        tokio::spawn(supervisor_loop(
+            events,
+            move || {
+                let client = Arc::clone(&client);
+                let bridge = Arc::clone(&bridge);
+                let token = token.clone();
+                async move { client.run(bridge.as_ref(), token.cancelled()).await }
+            },
+            shutdown,
+        ));
+
+        Ok(adapter)
+    }
+
+    /// 取走两条无界通道并各起一个消费任务。**两条都必须在这里被取走**：
+    /// 忘接泵不会有任何报错，事件只会在通道里堆到天荒地老，而 `ChatbotManager` 的
+    /// `recv_event()` 永久挂起——所以这里用 `expect` 把它变成启动即失败。
+    /// 返回两个句柄：`connect()` 丢弃它们（任务自管生命周期，随 `shutdown` 退出），
+    /// 测试用状态句柄断言"确实消费了 N 条"。
+    fn spawn_channels(self: &Arc<Self>) -> (JoinHandle<()>, JoinHandle<usize>) {
+        let frames = self
+            .take_pump_receiver()
+            .expect("泵通道必须被取走一次（否则入站事件永远到不了 manager）");
+        let pump = tokio::spawn(self.clone().run_inbound_pump(frames));
+
+        let states = self
+            .take_state_receiver()
+            .expect("状态通道必须被取走一次（否则 on_state 的投递无界增长）");
+        let observer = tokio::spawn(observe_states(states, self.shutdown.clone()));
+
+        (pump, observer)
     }
 }
 
@@ -2309,5 +2512,421 @@ mod tests {
         assert_eq!(msg.text, "[图片]", "正文占位必须留着: {:?}", msg.text);
         assert_eq!(dir_count(media.path()), 0, "403 之后不该留下文件");
         handle.abort();
+    }
+
+    // ===================================================== Task 9: 接线与重启循环
+
+    /// 假的 `POST {domain}/callback/ws/endpoint`：`code = 0` 让 vendored 层认为凭据可用，
+    /// 但 `data.URL` **不带 `service_id`** —— `client.rs:265` 会在建任何 TCP 连接之前
+    /// 就返回 `Error::Protocol`（非永久），于是 supervisor 只打这一两次 endpoint
+    /// 就退进 `ReconnectInterval` 长睡，**既不连外网也不投 PlatformEvent**。
+    /// 这样"泵已接上"的断言不会被重启路径的杂音污染。
+    async fn idle_endpoint() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/callback/ws/endpoint"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 0,
+                "msg": "ok",
+                "data": {
+                    "URL": "ws://127.0.0.1:1/ws",
+                    "ClientConfig": {
+                        "ReconnectCount": -1,
+                        "ReconnectInterval": 3600,
+                        "ReconnectNonce": 0,
+                        "PingInterval": 60
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// **本任务最关键的一条**：`connect()` 之后，往桥 `on_event` 投一条事件，
+    /// `ChatbotManager::recv_event()` 必须取得到。
+    ///
+    /// 断言的比较对象是**从 `recv_event()` 取出的那个 `PlatformEvent` 的正文**，
+    /// 不是"某个函数被调用过"。桥 → 无界通道 → 泵 → `adapter.tx` → `recv_event()`
+    /// 这条链上只有泵会写 `adapter.tx`，所以取到即证明 `connect()` 真的取走了泵通道
+    /// 并且泵任务活着在消费。顺带钉住 `media_dir` / `max_media_bytes` 与
+    /// "两条通道都已被取走"（再取一次必得 `None`）。
+    #[tokio::test]
+    async fn connect_wires_the_inbound_pump() {
+        let server = idle_endpoint().await;
+        let work = TempDir::new("connect");
+        let shutdown = CancellationToken::new();
+        let adapter = FeishuPlatformAdapter::connect(
+            feishu_config(&server.uri()),
+            work.path().to_path_buf(),
+            1 << 20,
+            shutdown.clone(),
+        )
+        .await
+        .expect("connect 应成功");
+
+        // 泵通道的接收端已被 connect() 取走：这里再取必须是 None。
+        assert!(
+            adapter.take_pump_receiver().is_none(),
+            "connect() 必须取走泵通道（拿不走就说明没人跑泵）"
+        );
+        assert!(
+            adapter.take_state_receiver().is_none(),
+            "connect() 必须取走状态通道（否则 on_state 的投递只会无限堆）"
+        );
+        assert_eq!(
+            adapter.media_dir,
+            work.path().join("media"),
+            "媒体必须落 working_dir/media，否则 [app.bot.media] 保留策略扫不到"
+        );
+        assert_eq!(adapter.max_media_bytes, 1 << 20, "上限要照调用方传的走");
+
+        adapter.bridge().on_event(ws_event(message_event(json!({
+            "text": "泵接上了才会出现在这里"
+        }))));
+
+        let got = tokio::time::timeout(Duration::from_secs(10), adapter.recv_event())
+            .await
+            .expect("桥投的事件必须由泵送到 recv_event（泵没接上就会永远挂在这里）")
+            .expect("recv_event 应成功");
+        match got {
+            PlatformEvent::Message(msg) => {
+                assert_eq!(msg.text, "泵接上了才会出现在这里");
+                assert_eq!(msg.sender.chat_id, "user:ou_sender");
+            }
+            other => panic!("应是 Message, got {other:?}"),
+        }
+
+        // endpoint 的非永久失败（URL 缺 service_id → Error::Protocol）由 supervisor 自己
+        // 退避重试，不许惊动 manager：这里再等一小段，必须什么都取不到。
+        let quiet = tokio::time::timeout(Duration::from_millis(400), adapter.recv_event()).await;
+        assert!(quiet.is_err(), "瞬时失败不该给 manager 投事件: {quiet:?}");
+        shutdown.cancel();
+    }
+
+    /// 状态通道也必须被**持续消费**（裁定 1）。测法是数消费者真正取到的条数：
+    /// `on_state` 里 `let _ = send(state)` 忽略失败，没人取就是第二条无界增长通道，
+    /// 而这条通道没有任何下游报错——只有计数抓得住它。
+    #[tokio::test]
+    async fn state_observer_drains_the_state_channel() {
+        let shutdown = CancellationToken::new();
+        let adapter = FeishuPlatformAdapter::new(
+            feishu_config("https://example.invalid"),
+            std::env::temp_dir().join("robit-feishu-t9-states"),
+            1 << 20,
+            shutdown.clone(),
+        );
+        let (_pump, states) = adapter.spawn_channels();
+        assert!(
+            adapter.take_state_receiver().is_none(),
+            "状态通道只能被取走一次"
+        );
+
+        adapter.bridge().on_state(State::Connecting);
+        adapter.bridge().on_state(State::Connected);
+        adapter
+            .bridge()
+            .on_state(State::Disconnected("receive failed".into()));
+
+        // 不关停的话这个消费者会永远等在 recv 上——所以"它返回了"本身不是证据，
+        // 返回时数到的条数才是。
+        shutdown.cancel();
+        let observed = tokio::time::timeout(Duration::from_secs(10), states)
+            .await
+            .expect("状态消费者必须随关停退出")
+            .expect("消费者任务不得 panic");
+        assert_eq!(
+            observed, 3,
+            "on_state 投了 3 条，消费者就必须取走 3 条（少取即通道在无人消费地增长）"
+        );
+    }
+
+    /// 真 `Client` + 真 `connect()`：假 endpoint 回鉴权失败码（C1/C3 的凭据错场景）→
+    /// 投出 `PlatformEvent::Disconnected`，且**只打一次** endpoint。
+    ///
+    /// 与注入式的 [`permanent_refusal_stops_retrying`] 互补：那条数重试次数（快且确定），
+    /// 这条钉"vendored 客户端真的被接上了 `connect()`"这整条路径。等待窗口取在
+    /// `reconnect_backoff(1)`（2s）之上——若实现错成"永久错误也重连"，2.2s 内必已二次命中。
+    #[tokio::test]
+    async fn connect_reports_endpoint_rejection_as_disconnected_without_retrying() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/callback/ws/endpoint"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"code": 10003, "msg": "invalid app secret"})),
+            )
+            .mount(&server)
+            .await;
+        let work = TempDir::new("refused");
+        let shutdown = CancellationToken::new();
+        let adapter = FeishuPlatformAdapter::connect(
+            feishu_config(&server.uri()),
+            work.path().to_path_buf(),
+            1 << 20,
+            shutdown.clone(),
+        )
+        .await
+        .expect("connect 只做装配，不该在握手阶段就失败");
+
+        let got = tokio::time::timeout(Duration::from_secs(10), adapter.recv_event())
+            .await
+            .expect("凭据被拒必须变成 PlatformEvent::Disconnected 交给 manager")
+            .expect("recv_event 应成功");
+        assert!(
+            matches!(got, PlatformEvent::Disconnected),
+            "应是 Disconnected, got {got:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let hits = server
+            .received_requests()
+            .await
+            .expect("有请求记录")
+            .iter()
+            .filter(|r| r.url.path() == "/callback/ws/endpoint")
+            .count();
+        assert_eq!(hits, 1, "永久错误后不得再打 endpoint，实际 {hits} 次");
+        shutdown.cancel();
+    }
+
+    #[test]
+    fn reconnect_backoff_grows_then_caps() {
+        assert_eq!(reconnect_backoff(1), Duration::from_secs(2));
+        assert_eq!(reconnect_backoff(2), Duration::from_secs(4));
+        assert_eq!(reconnect_backoff(3), Duration::from_secs(8));
+        assert_eq!(reconnect_backoff(4), Duration::from_secs(16));
+        assert_eq!(reconnect_backoff(5), Duration::from_secs(32));
+        // 2 << 5 = 64s, capped at 60s.
+        assert_eq!(reconnect_backoff(6), Duration::from_secs(60));
+        assert_eq!(reconnect_backoff(100), Duration::from_secs(60));
+    }
+
+    /// 关停：`run_once` 永远不返回时，supervisor 也必须被 `shutdown` 拉出来。
+    /// 没有这一条，"Ctrl+C 后进程退不掉"就只能靠真机发现。
+    #[tokio::test]
+    async fn run_loop_returns_on_shutdown() {
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(supervisor_loop(
+            events,
+            futures_util::future::pending::<RunOutcome>,
+            shutdown.clone(),
+        ));
+        tokio::task::yield_now().await;
+        assert!(!handle.is_finished(), "还没关停时 supervisor 不应自己退出");
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("cancel 后 supervisor 必须在有限时间内退出")
+            .expect("supervisor 任务不得 panic");
+        assert!(
+            rx.try_recv().is_err(),
+            "正常关停不是断线，不该投 PlatformEvent::Disconnected"
+        );
+    }
+
+    /// 永久错误（凭据错，C1/C3 场景）：`error!` 一次、投一条 `Disconnected`、
+    /// **不再重试**。重试计数是直接数出来的，不是"看起来没日志"。
+    #[tokio::test]
+    async fn permanent_refusal_stops_retrying() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let counted = Arc::clone(&attempts);
+        let handle = tokio::spawn(supervisor_loop(
+            events,
+            move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    Err(WsError::Rejected {
+                        code: 10003,
+                        message: "invalid app secret".into(),
+                    })
+                }
+            },
+            shutdown.clone(),
+        ));
+
+        let got = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("永久拒绝必须投出 Disconnected")
+            .expect("通道没关");
+        assert!(matches!(got, PlatformEvent::Disconnected), "{got:?}");
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("永久拒绝后 supervisor 必须退出")
+            .expect("supervisor 任务不得 panic");
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "永久错误重试是纯浪费（飞书只会继续拒），必须只尝试一次"
+        );
+        assert!(rx.try_recv().is_err(), "Disconnected 只能投一条");
+    }
+
+    /// 瞬时错误：按 `reconnect_backoff` 退避后**继续**重试，且不退避成永久等待。
+    /// `start_paused` 让 2s + 4s 在虚拟时间里走完，断言的是真实经过的（模拟）时长，
+    /// 所以"只调了三次"和"每次都退了避"两件事同时被钉住。
+    #[tokio::test(start_paused = true)]
+    async fn transient_failure_retries_with_backoff() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let counted = Arc::clone(&attempts);
+        let started = tokio::time::Instant::now();
+        let handle = tokio::spawn(supervisor_loop(
+            events,
+            move || {
+                let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        Err(WsError::Unavailable {
+                            code: 1,
+                            message: "system busy".into(),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            shutdown.clone(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(30), handle)
+            .await
+            .expect("瞬时错误应退避重试，最终随 Ok 收尾退出")
+            .expect("supervisor 任务不得 panic");
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "两次瞬时失败 → 第三次成功，共 3 次尝试"
+        );
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(6),
+            "退避必须是 2s + 4s（reconnect_backoff 的取值），不能是零间隔热循环"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "瞬时错误由 supervisor 自己重连，不该惊动 manager"
+        );
+    }
+
+    /// 裁定 5（C1 单实例告警）+ 裁定 6（秘密卫生）的形状钉：接线区里必须**恰好一次**
+    /// 把"同一 app_id 只有其一收到事件"说出口，且这一段不得把配置对象送进任何 Debug
+    /// 插值（`RobitConfig`/`FeishuBotConfig` 是 derive 的 `Debug`，`{config:?}` 打出来
+    /// 就是 `app_secret` 原值）。
+    ///
+    /// **为什么是源码断言而不是抓日志**：`tracing` 的 callsite interest 是**全局缓存**，
+    /// 而 `set_default` 装的订阅者是**线程局部**的；本文件其他测试也打同一个
+    /// `connect()` callsite，于是"我这轮装的订阅者收不收得到那条 warn"取决于测试并发
+    /// 顺序——实测 8 轮全量里红过 1 次（`connecting to feishu failed` 收到了，
+    /// `connect()` 自己那条没收到）。钉一条日志需要把整个套件串行化，代价不成比例。
+    /// 运行时的日志形状属真机冒烟（设计 §6.9 末段 / Task 13）。
+    #[test]
+    fn connect_wires_single_instance_warning_and_never_debug_prints_config() {
+        let source = include_str!("platform.rs");
+        let start = source
+            .find("pub async fn connect(")
+            .expect("connect() 必须存在于 platform.rs");
+        let end = source
+            .find("fn spawn_channels(")
+            .expect("connect() 之后应是 spawn_channels()");
+        let wiring = &source[start..end];
+
+        assert!(wiring.contains("warn!"), "C1 告警必须走 warn 级: {wiring}");
+        assert_eq!(
+            wiring.matches("只有其一").count(),
+            1,
+            "单实例告警必须说出口且只说一次（重连循环里重复说是噪音）: {wiring}"
+        );
+        // 秘密卫生：接线区不许 Debug 打印任何配置对象，也不许把 secret 送进日志。
+        for forbidden in [
+            "config:?",
+            "config:#?",
+            "cfg:?",
+            "{:#?}",
+            "app_secret }",
+            "app_secret)",
+        ] {
+            assert!(
+                !wiring.contains(forbidden),
+                "接线区出现了 {forbidden}，可能把 app_secret 打进日志"
+            );
+        }
+        // 唯一一次 secret 的读取必须是喂给 vendored WsConfig，不是插进字符串。
+        let secret_uses: Vec<&str> = wiring
+            .lines()
+            .filter(|line| line.contains("app_secret"))
+            .collect();
+        assert_eq!(
+            secret_uses.len(),
+            1,
+            "app_secret 只应出现一次（交给 WsConfig）: {secret_uses:?}"
+        );
+        assert!(
+            secret_uses[0].contains("WsConfig") || secret_uses[0].contains("app_secret.clone()"),
+            "app_secret 必须只被交给 vendored 层: {}",
+            secret_uses[0]
+        );
+    }
+
+    /// 秘密卫生的正向半边：`FeishuConfig` 的 `Debug` 必须是遮蔽版，所以哪怕日后有人
+    /// 在接线区写了 `{config:?}`，漏出去的也是 `[masked]` 而不是原值。（遮蔽本身由
+    /// `config::tests::debug_output_masks_app_secret` 钉死；这里钉的是"接线区拿到的
+    /// 就是那个已遮蔽的类型"，两者合起来才是完整链条。）
+    #[test]
+    fn the_config_type_used_at_startup_is_the_masked_one() {
+        let config = feishu_config("https://example.invalid");
+        let rendered = format!("{config:?}");
+        assert!(
+            !rendered.contains("secret_test"),
+            "Debug 漏出了原值: {rendered}"
+        );
+        assert!(rendered.contains("[masked]"), "应走遮蔽 Debug: {rendered}");
+    }
+
+    /// `main.rs` 的链条是"漏一环就编不过或静默少一步"的形状（Task 1 就漏过 skill 装配）。
+    /// 二进制本身没法在 --lib 里跑，所以这里按源码顺序钉住每一环（同
+    /// `on_event_body_has_no_await_and_no_unwrap` 的源码形状断言）。
+    #[test]
+    fn main_wires_the_bootstrap_chain_in_order() {
+        let source = include_str!("main.rs");
+        let chain = [
+            "Cli::parse()",
+            "DirectoryLock::acquire(&working_dir, \"robit-feishu\")",
+            "load_config(Some(&working_dir))",
+            "init_logging(config.app.as_ref(), \"robit_feishu\", &working_dir, &[])",
+            "LlmClient::from_config(&config, None)",
+            "load_all_skills(&working_dir)",
+            "filter_skills_by_config(skills, &config)",
+            "SkillRegistry::new(filtered_skills, &base_tool_names)",
+            "create_tools_from_config(&config, Arc::clone(&skill_registry))",
+            "tool_registry.register(SendFileTool)",
+            "log_skill_errors(&skill_load_errors)",
+            "FeishuConfig::from_config(&config)",
+            "FeishuPlatformAdapter::connect(",
+            "ChatbotManager::new(",
+            "spawn_shutdown_watch(shutdown.clone())",
+            "manager.run(shutdown.clone())",
+            "shutdown_watch.abort()",
+            "Duration::from_millis(200)",
+        ];
+        let mut cursor = 0usize;
+        for step in chain {
+            let at = source[cursor..]
+                .find(step)
+                .unwrap_or_else(|| panic!("main.rs 缺了链条里的一环或顺序不对: {step}"));
+            cursor += at + 1;
+        }
+        // 秘密卫生（裁定 6）：RobitConfig 的 derive Debug 会原样吐出 app_secret。
+        for forbidden in ["config:?}", "config:#?", "feishu_config:?", "cfg:?"] {
+            assert!(
+                !source.contains(forbidden),
+                "main.rs 里出现了 {forbidden}，会把 app_secret 打进日志"
+            );
+        }
     }
 }
