@@ -287,14 +287,14 @@
 
 **Interfaces:**
 - Consumes: Task 2 `feishu_ws::Client`、Task 7 `FeishuConfig`、Task 8 `FeishuPlatformAdapter`
-- Produces: `FeishuPlatformAdapter::connect(config: FeishuConfig, shutdown: CancellationToken) -> Result<Arc<Self>>`
+- Produces: `FeishuPlatformAdapter::connect(config: FeishuConfig, working_dir: PathBuf, max_media_bytes: u64, shutdown: CancellationToken) -> Result<Arc<Self>>`（**r13 订正**：Task 8 实测 `FeishuConfig` 不带 `working_dir`，而媒体必须落 `working_dir/media` 否则 `[app.bot.media]` 保留策略扫不到；`max_media_bytes` 真值在 `[app.context]`，与 `ChatbotManager` 同源）
 
 - [ ] **Step 1: 写失败测试**：
   - `reconnect_backoff_grows_then_caps`（照 robit-qq 的同名测试，feishu 侧用于 **`Client::run` 返回非永久错误后的重启**：`Duration` 序列 2s→4s→8s→上限 60s）。
   - `run_loop_returns_on_shutdown`：`CancellationToken::cancel()` 后重启 loop 有限时间内退出（用 `tokio::time::timeout`）。
   - `permanent_refusal_stops_retrying`：`Client::run` 返回 `Error::Rejected{..}` 时不再重连，`recv_event()` 返回 `PlatformEvent::Disconnected`（C1/C3 的凭据错场景）。
 - [ ] **Step 2: 跑测试确认失败**。
-- [ ] **Step 3: 实现 `connect()`**：适配器持有一个 `Arc<InboundBridge>`（Task 8），`Client::run(bridge.as_ref(), async move { cancel.cancelled().await })`；spawn 重启 loop（`while !cancelled { match client.run(&bridge, cancel.clone()).await { Ok(_) => break, Err(e) if e.is_permanent() => {error + 发 Disconnected + break}, Err(_) => sleep(backoff) } }`）→ 启动时 `warn!` 一次"同一 app_id 的多实例只有其一收到事件（长连接为集群模式，C1）"。
+- [ ] **Step 3: 实现 `connect()`**：适配器持有一个 `Arc<InboundBridge>`（Task 8），`Client::run(bridge.as_ref(), async move { cancel.cancelled().await })`；spawn 重启 loop（`while !cancelled { match client.run(&bridge, cancel.clone()).await { Ok(_) => break, Err(e) if e.is_permanent() => {error + 发 Disconnected + break}, Err(_) => sleep(backoff) } }`）→ 启动时 `warn!` 一次"同一 app_id 的多实例只有其一收到事件（长连接为集群模式，C1）"。**两条通道都必须被取走并持续消费**（r13）：`take_pump_receiver()` + `spawn(run_inbound_pump)` —— 忘接泵不会报错，事件会在无界通道里堆到天荒地老、`recv_event()` 永久挂起；`take_state_receiver()` 同理（`on_state` 用 `let _ = send(state)` 且忽略失败，没人取就是第二条无界增长通道），Task 8 的 `take_pump_receiver` 现在带 `#[allow(dead_code)]`，本任务要改成 `.expect("泵通道必须被取走一次")` 并把 `on_event→recv_event` 全链路冒烟搬进 `connect()` 的用例。
 - [ ] **Step 4: 写 `main.rs`**，逐条照 §6.1 的链条（含 `load_all_skills` → `filter_skills_by_config` → `SkillRegistry::new(.., &["read","bash","write","edit"])` → `log_skill_errors` → `SendFileTool` 注册 → `DirectoryLock::acquire(&working_dir, "robit-feishu")` → `init_logging(config.app.as_ref(), "robit_feishu", &working_dir, &[])` → `spawn_shutdown_watch` → `manager.run` → `shutdown_watch.abort()` → `sleep(200ms)`）。文件头注释照 robit-qq 的说明抄一段并改成 feishu 事实。
 - [ ] **Step 5: 验证**：`cargo test -p robit-feishu --lib` 全绿；`cargo run -p robit-feishu -- --help` 打印 `--workdir`/`--global-storage`；无配置时启动报"飞书 Bot 配置未找到"类错误而不是 panic 在连接阶段（`expect` 消息文案明确）。
 - [ ] **Step 6: Commit**：`feat(feishu): 长连接 supervisor、main 接线与单实例告警`
@@ -310,6 +310,11 @@
 - Consumes: Task 5 protocol、Task 6 budget、Task 4 token、`robit_chatbot::throttle::SendLimiter`、`robit_chatbot::outbound::prepare_outbound`、Task 8 的 `OutboundKind`
 - Produces: `PlatformAdapter` 的 `send_message` / `send_message_best_effort` / `edit_message` / `upload_file` / `send_media_message` 实现；`pub struct OutboundState { pub cooling_down: bool, pub cooldown_remaining_ms: u64, pub window_used: usize, pub window_capacity: u32, pub window_len_ms: u64 }`（宿主可读的出站预算快照；**形状与语义对齐 `robit-wechat` 的 `outbound_state()`，但字段自持一份，不跨 crate 引类型**）
 
+- [ ] **Step 0（r13 补，Task 8 评审员的三条强制前置，必须在本任务第一个 commit 里做完）**：
+  1. **`platform.rs` 四分拆（纯搬移、0 行为变更）**：`inbound_map.rs`（现 `platform.rs:89-499` 纯函数映射 + 用例）、`inbound.rs`（桥与 `InboundFrame`，`:495-575`）、`media.rs`（`save_inbound_media`/`sanitize_filename`/`extension_for`/`read_capped`，`:790-936` + `:1014-1064`）、`platform.rs` 留适配器与 trait。搬移时修 `include_str!("platform.rs")` 的源码形状断言路径（现 `:1742`）。理由：Task 8 落地后 `platform.rs` 已 2248 行，本任务还要加 send/edit/两个节流面（约 +400–600 行），先拆后写才不返工。
+  2. **合并三处掩蔽复刻**：`token.rs` 的 `body_preview`/`capped`/`is_secret_key`/`mask_secret_values` 提成 `pub(crate)`，删 `platform.rs:971-1011` 那份复刻，并把 `platform.rs:1014-1023` 的 `read_capped` 一并上移到 `token.rs`（它补的是 Task 4 留的"读 body 前设上限"口子）。Task 8 与 Task 7 各有一份是"两份纪律实现"，本任务若再写第三份就必然漂移。
+  3. **修 `read_capped` 的"分配前上限"**：循环 `while bytes.len() < 512` 在 `extend_from_slice` **之后**才复查，第一个 chunk 多大就吃多少（远端可一次推 64KB+）。改成先 `let take = (CAP - bytes.len()).min(chunk.len())` 再切。并在注释写明"截断可能取不到 `code`，故 401/403 兜底判 token-invalid"。
+- [ ] **Step 0.5（r13 补）**：入站媒体下载命中 `Reject::TokenInvalid`（`platform.rs:820-841`）时**必须调 `self.tokens.invalidate()`**，否则 token 被提前作废后入站媒体会在整个 TTL 里全失败，且日志与"应用没进群"（234004）长得一样无法分辨。补一条用例：第一次下载 401/`99991663` → 断言发生了第二次 token POST。
 - [ ] **Step 1: 写失败测试**（`mod tests` 内，用 wiremock 假飞书；`FeishuPlatformAdapter::for_test(server.uri(), ...)` 私有构造 + `#[cfg(test)]`）：
   - `send_message_creates_card_and_returns_msg_id`：断言路径含 `receive_id_type=chat_id`、body 的 `msg_type=="interactive"`、返回体 `data.message_id` 被塞进 `SendResult`，且 `msg_kind` 记录了该 id 为 Card。
   - `send_message_sets_idempotency_uuid_on_first_send`（Task 5 的 `send_uuid`）。
