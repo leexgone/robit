@@ -1,0 +1,79 @@
+# Vendored: feishu-ws
+
+| 项 | 值 |
+|---|---|
+| 上游仓库 | https://github.com/sycamore792/feishu-ws （**MIT OR Apache-2.0**，是 OR 不是 AND） |
+| 基线 | crates.io `feishu-ws` **0.1.0**（发布 commit `eb1b27933cfcd3053d46abeb24009756437bb89f`，取自包内 `.cargo_vcs_info.json`） |
+| 导入日期 | 2026-12-10 |
+| 许可证副本 | `crates/robit-feishu/vendor-licenses/feishu-ws-LICENSE-MIT`、`crates/robit-feishu/vendor-licenses/feishu-ws-LICENSE-APACHE` |
+| 落地文件 | `mod.rs`（= 上游 `src/lib.rs`）、`client.rs`、`frame.rs`、`error.rs`、`tls.rs`；上游 `tests/fake_feishu.rs` → `crates/robit-feishu/src/fake_feishu.rs`（`#[cfg(test)]` 模块，够得到私有层，故不进 `tests/`） |
+| crate 许可 | `robit-feishu` 的 `license = "Apache-2.0 AND (MIT OR Apache-2.0)"` 即此双重许可 |
+| 设计文档 | `docs/robit-rfc-feishu-bot-design.md` §6.10（vendoring 与 revendor）、§3 C1–C3（长连接官方约束）、§5.2（社区取证） |
+
+## 硬纪律
+
+- **禁止对 `src/feishu_ws/` 跑 `cargo fmt`**（包括 `cargo fmt --all`、`cargo fmt -p robit-feishu`、直接 `rustfmt` 单文件）。
+  **`crates/robit-feishu/src/lib.rs` 里 `pub(crate) mod feishu_ws;` 上面那行 `#[rustfmt::skip]` 是唯一有效的守卫**——rustfmt 会递归护住该 `mod` 指向的所有子模块文件；`src/lib.rs` 的 `#[cfg(test)] mod fake_feishu;` 同样带 `#[rustfmt::skip]`，为的是上游测试代码逐字落地。
+  `.rustfmt.toml` 里的 `exclude` **在 stable 下失效**：本仓库 rustfmt 1.11.0-stable 只报 `Warning: Unknown configuration option \`exclude\`` 然后照常格式化（`exclude` 是 nightly-only 选项），所以那行配置只是给未来 nightly 工具链的备注，不能作为防线，也不要在每个 vendored 文件里另加内层 `#[rustfmt::skip]`。
+  守卫有效性取证（2026-12-10）：单独跑 `rustfmt --edition 2021 --check src/feishu_ws/client.rs` 报 **35 行**差异、`src/fake_feishu.rs` 报 **10 行**差异（两个文件都不是 rustfmt-clean），而 `cargo fmt -p robit-feishu -- --check` exit 0 —— 差值就是 `lib.rs` 那行 `#[rustfmt::skip]` 挡下来的。
+  校验方式：`cargo fmt -p robit-feishu -- --check` 应 exit 0；若某天它开始抱怨 vendored 文件，说明守卫掉了，立刻回退格式化产物而不是接受它。
+- 本目录内**禁止**新增上游没有的功能、抽象或 robit 业务逻辑（设计文档 §2 反目标）：新需求先提上游 PR，合并后经 revendor 同步。
+- 任何改动都必须登记进下面的 delta 清单。`git diff` 里出现清单解释不了的 hunk = 违规，或说明上游变了需要重读本文。
+
+## Delta 清单（相对上游 0.1.0 的全部差异）
+
+1. **文档示例代码块 ```` ```no_run ```` → ```` ```ignore ````**（`mod.rs`，上游 `src/lib.rs:9`）：doctest 在没有名为 `feishu_ws` 的 crate 的上下文里解析不了（`no_run` 仍要**编译**，`ignore` 既不编译也不运行）。纯文档层，不影响代码语义。这条 delta 是**必需的**，不是保险：`cargo test -p robit-feishu --doc` 确实会收到这个 `pub(crate)` 模块里的示例（输出 `src/lib.rs - feishu_ws (line 36) ... ignored`，exit 0）。
+2. **let-chain 展开成嵌套 `if let`**（`client.rs:421-430`，上游 `client.rs:421-422`）：let chains 只在 edition 2024 及以后合法（独立包在 edition 2021 下实测报 `error: let chains are only allowed in Rust 2024 or later`），workspace 现在是 `edition = "2021"`。展开后 guard 顺序与 body 逐字等价（先判 `type == pong`，再取非空 `payload`，再 `serde_json::from_slice::<ClientConfig>` 调参）。上游若迁到 edition 2024，本条删除。
+3. **TLS crypto provider 门控拆除**（`tls.rs:6-10` 与 `tls.rs:31-35`，上游 `src/tls.rs:6-7` / `:28-36`）：
+   - **改了什么**：删掉 `#[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))] compile_error!(...)`；把上游两个 cfg 变体的 `fn provider()` 合并为**无条件**的 `rustls::crypto::aws_lc_rs::default_provider()`（上游的 `ring` 兜底分支删除）。`pub fn config()` 本体**零改动**，`CryptoProvider::get_default()` 仍然优先。
+   - **为什么**：vendored 层是 `robit-feishu` 的一个**模块**而不是 crate，没有自己的 cargo features，上游那两个 `#[cfg(feature = ...)]` 恒为 false → `compile_error!` 直接炸。上游独立包能编译，是因为它有 `[features] default = ["aws-lc-rs"]`；本目录**不镜像** `aws-lc-rs` / `ring` 两个 feature（见下面"信任库说明"）。
+   - **前提**：正确性依赖"合并后的 rustls 确实带 `aws_lc_rs` feature"这一实测结论，见"provider 合并"。失败模式是显式的：`Client::new` 返回 `Error::Tls`（且 `is_permanent() == true`），不会静默降级。
+4. **路径重写 + `mod.rs` 生成**（vendoring 机械变换，**由 `tools/revendor.ps1` 自动完成**）：所有 `.rs` 里 `crate::` → `crate::feishu_ws::`（实际命中 `client.rs` 3 处：`use crate::Error`、`use crate::frame::{...}`、`crate::tls::config()`）；`src/fake_feishu.rs` 里 `feishu_ws::` → `crate::feishu_ws::`（2 个 `use`）；上游 `src/lib.rs` 的模块声明 + 两行 `pub use` 搬进 `mod.rs`，crate 级属性替换为 mod 级 allow 集（`#![allow(dead_code, unused_imports)]`、`#![allow(clippy::all, clippy::pedantic, clippy::missing_errors_doc)]`）与 vendoring 头注释，上游模块文档整块保留（除 delta 1）。
+
+清单外的其余字节（含注释、措辞、测试代码、`unreachable` 分支、`tracing` 文案）与上游逐字一致。
+
+## provider 合并（设计文档 §8-5 收尾实测，2026-12-10）
+
+命令：`cargo tree -p robit-feishu -e features -i reqwest` 与 `-i rustls`。
+
+- **reqwest 侧**：`reqwest v0.13.5` 带 feature `rustls` → `__rustls` + `__rustls-aws-lc-rs` + `__tls`；入口是 workspace 的 reqwest（`robit-ai` / `robit-agent` / `robit-feishu`）与 `async-openai` 的 `rustls` feature。
+- **rustls 侧**：图里只有一个 `rustls v0.23.46`，被启用的 feature 集合是 `std`、`tls12`、`logging`（含 `log`）、`aws-lc-rs`/`aws_lc_rs`；**`rustls feature "ring"` 出现 0 次**。
+- 结论：上游用 `reqwest/rustls-no-provider` 是为了"把 provider 选择留给宿主"；robit 侧 workspace 的 `reqwest` 带 `rustls`（= aws-lc-rs），合并后 rustls 里**只有一个** provider 可用，因此 delta 3 的无条件 `aws_lc_rs` 兜底既可用也不存在歧义（上游注释担心的"两个 provider 并存导致 rustls 无法选择"在本图不成立）。设计文档 §8-5 的"provider 翻倍"担忧同样不成立：`Cargo.lock` 里的 `ring v0.17.14` 依赖方是 `quinn-proto` 与 `rustls-webpki`，不是 rustls 的 provider feature。
+- 副作用（记录，非问题）：`tokio-tungstenite` 的 `rustls-tls-webpki-roots` 带来 `webpki-roots v0.26.11`，与 workspace `webpki-roots = "1"`（`tls.rs` 建根证书库用的那份，v1.0.12）并存 → `cargo tree -p robit-feishu -d` 会列出 webpki-roots 双版本。0.26.11 在 `Cargo.lock` 里的唯一依赖就是 1.0.12（它已退化成再导出的兼容壳），所以增量近似为零；同理树里本就存在 base64 / getrandom / rand / syn / winnow 的双版本。
+- **重测触发条件**：workspace 的 reqwest feature 改动（尤其换成 `rustls-no-provider`）、或 rustls 大版本变动、或新成员只带 `ring` provider 时，必须重跑上面两条命令并重评 delta 3。
+
+## 信任库与依赖登记说明
+
+- vendored 层自建 `RootCertStore`：`webpki_roots::TLS_SERVER_ROOTS`（Mozilla 内置根），经 `tokio_tungstenite::Connector::Rustls(Arc<ClientConfig>)` 显式注入，HTTP 侧则经 `reqwest::ClientBuilder::tls_backend_preconfigured` 复用同一份 `ClientConfig`。这与 robit-qq 的 `rustls-tls-native-roots`（读系统根）**故意不一致**：vendored 层要自包含、跨平台行为一致（设计文档 §6.10）。
+- 上游的 `aws-lc-rs` / `ring` 两个 cargo feature **不镜像**：模块没有自己的 features，provider 由"进程默认 provider 优先 + `aws_lc_rs` 兜底"决定（delta 3）。若合并后的 rustls 里没有 `aws_lc_rs`，`tls.rs` 会**编译失败**（找不到 `rustls::crypto::aws_lc_rs`），是显式错误。
+- 依赖登记（Step 1.5）：根 `Cargo.toml` 新增 `rustls = { version = "0.23", default-features = false, features = ["std","tls12","logging"] }`，并把既有 `tokio-tungstenite` 的 feature 扩成 `["rustls-tls-native-roots","connect","rustls-tls-webpki-roots"]`（**不加** `default-features = false`：cargo 的 feature 合并让全图共用同一份 `tokio-tungstenite`，robit-qq 用 native-roots、vendored 层用 webpki-roots，两套并存）。`crates/robit-feishu/Cargo.toml` 相应引用 `rustls` / `tokio-tungstenite` / `futures-util` / `prost` / `webpki-roots` / `url` / `tokio(net)`。**`reqwest` 那一行不改**：workspace 的 `["json","multipart","rustls"]` 已覆盖上游要的 `json` + rustls 传输，provider 差异见上一节。
+
+## 测试：本地门禁
+
+8 个测试全在树内：`client.rs` 4 个 + `frame.rs` 2 个单测，`src/fake_feishu.rs` 2 个端到端。
+
+- **两个端到端测试是本地门禁**：要 `bind` 127.0.0.1 临时端口并起 wiremock（本仓库有"沙箱禁 bind"的先例，见 `docs/robit-rfc-outbound-error-families-design.md:100`），且 `.github/workflows` 目前只有 `release.yml`——所以设计文档 §10 的"`cargo test --workspace` 全绿"在 CI 里跑不到，只能本地跑。本机的实测结果：bind 未被拒（2026-12-10，Windows 本地）。
+- **已知上游测试竞态（勿改测试逻辑求绿）**：`fake_feishu::receives_acknowledges_pings_and_reconnects` 偶发失败于 `src/fake_feishu.rs:166`（`range end index 5 out of range for slice of length 4`）。根因：`Client::run` 的 `tokio::select!`（`client.rs:197`）默认随机分支轮询顺序，而测试服务端在 `accept_async` 成功后**立刻** `reconnected_tx.send(())`（`fake_feishu.rs:134-135`）触发 shutdown；若该轮 shutdown 分支先被轮询且已 Ready，`run` 直接返回 `Ok(())`，客户端第 5 个状态 `Connected` 就不会被记录。取证：
+  - 本仓库（vendored）空载连跑 8 次：**6 绿 2 失败**；
+  - 上游原包独立工程（`edition = "2021"` + 同一条 let-chain 改动，`tests/fake_feishu.rs` 与上游逐字相同）连跑 12 次：**8 绿 4 失败**，同一断言同一行。
+  → 失败与 vendoring 无关，是上游测试自身的竞态；机器越忙（并行编译/负载）失败率越高。上游修法：服务端 accept 后先等客户端第二个 `Connected`（或在 `run` 的 `select!` 上加 `biased;` 固定优先级）。在此之前，本目录的验收标准是"6 单测必绿 + 2 端到端可绿（偶发失败重跑）"。
+
+## 重新同步（revendor）步骤
+
+目标形态是 `tools/revendor.ps1 -Package feishu-ws`（多包查表 + `use feishu_ws::` 重写规则由 Task 3 落地）。在该脚本改造完成之前，走手工步骤：
+
+```powershell
+# 1) 取上游：crates.io 的 feishu-ws-<新版本>.crate 解包，或 git clone https://github.com/sycamore792/feishu-ws
+# 2) 复制：src/{client,frame,error,tls}.rs → crates/robit-feishu/src/feishu_ws/
+#          tests/fake_feishu.rs          → crates/robit-feishu/src/fake_feishu.rs
+#          LICENSE-MIT / LICENSE-APACHE  → crates/robit-feishu/vendor-licenses/feishu-ws-LICENSE-*
+# 3) 机械变换（delta 4）：crate:: → crate::feishu_ws::；fake_feishu.rs 的 feishu_ws:: → crate::feishu_ws::；
+#    上游 src/lib.rs → mod.rs（vendoring 头 + allow 集 + 上游模块文档 + 模块声明/重导出原样保留）
+# 4) 人工重打 delta 1 / 2 / 3：
+#      - 上游若已迁 edition 2024，delta 2 删除（let-chain 原样保留）
+#      - 上游若改了 tls.rs / provider 选择，重评 delta 3 并重跑"provider 合并"两条 cargo tree
+# 5) git diff —— 每个 hunk 必须能落到本清单某一条
+# 6) cargo test -p robit-feishu --lib        # 8 passed（端到端偶发失败见"测试：本地门禁"）
+#    cargo clippy -p robit-feishu --all-targets
+#    cargo fmt -p robit-feishu -- --check     # 守卫没掉则 exit 0
+```

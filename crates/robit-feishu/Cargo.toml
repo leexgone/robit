@@ -32,8 +32,15 @@ tracing-subscriber.workspace = true
 clap = { workspace = true, features = ["derive"] }
 url.workspace = true
 # vendored long-connection layer (src/feishu_ws/) — deltas in VENDOR.md
+# 依赖集对齐上游 feishu-ws 0.1.0 的 Cargo.toml.orig（prost/reqwest+rustls/rustls/
+# serde/serde_json/thiserror/tokio/tokio-tungstenite/futures-util/tracing/url/
+# webpki-roots）；reqwest 用 workspace 的 ["json","multipart","rustls"]，不改
+# （上游要的是 rustls-no-provider，差异属 provider 合并实测项，见 VENDOR.md）。
 prost.workspace = true
 webpki-roots.workspace = true
+rustls.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 toml.workspace = true

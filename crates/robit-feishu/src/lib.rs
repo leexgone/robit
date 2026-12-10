@@ -18,7 +18,12 @@
 #[rustfmt::skip]
 pub(crate) mod feishu_ws;
 
-/// Upstream end-to-end tests against an in-process fake Feishu server; filled
-/// in together with the vendored sources.
+/// Upstream end-to-end tests against an in-process fake Feishu server (moved in
+/// from `feishu-ws` 0.1.0's `tests/fake_feishu.rs`). Kept as a `#[cfg(test)]`
+/// module rather than `tests/` because they reach into the private vendored layer.
+///
+/// `#[rustfmt::skip]` here too: rustfmt recurses into the module's file, and the
+/// upstream test code is kept verbatim (see `src/feishu_ws/VENDOR.md`).
+#[rustfmt::skip]
 #[cfg(test)]
 mod fake_feishu;
