@@ -202,16 +202,29 @@ try {
         # manual deltas (2, 3 and 5) are re-applied by hand by design, so the replay must
         # differ from the hand product there - while differing from UPSTREAM by nothing
         # but the mechanical rules (that is what proves the rule set is complete).
+        # `regions` pairs, per delta, the span in the HAND file with the span it replaced
+        # in the replay (= upstream + rewrite). They are not guesses: each one is the
+        # `git diff --no-index -U0 <replay> <hand>` hunk measured inside this very gate
+        # (fake_feishu spans also match `git diff -U0 901872d..HEAD`). A pure deletion on
+        # the hand side registers an empty span (@(n, n-1)), which Cut-Lines drops zero
+        # lines for; the two sides are counted independently, so equal kept-lengths is
+        # itself part of what the comparison pins.
         foreach ($f in @(
-                @{ gen = "$sbSrc\feishu_ws\client.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\client.rs"; up = "$($feishuUp.FullName)\src\client.rs"; delta = 'delta 2 (let-chain, manual)'; undo = @('crate::feishu_ws::', 'crate::') },
-                @{ gen = "$sbSrc\feishu_ws\tls.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\tls.rs"; up = "$($feishuUp.FullName)\src\tls.rs"; delta = 'delta 3 (TLS gating, manual)'; undo = @('crate::feishu_ws::', 'crate::') },
+                @{ gen = "$sbSrc\feishu_ws\client.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\client.rs"; up = "$($feishuUp.FullName)\src\client.rs"; delta = 'delta 2 (let-chain, manual)'; undo = @('crate::feishu_ws::', 'crate::');
+                    regions = @(
+                        @{ hand = @(421, 428); replay = @(421, 426) }
+                    ) },
+                @{ gen = "$sbSrc\feishu_ws\tls.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\tls.rs"; up = "$($feishuUp.FullName)\src\tls.rs"; delta = 'delta 3 (TLS gating, manual)'; undo = @('crate::feishu_ws::', 'crate::');
+                    regions = @(
+                        @{ hand = @(6, 10); replay = @(6, 7) },
+                        @{ hand = @(31, 32); replay = @(28, 28) },
+                        @{ hand = @(35, 34); replay = @(32, 36) }
+                    ) },
                 # fake_feishu.rs used to be a pure-rewrite file (it was in the zero-diff
                 # list above); delta 5 made it a manual one. Its rewrite went through the
-                # `feishu_ws::` rule, not the `crate::` one, so the undo differs.
-                # `regions` pairs each delta-5 span in the HAND file with the span it
-                # replaced in the replay (= upstream + rewrite), measured with
-                # `git diff -U0` against 901872d. The three positional state asserts (hand
-                # 204-206) are deliberately NOT inside a region: they must stay verbatim.
+                # `feishu_ws::` rule, not the `crate::` one, so the undo differs. The three
+                # positional state asserts (hand 204-206) are deliberately NOT inside a
+                # region: they must stay verbatim.
                 @{ gen = "$sbSrc\fake_feishu.rs"; hand = "$wsRoot\crates\robit-feishu\src\fake_feishu.rs"; up = "$($feishuUp.FullName)\tests\fake_feishu.rs"; delta = 'delta 5 (e2e shutdown timing, manual)'; undo = @('crate::feishu_ws::', 'feishu_ws::');
                     regions = @(
                         @{ hand = @(139, 149); replay = @(139, 139) },
@@ -222,8 +235,9 @@ try {
             Assert (-not (Compare-Files $f.gen $f.hand).Same) "$name still differs from the hand product ($($f.delta) is not scripted)"
             # undo the rewrite mechanically: whatever is left must be upstream exactly.
             # A stray edit that happens to sit on a rewritten line cannot hide here.
+            # -ceq, not -eq: a case-only difference must not read as faithful.
             $undone = (Get-Content -Raw -LiteralPath $f.gen) -replace [regex]::Escape($f.undo[0]), $f.undo[1]
-            Assert ($undone -eq (Get-Content -Raw -LiteralPath $f.up)) `
+            Assert ($undone -ceq (Get-Content -Raw -LiteralPath $f.up)) `
                 "$name is upstream + nothing but the rewrite rule ($($f.delta) is what a human re-applies)"
             if (-not $f.regions) { continue }
             # The constraint the removed zero-diff line used to carry. The two assertions
@@ -237,13 +251,15 @@ try {
             $base = Cut-Lines $genLines $f.regions 'replay'
             $firstDiff = -1
             for ($i = 0; $i -lt [Math]::Max($kept.Count, $base.Count); $i++) {
-                if ($kept[$i] -ne $base[$i]) { $firstDiff = $i + 1; break }
+                # -cne: case-only edits outside the regions must be caught too.
+                if ($kept[$i] -cne $base[$i]) { $firstDiff = $i + 1; break }
             }
             Assert ($firstDiff -lt 0) `
                 "$name outside its registered delta regions is the replay line-for-line" `
-                $(if ($firstDiff -gt 0) {
-                    "first difference at line $firstDiff`n  hand: $($kept[$firstDiff - 1])`n  replay: $($base[$firstDiff - 1])`n  (hand $($kept.Count) lines vs replay $($base.Count) lines)"
-                } else { "hand $($kept.Count) lines vs replay $($base.Count) lines" })
+                ("hand $($kept.Count) lines vs replay $($base.Count) lines" + $(
+                    if ($firstDiff -gt 0) {
+                        "`n  first difference at line $firstDiff`n  hand:   $($kept[$firstDiff - 1])`n  replay: $($base[$firstDiff - 1])"
+                    }))
         }
 
         $gen = Get-ChildItem $sbSrc -Recurse -Filter '*.rs' | Get-Content -Raw
