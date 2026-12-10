@@ -22,11 +22,15 @@
 //! `code` with its `code`/`msg` attached. The token is never persisted — a
 //! restart re-fetches (design §6.4).
 //!
-//! Error hygiene (§6.4 "绝不把完整 access token 写进日志"): the parse-failure
-//! message quotes only the serde complaint, never the body, and the non-2xx
-//! message quotes only [`body_preview`] — a capped excerpt with every `*token*`
-//! value masked. `expire` is clamped to [`MAX_EXPIRE_SECS`] because it is
-//! server-controlled.
+//! Error hygiene (§6.4 "绝不把完整 access token 写进日志"): every remote string that
+//! reaches an error message passes [`capped`] — the non-2xx body through
+//! [`body_preview`] (secret-ish keys masked at any depth and any letter case,
+//! non-JSON reduced to its length), the `code != 0` msg, and serde's own
+//! complaint. So no body text reaches a message verbatim or unbounded. What that
+//! does *not* claim: a server that deliberately mirrors the token into a
+//! wrong-typed field could still surface up to `PREVIEW_CAP` bytes of it via
+//! serde's `invalid type:` wording. `expire` is clamped to [`MAX_EXPIRE_SECS`]
+//! because it is server-controlled.
 //!
 //! Time comes from [`tokio::time::Instant`] rather than `SystemTime` so the
 //! refresh window is testable with `start_paused` / `tokio::time::advance`
@@ -70,43 +74,55 @@ fn cache_lifetime(expire: u64) -> Duration {
     Duration::from_secs(expire.saturating_sub(lead))
 }
 
-/// Body excerpt that is safe to put into an error message: every `*token*` value
-/// in a JSON body becomes `***`, a body that is not JSON is replaced by its
-/// length, and the result is capped at [`PREVIEW_CAP`] bytes (a cut-off preview
-/// ends in `…`). Design §6.4 forbids a full access token in a log line, and
-/// these strings reach logs — and, through the agent, user-visible replies. The
-/// cap also stops a remote body from lengthening the message at will.
+/// Body excerpt that is safe to put into an error message: values under secret-ish
+/// keys (see [`is_secret_key`]) become `***`, a body that is not JSON is replaced
+/// by its length, and the result is capped at [`PREVIEW_CAP`] bytes (a cut-off
+/// preview ends in `…`). Design §6.4 forbids a full access token in a log line,
+/// and these strings reach logs — and, through the agent, user-visible replies.
 fn body_preview(body: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(body) else {
         return format!("<non-JSON body, {} bytes>", body.len());
     };
-    mask_token_values(&mut value);
-    let mut preview = String::with_capacity(PREVIEW_CAP + 3);
-    for ch in value.to_string().chars() {
-        if preview.len() + ch.len_utf8() > PREVIEW_CAP {
-            preview.push('…');
-            break;
-        }
-        preview.push(ch);
-    }
-    preview
+    mask_secret_values(&mut value);
+    capped(&value.to_string())
 }
 
-/// Recursively replace the value of any key whose name contains `token` — covers
-/// `tenant_access_token` today and `access_token` once the v3 endpoint lands.
-fn mask_token_values(value: &mut serde_json::Value) {
+/// Cut `text` to [`PREVIEW_CAP`] bytes on a `char` boundary, marking the cut.
+fn capped(text: &str) -> String {
+    let mut out = String::with_capacity(PREVIEW_CAP + 3);
+    for ch in text.chars() {
+        if out.len() + ch.len_utf8() > PREVIEW_CAP {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Key names whose value must always be masked before it can reach an error
+/// message. Case-insensitive because the payload may pass through a gateway that
+/// renames fields, and it covers the v3 endpoint's `access_token` / `token_type`
+/// in advance.
+fn is_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.contains("token") || key.contains("secret") || key.contains("ticket")
+}
+
+/// Recursively replace the value under any [`is_secret_key`] key, at any depth.
+fn mask_secret_values(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             for (key, entry) in map.iter_mut() {
-                mask_token_values(entry);
-                if key.contains("token") {
+                mask_secret_values(entry);
+                if is_secret_key(key) {
                     *entry = serde_json::Value::String("***".into());
                 }
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                mask_token_values(item);
+                mask_secret_values(item);
             }
         }
         _ => {}
@@ -171,8 +187,10 @@ impl TokenCache {
     ///   immediately and the next call hits the endpoint again. Single flight
     ///   covers the *success* path only: if the fetch fails while N callers wait,
     ///   they each retry in turn — so burst protection is the caller's job.
-    /// - **A token is never logged or embedded in an error string** (§6.4); error
-    ///   messages carry at most a scrubbed, capped body excerpt.
+    /// - **On the documented shapes, no secret reaches a log line or an error
+    ///   string** (§6.4): the fetched token value is never interpolated, and
+    ///   remote text (body excerpt, `msg`, serde complaint) is masked + capped.
+    ///   The module docs state the exact residual.
     /// - `invalidate()` landing **while a fetch is in flight** still returns the
     ///   minted token to that in-flight caller (it is fresh, and the next call
     ///   re-fetches because the entry kept the older epoch). Retrying on the
@@ -228,18 +246,26 @@ impl TokenCache {
 
         // The serde message names the missing/mismatched field, which is the whole
         // diagnosis; the body is deliberately NOT included — a wrong-shaped body
-        // still carries a live token (C-1).
+        // still carries a live token (C-1). Capped because serde echoes the
+        // offending scalar verbatim in `invalid type:` complaints.
         let parsed: TokenResponse = serde_json::from_str(&body).map_err(|e| {
             AgentError::InternalError(format!(
-                "feishu tenant_access_token response is not the documented flat shape ({e})"
+                "feishu tenant_access_token response is not the documented flat shape ({})",
+                capped(&e.to_string())
             ))
         })?;
         // No error-code family here (Task 5 owns that): a rejection carries the
-        // platform's own code and msg so the caller can log/classify it.
+        // platform's own code and msg so the caller can log/classify it. `msg` is
+        // remote text, so it goes through the same cap and never renders empty.
         if parsed.code != 0 {
+            let msg = if parsed.msg.is_empty() {
+                "<none>".to_string()
+            } else {
+                capped(&parsed.msg)
+            };
             return Err(AgentError::InternalError(format!(
-                "feishu tenant_access_token rejected: code={} msg={}",
-                parsed.code, parsed.msg
+                "feishu tenant_access_token rejected: code={} msg={msg}",
+                parsed.code
             )));
         }
         // `code: 0` with an empty token must not be cached: the caller would send
@@ -253,9 +279,12 @@ impl TokenCache {
         }
 
         let lifetime = cache_lifetime(parsed.expire);
+        // Log the clamped expire: a bogus value would otherwise read as if the
+        // cache contradicted the platform (`expire=18446744073709551615s, cached
+        // for 6900s`). Never log the token itself (§6.4).
         debug!(
             "feishu tenant_access_token refreshed (expire={}s, cached for {}s)",
-            parsed.expire,
+            parsed.expire.min(MAX_EXPIRE_SECS),
             lifetime.as_secs()
         );
         Ok(Cached {
@@ -503,7 +532,10 @@ mod tests {
             assert_eq!(cache.bearer().await.unwrap(), "t-1", "expire={expire}");
             // Step right up to the boundary in milliseconds: a coarse "lifetime - 1s"
             // step would make the short rows assert the same thing twice.
-            tokio::time::advance(Duration::from_secs(lifetime) - Duration::from_millis(1)).await;
+            tokio::time::advance(
+                Duration::from_secs(lifetime).saturating_sub(Duration::from_millis(1)),
+            )
+            .await;
             assert_eq!(
                 cache.bearer().await.unwrap(),
                 "t-1",
@@ -597,7 +629,7 @@ mod tests {
             msg.len() < 300,
             "error string grew to {} bytes: {}",
             msg.len(),
-            &msg[..msg.len().min(80)]
+            msg.chars().take(80).collect::<String>()
         );
         assert!(msg.contains('…'), "truncation must be visible: {msg}");
     }
@@ -683,6 +715,8 @@ mod tests {
             "expected the code!=0 branch: {msg}"
         );
         assert!(msg.contains("10003"), "code must be attached: {msg}");
+        // An absent msg renders as a marker, never as a dangling `msg=`.
+        assert!(msg.contains("msg=<none>"), "empty msg: {msg}");
     }
 
     /// M9: `domain` may be configured with a trailing slash.
@@ -721,5 +755,57 @@ mod tests {
         assert_eq!(inflight.await.unwrap().unwrap(), "t-1");
         assert_eq!(cache.bearer().await.unwrap(), "t-2");
         assert_eq!(hits(&server).await, 2);
+    }
+
+    /// Fix round 2 / item 1: Feishu's field naming is not guaranteed, and a
+    /// case-sensitive match lets `AccessToken` / `App_Secret` / `app_ticket` walk
+    /// straight out of the mask and into a log line.
+    #[tokio::test(start_paused = true)]
+    async fn error_preview_masks_keys_regardless_of_case() {
+        let server = fixed_server(
+            400,
+            serde_json::json!({
+                "code": 99991663,
+                "AccessToken": "t-x",
+                "App_Secret": "s-x",
+                "app_ticket": "tk-x",
+            }),
+        )
+        .await;
+        let cache = cache_for(&server);
+
+        let msg = cache.bearer().await.unwrap_err().to_string();
+
+        for secret in ["t-x", "s-x", "tk-x"] {
+            assert!(
+                !msg.contains(secret),
+                "{secret} survived the mask (case-insensitive?): {msg}"
+            );
+        }
+        assert!(msg.contains("99991663"), "diagnosis must survive: {msg}");
+    }
+
+    /// Fix round 2 / item 2: the `code != 0` branch has to obey the same bound as
+    /// the body preview — `msg` is remote text.
+    #[tokio::test(start_paused = true)]
+    async fn rejection_msg_is_capped() {
+        let server = fixed_server(
+            200,
+            serde_json::json!({
+                "code": 99991400, "msg": "m".repeat(10_000),
+                "tenant_access_token": "", "expire": 0
+            }),
+        )
+        .await;
+        let cache = cache_for(&server);
+
+        let msg = cache.bearer().await.unwrap_err().to_string();
+
+        assert!(
+            msg.len() < 300,
+            "10 KB of remote msg grew the error to {} bytes",
+            msg.len()
+        );
+        assert!(msg.contains('…'), "truncation must be visible: {msg}");
     }
 }
