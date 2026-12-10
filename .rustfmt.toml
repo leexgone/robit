@@ -1,2 +1,2 @@
 # Vendored third-party code is kept byte-faithful to upstream; never reformat it.
-exclude = ["crates/robit-wechat/src/weixin_agent"]
+exclude = ["crates/robit-wechat/src/weixin_agent", "crates/robit-feishu/src/feishu_ws"]

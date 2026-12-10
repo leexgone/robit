@@ -1,0 +1,19 @@
+//! robit-feishu: Feishu/Lark Bot platform frontend for the Robit agent.
+//!
+//! Implements [`robit_chatbot::PlatformAdapter`] for the Feishu/Lark open
+//! platform (WebSocket long connection for inbound events + HTTP `im/v1` for
+//! outbound messages) and ships the `robit-feishu` binary.
+//!
+//! Skeleton only for now: `protocol` / `token` / `dedup` / `platform` /
+//! `config` (and the `FeishuConfig` / `FeishuPlatformAdapter` re-exports) land
+//! with later tasks — design: docs/robit-rfc-feishu-bot-design.md.
+
+/// Vendored Feishu long-connection SDK (MIT OR Apache-2.0) — deltas & discipline
+/// in `src/feishu_ws/VENDOR.md`. Do not extend; upstream improvements land there
+/// first (design: docs/robit-rfc-feishu-bot-design.md §6.10).
+pub(crate) mod feishu_ws;
+
+/// Upstream end-to-end tests against an in-process fake Feishu server; filled
+/// in together with the vendored sources.
+#[cfg(test)]
+mod fake_feishu;

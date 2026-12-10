@@ -7,6 +7,7 @@ members = [
     "crates/robit-chatbot",
     "crates/robit-qq",
     "crates/robit-wechat",
+    "crates/robit-feishu",
     "crates/robit-web",
 ]
 resolver = "2"
@@ -40,6 +41,12 @@ futures-util = "0.3"
 tokio-util = "0.7"
 # WebSocket（robit-qq 使用）
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+# 飞书长连接 vendored 层（crates/robit-feishu/src/feishu_ws/，见其 VENDOR.md）：
+# prost 解事件帧里的 protobuf；webpki-roots 自带信任库，与 robit-qq 的
+# rustls-tls-native-roots 故意不一致，为的是 vendored 层自包含
+# （设计 docs/robit-rfc-feishu-bot-design.md §6.10）
+prost = "0.14"
+webpki-roots = "1"
 # weixin-agent 协议层依赖（vendored 于 crates/robit-wechat/src/weixin_agent/，
 # 见其 VENDOR.md；上游 ≥0.4 发版回退 registry 依赖时把 weixin-agent = "0.4"
 # 加回本清单，随 vendored 目录移除一并处理）
