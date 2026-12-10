@@ -206,9 +206,10 @@ try {
         # in the replay (= upstream + rewrite). They are not guesses: each one is the
         # `git diff --no-index -U0 <replay> <hand>` hunk measured inside this very gate
         # (fake_feishu spans also match `git diff -U0 901872d..HEAD`). A pure deletion on
-        # the hand side registers an empty span (@(n, n-1)), which Cut-Lines drops zero
-        # lines for; the two sides are counted independently, so equal kept-lengths is
-        # itself part of what the comparison pins.
+        # the hand side registers an empty span (@(n, n-1)); Cut-Lines' loop then runs
+        # zero times because Max(1, n) > Min(Count, n-1), so deleted lines never leak into
+        # the kept side. The kept line COUNT is its own assertion (see below), so the two
+        # sides being counted independently is pinned explicitly, not implicitly.
         foreach ($f in @(
                 @{ gen = "$sbSrc\feishu_ws\client.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\client.rs"; up = "$($feishuUp.FullName)\src\client.rs"; delta = 'delta 2 (let-chain, manual)'; undo = @('crate::feishu_ws::', 'crate::');
                     regions = @(
@@ -249,8 +250,15 @@ try {
             $genLines = @(Get-Content -LiteralPath $f.gen)
             $kept = Cut-Lines $handLines $f.regions 'hand'
             $base = Cut-Lines $genLines $f.regions 'replay'
+            # Line count first, as its own assertion: a length mismatch is a different
+            # failure from a content mismatch and deserves its own message (and it stops
+            # the comparison from relying on how -cne treats an out-of-range $null).
+            $sameLength = $kept.Count -eq $base.Count
+            Assert $sameLength "$name keeps the same line count outside its delta regions" `
+                "hand $($kept.Count) lines vs replay $($base.Count) lines"
+            if (-not $sameLength) { continue }
             $firstDiff = -1
-            for ($i = 0; $i -lt [Math]::Max($kept.Count, $base.Count); $i++) {
+            for ($i = 0; $i -lt $kept.Count; $i++) {
                 # -cne: case-only edits outside the regions must be caught too.
                 if ($kept[$i] -cne $base[$i]) { $firstDiff = $i + 1; break }
             }

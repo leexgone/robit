@@ -18,13 +18,13 @@
   守卫有效性取证（2026-12-10）：单独跑 `rustfmt --edition 2021 --check src/feishu_ws/client.rs` 报 **35 行**差异、`src/fake_feishu.rs` 报 **10 行**差异（两个文件都不是 rustfmt-clean），而 `cargo fmt -p robit-feishu -- --check` exit 0 —— 差值就是 `lib.rs` 那行 `#[rustfmt::skip]` 挡下来的。
   校验方式：`cargo fmt -p robit-feishu -- --check` 应 exit 0；若某天它开始抱怨 vendored 文件，说明守卫掉了，立刻回退格式化产物而不是接受它。
 - 本目录内**禁止**新增上游没有的功能、抽象或 robit 业务逻辑（设计文档 §2 反目标）：新需求先提上游 PR，合并后经 revendor 同步。
-- 任何改动都必须登记进下面的 delta 清单。`git diff` 里出现清单解释不了的 hunk = 违规，或说明上游变了需要重读本文。**这条纪律现在有机器背书的范围**：`tools/tests/revendor-package-table.ps1` 的 `Cut-Lines` 断言对 `client.rs` / `tls.rs` / `fake_feishu.rs` 三个带人工 delta 的文件逐一校验"登记区域之外，手产物必须与重放产物逐行相同"，区域见各条 delta 说明。
+- 任何改动都必须登记进下面的 delta 清单。`git diff` 里出现清单解释不了的 hunk = 违规，或说明上游变了需要重读本文。**这条纪律现在有机器背书的范围**：`tools/tests/revendor-package-table.ps1` 的 `Cut-Lines` 断言对 `client.rs` / `tls.rs` / `fake_feishu.rs` 三个带人工 delta 的文件逐一校验"登记区域之外，手产物必须与重放产物逐行相同"（剥离后两侧**行数相等**也是一条独立断言），区域见各条 delta 说明。记法 `(n, n-1)` 表示手产物侧的**空跨度** = 该段是删行：`Cut-Lines` 里 `Max(1, n) > Min(Count, n-1)`，for 循环零次迭代，被删的上游行不会误算进保留侧。
 
 ## Delta 清单（相对上游 0.1.0 的全部差异）
 
 1. **文档示例代码块 ```` ```no_run ```` → ```` ```ignore ````**（`mod.rs`，上游 `src/lib.rs:9`）：doctest 在没有名为 `feishu_ws` 的 crate 的上下文里解析不了（`no_run` 仍要**编译**，`ignore` 既不编译也不运行）。纯文档层，不影响代码语义。这条 delta 是**必需的**，不是保险：`cargo test -p robit-feishu --doc` 确实会收到这个 `pub(crate)` 模块里的示例（输出 `src/lib.rs - feishu_ws (line 36) ... ignored`，exit 0）。**已脚本化**：`tools/revendor.ps1` 的 `feishu-ws` 行第三条重写规则自动做这个替换，无需人工重打。
-2. **let-chain 展开成嵌套 `if let`**（`client.rs:421-430`，上游 `client.rs:421-422`）：let chains 只在 edition 2024 及以后合法（独立包在 edition 2021 下实测报 `error: let chains are only allowed in Rust 2024 or later`），workspace 现在是 `edition = "2021"`。展开后 guard 顺序与 body 逐字等价（先判 `type == pong`，再取非空 `payload`，再 `serde_json::from_slice::<ClientConfig>` 调参）。上游若迁到 edition 2024，本条删除。
-3. **TLS crypto provider 门控拆除**（`tls.rs:6-10` 与 `tls.rs:31-35`，上游 `src/tls.rs:6-7` / `:28-36`）：
+2. **let-chain 展开成嵌套 `if let`**（门禁登记的跨度：**hand `421-428` ↔ 上游 `421-426`**，即 pong 分支的 let-chain guard 展开成嵌套 `if let` 外加 2 行 delta 注释；数字由 `git diff --no-index -U0 <重放产物> <手产物>` 量得，改这段必须同步改 `tools/tests/revendor-package-table.ps1` 的 `regions`）：let chains 只在 edition 2024 及以后合法（独立包在 edition 2021 下实测报 `error: let chains are only allowed in Rust 2024 or later`），workspace 现在是 `edition = "2021"`。展开后 guard 顺序与 body 逐字等价（先判 `type == pong`，再取非空 `payload`，再 `serde_json::from_slice::<ClientConfig>` 调参）。上游若迁到 edition 2024，本条删除。
+3. **TLS crypto provider 门控拆除**（门禁登记的跨度三段：**hand `6-10` ↔ 上游 `6-7`**（删 `compile_error!` 门控，换成注释）、**hand `31-32` ↔ 上游 `28`**（`provider()` 改成无条件 `aws_lc_rs`）、**hand `35-34`（空跨度 = 纯删行）↔ 上游 `32-36`**（合并掉 `ring` 兜底分支）；数字同样由 `git diff --no-index -U0` 量得）：
    - **改了什么**：删掉 `#[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))] compile_error!(...)`；把上游两个 cfg 变体的 `fn provider()` 合并为**无条件**的 `rustls::crypto::aws_lc_rs::default_provider()`（上游的 `ring` 兜底分支删除）。`pub fn config()` 本体**零改动**，`CryptoProvider::get_default()` 仍然优先。
    - **为什么**：vendored 层是 `robit-feishu` 的一个**模块**而不是 crate，没有自己的 cargo features，上游那两个 `#[cfg(feature = ...)]` 恒为 false → `compile_error!` 直接炸。上游独立包能编译，是因为它有 `[features] default = ["aws-lc-rs"]`；本目录**不镜像** `aws-lc-rs` / `ring` 两个 feature（见下面"信任库说明"）。
    - **前提**：正确性依赖"合并后的 rustls 确实带 `aws_lc_rs` feature"这一实测结论，见"provider 合并"。失败模式是显式的：`Client::new` 返回 `Error::Tls`（且 `is_permanent() == true`），不会静默降级。
@@ -41,7 +41,7 @@
    - **为什么**：见下面"测试：本地门禁"里的竞态取证——`Client::run` 的 `select!` 分支轮询顺序随机（`client.rs:197`），而测试把"服务端 accept 成功"当作"客户端已重连完成"的代理信号，于是第 5 个状态有时根本没被记录，`states[3..5]` 就在约一半的运行里 panic（`range end index 5 out of range for slice of length 4`）。这条 delta 只动**测试自己的收尾时机**，不动被测代码、不动断言语义。
    - **为什么不算"新增上游没有的功能"**（硬纪律第 20 行）：它不是协议层能力，是把上游测试里一个已被自己文档承认的竞态消掉；登记在此而非静默修改，正是该纪律要求的做法。
    - **闸门同步（必做，否则 Task 3 的门禁会红）**：本 delta 让 `fake_feishu.rs` 从"纯重写文件"变成"人工 delta 文件"，`tools/tests/revendor-package-table.ps1` 已把它从前面的"零差异"清单挪进下面的"人工 delta"循环，回退比对的规则按本包第二条重写写成 `crate::feishu_ws::` → `feishu_ws::`（client.rs / tls.rs 用的是 `crate::feishu_ws::` → `crate::`）。三条断言各自约束的对象要分清：`gen != hand` 近乎恒真、`undo(gen) == upstream` **只约束重放产物**（对 `hand` 零约束，这是 re-review N-1 抓出的窟窿），所以补了第三条 `Cut-Lines` 比对——两侧各剔掉登记区域后逐行相等，即**手产物与重放产物都只偏离"上游 + 机械重写 + delta 5 登记区域"**。登记区域取自 `git diff -U0` 对 `901872d` 的实测：hand 侧 139-149 / 155-183 / 197-203 ↔ 重放侧 139 / 145-146 / 160-163；三条位置状态断言（hand 204-206）刻意落在区域之外。牙齿取证（两次变异都被第三条抓出，均已还原）：调换 `assert_eq!(states[..2], …)` 元素顺序 → `FAIL … first difference at line 157`；把另一个端到端用例的 `.expect(1)` 改成 `.expect(2)` → `FAIL … line 171`；还原后 `pwsh -NoProfile -File tools/tests/revendor-package-table.ps1` → **all assertions passed (0 skipped)**。同一断言在 fix round 3 已铺到 `client.rs`（区域 hand 421-428 ↔ replay 421-426）与 `tls.rs`（hand 6-10 / 31-32 / 35-34 ↔ replay 6-7 / 28 / 32-36，第三段 hand 侧为**空跨度**，因为 delta 3 是删行），两者的区域同样取自门禁内部的 `git diff --no-index -U0 <replay> <hand>`；牙齿取证用**只改大小写**的注释变异（`The`→`the`、`crypto`→`Crypto`），两条都被抓出（`first difference at line 18 / 8`）—— 这同时证明比对用的是 `-cne` / `-ceq`（大小写敏感），不是 PowerShell 默认的不敏感比较。
-   - **残留窗口依赖（别把它读成纯确定性）**：delta 5 把随机性从"哪条 `select!` 分支先跑"移到"第二个 `Connected` 是否落在上游 fake 服务端的持连窗口内"——`tests/fake_feishu.rs:136`（上游行，不动）accept 后 `sleep(5)` 就结束任务、socket 随之 drop。若客户端这 5 s 内没完成握手，shutdown future 只能等自己的 10 s 兜底（小于外层 20 s 超时）后 break，再由 `assert!(states.len() >= 5, …)` 带完整状态序列失败。也就是说失败形态从"约一半运行随机越界 panic"变成"极端负载才可能、且带诊断"。修后运行次数（唯一登记处，别在别处重复数字）：单跑该 e2e **12/12 绿**；全量 `cargo test -p robit-feishu --lib` fix round 1 **9 次全绿**、round 2 **7 次全绿**、round 3 **4 次全绿**（3 连跑 + 提交前 1 次），合计 **20 次运行、失败 0**（逐次输出贴在各轮报告里）。
+   - **残留窗口依赖（别把它读成纯确定性）**：delta 5 把随机性从"哪条 `select!` 分支先跑"移到"第二个 `Connected` 是否落在上游 fake 服务端的持连窗口内"——`tests/fake_feishu.rs:136`（上游行，不动）accept 后 `sleep(5)` 就结束任务、socket 随之 drop。若客户端这 5 s 内没完成握手，shutdown future 只能等自己的 10 s 兜底（小于外层 20 s 超时）后 break，再由 `assert!(states.len() >= 5, …)` 带完整状态序列失败。也就是说失败形态从"约一半运行随机越界 panic"变成"极端负载才可能、且带诊断"。**取证口径（自 fix round 4 起不再做累计）**：本文件只登记可逐条点数的**单次**实测——单跑该 e2e 12 连跑 `round4 e2e isolated x12: ok=12 failed=0`；全量 `cargo test -p robit-feishu --lib` 提交前一次 `running 51 tests` → `test result: ok. 51 passed; 0 failed`（两个端到端用例都在其中）。两条输出都在 `task-5-report.md` 的 Fix round 4 一节。**"共 N 次运行"这类累计数字一律不用**：它会把只有叙述、没有逐次输出的运行也计进去——本次 20 与可点数 12 的差额正是这么来的。
    - **上游同一竞态**：上游 `ci.yml:19` 的 `cargo test` 跑的就是这份测试，负载越高越容易撞；修法建议同上（accept 后等第二个 `Connected`，或给 `run` 的 `select!` 加 `biased;`）。**已建议向上游提 issue**（见下节），本仓库先以 delta 形式落地，revendor 时人工重打。
 
 清单外的其余字节（含注释、措辞、`client.rs` / `frame.rs` 的测试代码、`unreachable` 分支、`tracing` 文案）与上游逐字一致；`src/fake_feishu.rs` 的端到端测试除 delta 5 登记的三段之外逐字一致。其中"**登记区域之外与重放产物逐行相同**"这一点由 `tools/tests/revendor-package-table.ps1` 的 `Cut-Lines` 断言机器校验（不靠人自觉，比较大小写敏感）；注意它是**行级**而非字节级——`Get-Content` 逐行比对，行尾 EOL 差异不在其可见范围内（字节级由"零差异"清单里 `Get-FileHash` 那条负责）。
@@ -73,7 +73,7 @@
   - 本仓库（vendored）空载连跑 8 次：**6 绿 2 失败**；
   - 上游原包独立工程（`edition = "2021"` + 同一条 let-chain 改动，`tests/fake_feishu.rs` 与上游逐字相同）连跑 12 次：**8 绿 4 失败**，同一断言同一行。
   - Task 5 复核期再测（delta 5 之前）：全量 `cargo test -p robit-feishu --lib` 连跑 10 次 **5 绿 5 失败**、单跑该用例 **3 次里 2 次失败**，panic 位置与消息完全相同；同一份改动加进来前后各测一轮，比例同量级 → 与该任务新增的纯函数模块无关，是调度敏感。
-  → 失败与 vendoring 无关，是上游测试自身的竞态；机器越忙（并行编译/负载）失败率越高。上游修法：服务端 accept 后先等客户端第二个 `Connected`（或在 `run` 的 `select!` 上加 `biased;` 固定优先级）。**处置（delta 5）**：把"accept 成功"这个代理信号换成"客户端真的记录了第二个 `Connected`"，三条位置断言一字未放松。修后运行次数见上面 delta 5 的"残留窗口依赖"子条（唯一登记处），失败集合始终为空。本目录的验收标准自 delta 5 起为 **8/8 必过**——注意"已确定性化"指的是消除了 `select!` 分支随机性，**残留的 5 s 持连窗口依赖见 delta 5 子条**，不是"任何负载下都必然绿"。
+  → 失败与 vendoring 无关，是上游测试自身的竞态；机器越忙（并行编译/负载）失败率越高。上游修法：服务端 accept 后先等客户端第二个 `Connected`（或在 `run` 的 `select!` 上加 `biased;` 固定优先级）。**处置（delta 5）**：把"accept 成功"这个代理信号换成"客户端真的记录了第二个 `Connected`"，三条位置断言一字未放松。修后的一次实测见上面 delta 5 的"残留窗口依赖"子条。本目录的验收标准自 delta 5 起为 **8/8 必过**——注意"已确定性化"指的是消除了 `select!` 分支随机性，**残留的 5 s 持连窗口依赖见 delta 5 子条**，不是"任何负载下都必然绿"。
 - **协议层语义没问题，别把它读成缺陷**：`Client::run` 的契约是"跑到 `shutdown` 完成为止"，shutdown 一到就返回 `Ok(())`，此时丢掉一个尚未落地的尾部 `Connected` 是**合法行为**；错的是测试用"accept 成功"当作"客户端已重连完成"的代理信号。
 - **建议向上游提 issue**（其 `ci.yml:19` 的 `cargo test` 自己就会撞到同一竞态，只是概率随机器负载浮动，上游那边暂时是绿的）。本任务**只登记、不联网提交**；真要提时把上面的复现比例与两处行号（`tests/fake_feishu.rs:134-135` 与 `src/client.rs` 的 `select!`）附上即可。
 
@@ -96,7 +96,7 @@
 # 5) 更新本文件的 baseline / 日期行（其余内容不用重写），并把 tools/revendor.ps1 里
 #    feishu-ws 行的 version 改成新发布号（它会写进 mod.rs 头注释）
 # 6) git diff —— 每个 hunk 必须能落到本清单某一条（含 delta 4 记录的那处头注释措辞差）
-# 7) cargo test -p robit-feishu --lib        # 全量 51 passed（vendored 8 个都在其中；delta 5 之后 e2e 已确定性化）
+# 7) cargo test -p robit-feishu --lib        # 全量 51 passed（vendored 8 个都在其中；delta 5 消除了 select! 分支随机性，残留 5s 持连窗口见 delta 5 子条）
 #    cargo clippy -p robit-feishu --all-targets
 #    cargo fmt -p robit-feishu -- --check     # 守卫没掉则 exit 0
 # 断言（含"脚本重放产物 vs 本目录现状"的逐文件比对）：pwsh -File tools/tests/revendor-package-table.ps1
