@@ -189,6 +189,16 @@ $docBackup = Join-Path ([IO.Path]::GetTempPath()) ("revendor-VENDOR-{0}.md" -f [
 
 function Convert-ToNative([string]$Rel) { $Rel -replace '/', [IO.Path]::DirectorySeparatorChar }
 
+# Is this path the mod.rs we generate? The provider hands back its own spelling
+# (a drive-root cwd yields E:/...), so compare case-insensitively with normalized
+# separators: a silent mismatch would run the rewrite pass over the generated mod.rs
+# and still print a self-consistent file count.
+function Test-GeneratedModRsPath([string]$Path) {
+    $a = ($Path -replace '/', [IO.Path]::DirectorySeparatorChar)
+    $b = ($modRsPath -replace '/', [IO.Path]::DirectorySeparatorChar)
+    return $a -ieq $b
+}
+
 # Upstream file list under src/, except the crate root (mirrored to mod.rs in step 3).
 function Get-UpstreamSrcFiles {
     if ($isGit -and $DryRun) {
@@ -259,11 +269,7 @@ try {
             New-Item -ItemType Directory -Force -Path (Split-Path $c.to) | Out-Null
             Copy-Item -LiteralPath (Join-Path $Repo (Convert-ToNative $c.up)) -Destination $c.to -Force
         }
-        if ($hasDoc) {
-            New-Item -ItemType Directory -Force -Path $dst | Out-Null
-            Copy-Item -LiteralPath $docBackup -Destination $vendoredDoc -Force
-            Write-Host '    VENDOR.md preserved'
-        } else {
+        if (-not $hasDoc) {
             Write-Host "    no VENDOR.md yet: write one before committing (see $($pkg.name) runbook)"
         }
     }
@@ -310,7 +316,7 @@ try {
         Write-Host "[4] rewrite $($srcRels.Count + @($pkg.extra).Count) files (generated mod.rs excluded): $rules"
     } else {
         $files = @(Get-ChildItem $dst -Recurse -Filter '*.rs' |
-            Where-Object { $_.FullName -ne $modRsPath }) +
+            Where-Object { -not (Test-GeneratedModRsPath $_.FullName) }) +
             @($pkg.extra | ForEach-Object { Get-Item -LiteralPath (Join-Path $wsRoot $_.to) })
         $n = 0
         foreach ($f in $files) {
@@ -334,9 +340,17 @@ try {
         }
     }
 } finally {
-    # restore the clone's original checkout state, and the parked VENDOR.md's temp copy
+    # restore the clone's original checkout state
     if ($isGit -and -not $DryRun) { git -C $Repo checkout --quiet $head 2>$null }
-    if (Test-Path -LiteralPath $docBackup) { Remove-Item -LiteralPath $docBackup -Force }
+    # VENDOR.md goes back here, not in the try body: if the rebuild threw after the
+    # wipe (a locked path, a missing extra) the backup in $env:TEMP is the only copy
+    # left, and deleting it before the restore is exactly the loss C1 is about.
+    if (Test-Path -LiteralPath $docBackup) {
+        New-Item -ItemType Directory -Force -Path $dst | Out-Null
+        Copy-Item -LiteralPath $docBackup -Destination $vendoredDoc -Force
+        Remove-Item -LiteralPath $docBackup -Force
+        Write-Host '    VENDOR.md preserved'
+    }
 }
 
 # 6) reminder: update VENDOR.md's baseline row + delta list if the rev changed

@@ -192,15 +192,51 @@ try {
                 @{ gen = "$sbSrc\feishu_ws\tls.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\tls.rs"; up = "$($feishuUp.FullName)\src\tls.rs"; delta = 'delta 3 (TLS gating, manual)' })) {
             $name = [IO.Path]::GetFileName($f.gen)
             Assert (-not (Compare-Files $f.gen $f.hand).Same) "$name still differs from the hand product ($($f.delta) is not scripted)"
-            $du = Compare-Files $f.gen $f.up
-            $left = @($du.Text -split "`n" | Where-Object { $_ -match '^[-+]' -and $_ -notmatch '^(---|\+\+\+)' -and $_ -notmatch 'crate::' })
-            Assert ($left.Count -eq 0) "$name vs upstream: only the mechanical crate:: rewrite ($($f.delta) is what a human re-applies)"
+            # undo the rewrite mechanically: whatever is left must be upstream exactly.
+            # A stray edit that happens to sit on a crate:: line cannot hide here.
+            $undone = (Get-Content -Raw -LiteralPath $f.gen) -replace 'crate::feishu_ws::', 'crate::'
+            Assert ($undone -eq (Get-Content -Raw -LiteralPath $f.up)) `
+                "$name is upstream + nothing but the crate:: rewrite ($($f.delta) is what a human re-applies)"
         }
 
         $gen = Get-ChildItem $sbSrc -Recurse -Filter '*.rs' | Get-Content -Raw
         Assert (@($gen | Where-Object { $_ -match 'crate::(?!feishu_ws::)' }).Count -eq 0) `
             'no un-rewritten bare crate:: paths left in the replayed tree'
         Assert (@($gen | Where-Object { $_ -match '```no_run' }).Count -eq 0) '```no_run became ```ignore (delta 1 scripted)'
+
+        # Fix-round-2 (1): VENDOR.md must survive a throw AFTER the wipe, not only a
+        # clean run. Half-broken fixture: src/ present, tests/fake_feishu.rs missing,
+        # so the copy loop dies once $dst has already been emptied.
+        $halfUp = Join-Path $tmp 'feishu-half'
+        Copy-Item $feishuUp.FullName $halfUp -Recurse -Force
+        Remove-Item "$halfUp\tests" -Recurse -Force
+        $sbFail = Join-Path $tmp 'sandbox-partial-fail'
+        $sbFailSrc = Join-Path $sbFail 'crates\robit-feishu\src'
+        New-Item -ItemType Directory -Force $sbFailSrc | Out-Null
+        Set-Content -LiteralPath (Join-Path $sbFail 'Cargo.toml') -Value '# stub workspace root'
+        Copy-Item (Join-Path $wsRoot 'crates\robit-feishu\src\feishu_ws') $sbFailSrc -Recurse -Force
+        $failDoc = "$sbFailSrc\feishu_ws\VENDOR.md"
+        $failHash = (Get-FileHash -LiteralPath $failDoc).Hash
+        $rf = Invoke-Revendor $sbFail @('-Package', 'feishu-ws', '-Repo', $halfUp)
+        Assert ($rf.Code -ne 0) "a fixture missing tests/fake_feishu.rs fails loudly (exit $($rf.Code))" $rf.Out
+        Assert ((Test-Path -LiteralPath $failDoc) -and (Get-FileHash -LiteralPath $failDoc).Hash -eq $failHash) `
+            'VENDOR.md survives a failure in the middle of the rebuild, not just a clean run'
+
+        # Fix-round-2 (2): the generated-mod.rs exemption compares the path the provider
+        # hands back with the one we built; separator and case form must not matter.
+        $m = [regex]::Match((Get-Content -Raw $revendor), '(?ms)^function Test-GeneratedModRsPath.*?\r?\n\}')
+        if (-not $m.Success) {
+            Assert $false 'Test-GeneratedModRsPath not found in tools/revendor.ps1 (exemption still compares raw strings?)'
+        } else {
+            Invoke-Expression $m.Value
+            $modRsPath = 'E:\robit\crates\robit-feishu\src\feishu_ws\mod.rs'
+            Assert (Test-GeneratedModRsPath 'E:/robit/crates/robit-feishu/src/feishu_ws/mod.rs') `
+                'forward-slash path form is still exempted (drive-root cwd reports E:/ on some hosts)'
+            Assert (Test-GeneratedModRsPath 'e:\ROBIT\crates\robit-FEISHU\src\feishu_ws\MOD.RS') `
+                'case differences are exempted'
+            Assert (-not (Test-GeneratedModRsPath 'E:\robit\crates\robit-feishu\src\feishu_ws\api\mod.rs')) `
+                'an upstream sub-module mod.rs is NOT exempted'
+        }
     }
 
     Write-Host "`n[5] the wechat path still produces what the single-package script produced"
