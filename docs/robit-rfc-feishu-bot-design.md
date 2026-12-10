@@ -227,17 +227,22 @@ crates/robit-feishu/
 ```toml
 [channels.feishu_bot]
 app_id = "cli_xxxxxxxxx"
-app_secret = "${FEISHU_APP_SECRET}"      # 支持 ${ENV_VAR} 替换
-# domain = "https://open.feishu.cn"      # 国际版 Lark：https://open.larksuite.com
+app_secret = "${FEISHU_APP_SECRET}"      # 支持 ${ENV_VAR} 替换（robit-ai 侧逐字段接线，非递归）
+# domain = "https://open.larksuite.com"  # 缺省取 vendored 层常量 feishu_ws::FEISHU_DOMAIN（勿另写第二处常量）
+# edit_min_interval_ms = 250             # per-message 编辑节拍器，对齐"单条卡片更新 5 QPS"（**顶层键**，不在子段里）
 
-[channels.feishu_bot.rate_limit]         # 全部可选，缺省即启用
+[channels.feishu_bot.rate_limit]         # 全部可选，缺省即启用；键名复用 RateLimitSection 原生名
 # enabled = true
-# send_min_interval_ms = 250             # per-chat：对齐"同一用户/群组 5 QPS"
-# send_window_sends = 20                 # per-chat 窗口条数
-# send_window_secs = 30                  # per-chat 窗口长度
-# edit_min_interval_ms = 250             # per-message：对齐"单条卡片更新 5 QPS"
+# min_interval_ms = 250                  # per-chat：对齐"同一用户/群组 5 QPS"
+# window_sends = 20                      # per-chat 窗口条数
+# window_secs = 30                       # per-chat 窗口长度（秒）
+# cooldown_secs = 15                     # 真机报频控时的本地冷却建议值
 # max_wait_ms = 5000                     # 必达出站最长排队
 ```
+
+**键名与位置按实现落地（r6 订正）**：原草案自创的 `send_*` 前缀键**不存在**，而 `RateLimitSection` 没有 `deny_unknown_fields` —— 照旧草案抄会**静默失效**（不报错也不生效）。仓库惯例是所有 channel 都不加该 attribute（`QqBotConfig`/`WechatBotConfig` 同样如此），加它反而会让新 channel 成为唯一硬失败的、并把已有按草案写的配置从"忽略"变成"崩溃"。所以修文档，不动代码。
+
+**`window_sends = 0` / `window_secs = 0` 会被拒绝并回落**：`ThrottleConfig::from_section` 对 0 值有防死锁回退（`robit-chatbot/src/throttle.rs:134-164`，会 `warn!` 点名键名），此时拿到的是**微信口径常量**。飞书默认值由 `with_feishu_defaults` 先填满再交 `from_section`，因此"`None` 走飞书默认、`Some(0)` 走基座防死锁回落"——"飞书绝不继承微信默认"只对未配置的字段成立，对显式非法值不成立。
 
 落点：`crates/robit-ai/src/config.rs` 的 `ChannelsConfig` 加 `FeishuBotConfig`（+ `rate_limit` 子结构），env 替换走既有解析路径；`FeishuConfig::from_config(&RobitConfig) -> std::result::Result<Self, String>` 与 qq/wechat 同签名，缺段时报明确错误。
 
