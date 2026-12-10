@@ -22,6 +22,12 @@
 //! `code` with its `code`/`msg` attached. The token is never persisted — a
 //! restart re-fetches (design §6.4).
 //!
+//! Error hygiene (§6.4 "绝不把完整 access token 写进日志"): the parse-failure
+//! message quotes only the serde complaint, never the body, and the non-2xx
+//! message quotes only [`body_preview`] — a capped excerpt with every `*token*`
+//! value masked. `expire` is clamped to [`MAX_EXPIRE_SECS`] because it is
+//! server-controlled.
+//!
 //! Time comes from [`tokio::time::Instant`] rather than `SystemTime` so the
 //! refresh window is testable with `start_paused` / `tokio::time::advance`
 //! instead of real sleeps.
@@ -45,8 +51,17 @@ const REFRESH_LEAD_SECS: u64 = 300;
 /// call.
 const SHORT_LIVED_EXPIRE_SECS: u64 = 600;
 
+/// Design §6.4: Feishu caps `expire` at 2 h. Trusting a larger server value
+/// would cache a token the platform has already dropped — and put us close to
+/// the `Instant + Duration` overflow limit.
+const MAX_EXPIRE_SECS: u64 = 7200;
+
+/// Longest response-body excerpt an error message may carry.
+const PREVIEW_CAP: usize = 160;
+
 /// How long a token fetched with `expire` seconds stays readable from the cache.
 fn cache_lifetime(expire: u64) -> Duration {
+    let expire = expire.min(MAX_EXPIRE_SECS);
     let lead = if expire > SHORT_LIVED_EXPIRE_SECS {
         REFRESH_LEAD_SECS
     } else {
@@ -55,11 +70,57 @@ fn cache_lifetime(expire: u64) -> Duration {
     Duration::from_secs(expire.saturating_sub(lead))
 }
 
-/// Flat Feishu response. Every field is required: a `data`-wrapped or partial
-/// body must surface as an error, never as an empty cached token.
+/// Body excerpt that is safe to put into an error message: every `*token*` value
+/// in a JSON body becomes `***`, a body that is not JSON is replaced by its
+/// length, and the result is capped at [`PREVIEW_CAP`] bytes (a cut-off preview
+/// ends in `…`). Design §6.4 forbids a full access token in a log line, and
+/// these strings reach logs — and, through the agent, user-visible replies. The
+/// cap also stops a remote body from lengthening the message at will.
+fn body_preview(body: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return format!("<non-JSON body, {} bytes>", body.len());
+    };
+    mask_token_values(&mut value);
+    let mut preview = String::with_capacity(PREVIEW_CAP + 3);
+    for ch in value.to_string().chars() {
+        if preview.len() + ch.len_utf8() > PREVIEW_CAP {
+            preview.push('…');
+            break;
+        }
+        preview.push(ch);
+    }
+    preview
+}
+
+/// Recursively replace the value of any key whose name contains `token` — covers
+/// `tenant_access_token` today and `access_token` once the v3 endpoint lands.
+fn mask_token_values(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, entry) in map.iter_mut() {
+                mask_token_values(entry);
+                if key.contains("token") {
+                    *entry = serde_json::Value::String("***".into());
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                mask_token_values(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Flat Feishu response. `code`/`tenant_access_token`/`expire` are required, so a
+/// `data`-wrapped or partial body surfaces as an error instead of an empty
+/// cached token; `msg` defaults to empty because Feishu omits it on some
+/// rejections, and dropping it must not cost us the `code`.
 #[derive(Deserialize)]
 struct TokenResponse {
     code: i64,
+    #[serde(default)]
     msg: String,
     tenant_access_token: String,
     expire: u64,
@@ -104,6 +165,18 @@ impl TokenCache {
     /// Return a bare `tenant_access_token` (no `Bearer ` prefix — callers build
     /// the `Authorization` header), fetching a fresh one only when the cache is
     /// empty, invalidated, or inside the refresh lead time.
+    ///
+    /// Contract for callers (Task 10), all of it deliberate:
+    /// - **Failures are not cached and not backed off.** A failed fetch returns
+    ///   immediately and the next call hits the endpoint again. Single flight
+    ///   covers the *success* path only: if the fetch fails while N callers wait,
+    ///   they each retry in turn — so burst protection is the caller's job.
+    /// - **A token is never logged or embedded in an error string** (§6.4); error
+    ///   messages carry at most a scrubbed, capped body excerpt.
+    /// - `invalidate()` landing **while a fetch is in flight** still returns the
+    ///   minted token to that in-flight caller (it is fresh, and the next call
+    ///   re-fetches because the entry kept the older epoch). Retrying on the
+    ///   caller's side is the intended recovery, not a re-fetch loop here.
     pub(crate) async fn bearer(&self) -> Result<String> {
         // The lock is held across the endpoint call on purpose: that is the
         // single flight. Callers queued behind it re-check the cache once they
@@ -148,13 +221,17 @@ impl TokenCache {
         })?;
         if !status.is_success() {
             return Err(AgentError::InternalError(format!(
-                "feishu tenant_access_token request failed: HTTP {status}: {body}"
+                "feishu tenant_access_token request failed: HTTP {status}: {}",
+                body_preview(&body)
             )));
         }
 
+        // The serde message names the missing/mismatched field, which is the whole
+        // diagnosis; the body is deliberately NOT included — a wrong-shaped body
+        // still carries a live token (C-1).
         let parsed: TokenResponse = serde_json::from_str(&body).map_err(|e| {
             AgentError::InternalError(format!(
-                "feishu tenant_access_token response is not the documented flat shape ({e}): {body}"
+                "feishu tenant_access_token response is not the documented flat shape ({e})"
             ))
         })?;
         // No error-code family here (Task 5 owns that): a rejection carries the
@@ -164,6 +241,15 @@ impl TokenCache {
                 "feishu tenant_access_token rejected: code={} msg={}",
                 parsed.code, parsed.msg
             )));
+        }
+        // `code: 0` with an empty token must not be cached: the caller would send
+        // `Authorization: Bearer ` and Task 5 would read that back as our own
+        // missing-header bug (99991661).
+        if parsed.tenant_access_token.is_empty() {
+            return Err(AgentError::InternalError(
+                "feishu tenant_access_token rejected: code=0 but tenant_access_token is empty"
+                    .to_string(),
+            ));
         }
 
         let lifetime = cache_lifetime(parsed.expire);
@@ -217,6 +303,32 @@ mod tests {
         Mock::given(method("POST"))
             .and(path(TOKEN_PATH))
             .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Rotating tokens, but the **first** response is held back by `delay` so a
+    /// caller can still be mid-flight when the test does something else.
+    async fn delayed_first_server(expire: u64, delay: Duration) -> MockServer {
+        let server = MockServer::start().await;
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path(TOKEN_PATH))
+            .respond_with(move |_: &wiremock::Request| {
+                let n = seen.fetch_add(1, Ordering::SeqCst) + 1;
+                let template = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "msg": "ok",
+                    "tenant_access_token": format!("t-{n}"),
+                    "expire": expire,
+                }));
+                if n == 1 {
+                    template.set_delay(delay)
+                } else {
+                    template
+                }
+            })
             .mount(&server)
             .await;
         server
@@ -311,10 +423,18 @@ mod tests {
             err.to_string().contains("missing field"),
             "expected a strict parse failure, got: {err}"
         );
+        assert!(
+            !err.to_string().contains("t-1"),
+            "the error string must not carry the token value: {err}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn missing_credentials_errors_at_call_not_hang() {
+        // Actually missing credentials: the cache is built with an empty
+        // app_id/app_secret, the platform answers with a non-zero code, and
+        // bearer() must fail at the call with that code/msg attached instead of
+        // hanging or handing back the empty token in the body.
         let server = fixed_server(
             200,
             serde_json::json!({
@@ -325,7 +445,12 @@ mod tests {
             }),
         )
         .await;
-        let cache = cache_for(&server);
+        let cache = TokenCache::new(
+            reqwest::Client::new(),
+            server.uri(),
+            String::new(),
+            String::new(),
+        );
 
         let err = cache.bearer().await.unwrap_err();
 
@@ -368,6 +493,7 @@ mod tests {
             (7200u64, 6900u64), // 2h cap minus 300s
             (601, 301),         // just above the boundary: 300s lead still applies
             (600, 400),         // at the boundary: 600/3 = 200s lead
+            (599, 400),         // just below: 599/3 = 199s lead (guards > vs >=)
             (120, 80),          // short-lived: 120/3 = 40s lead
             (1, 1),             // 1/3 = 0s lead
         ] {
@@ -375,14 +501,16 @@ mod tests {
             let cache = cache_for(&server);
 
             assert_eq!(cache.bearer().await.unwrap(), "t-1", "expire={expire}");
-            tokio::time::advance(Duration::from_secs(lifetime - 1)).await;
+            // Step right up to the boundary in milliseconds: a coarse "lifetime - 1s"
+            // step would make the short rows assert the same thing twice.
+            tokio::time::advance(Duration::from_secs(lifetime) - Duration::from_millis(1)).await;
             assert_eq!(
                 cache.bearer().await.unwrap(),
                 "t-1",
-                "expire={expire}: still valid at {}s",
-                lifetime - 1
+                "expire={expire}: still valid 1ms before {}s",
+                lifetime
             );
-            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::time::advance(Duration::from_millis(2)).await;
             assert_eq!(
                 cache.bearer().await.unwrap(),
                 "t-2",
@@ -391,5 +519,207 @@ mod tests {
             );
             assert_eq!(hits(&server).await, 2, "expire={expire}");
         }
+    }
+
+    /// C-1: a body that carries a valid token but the wrong envelope must fail
+    /// **without** echoing the value (§6.4: never log / reply with a token).
+    #[tokio::test(start_paused = true)]
+    async fn parse_failure_error_does_not_leak_the_token() {
+        let server = fixed_server(
+            200,
+            serde_json::json!({
+                "code": 0,
+                "msg": "ok",
+                "data": { "tenant_access_token": "t-secret", "expire": 7200 }
+            }),
+        )
+        .await;
+        let cache = cache_for(&server);
+
+        let err = cache.bearer().await.unwrap_err();
+        let msg = err.to_string();
+
+        assert!(msg.contains("missing field"), "shape complaint: {msg}");
+        assert!(
+            !msg.contains("t-secret"),
+            "token value leaked into the error string: {msg}"
+        );
+    }
+
+    /// Same rule for the non-2xx branch: the status stays, the token value does not.
+    #[tokio::test(start_paused = true)]
+    async fn http_error_body_does_not_leak_the_token() {
+        let server = fixed_server(
+            400,
+            serde_json::json!({
+                "code": 99991663,
+                "msg": "invalid access token",
+                "tenant_access_token": "t-secret",
+                "expire": 7200
+            }),
+        )
+        .await;
+        let cache = cache_for(&server);
+
+        let err = cache.bearer().await.unwrap_err();
+        let msg = err.to_string();
+
+        assert!(
+            !msg.contains("t-secret"),
+            "token value leaked into the error string: {msg}"
+        );
+        assert!(msg.contains("HTTP 400"), "status must stay: {msg}");
+        assert!(
+            msg.contains("99991663"),
+            "the body still has to be diagnosable: {msg}"
+        );
+    }
+
+    /// A remote body must not be able to lengthen our error string at will.
+    #[tokio::test(start_paused = true)]
+    async fn error_body_preview_is_capped() {
+        let server = fixed_server(
+            400,
+            serde_json::json!({
+                "code": 99991400,
+                "msg": "r".repeat(5000),
+                "tenant_access_token": "",
+                "expire": 0
+            }),
+        )
+        .await;
+        let cache = cache_for(&server);
+
+        let err = cache.bearer().await.unwrap_err();
+        let msg = err.to_string();
+
+        assert!(
+            msg.len() < 300,
+            "error string grew to {} bytes: {}",
+            msg.len(),
+            &msg[..msg.len().min(80)]
+        );
+        assert!(msg.contains('…'), "truncation must be visible: {msg}");
+    }
+
+    /// A body that isn't JSON gets a length note, not its raw bytes.
+    #[tokio::test(start_paused = true)]
+    async fn non_json_error_body_is_reported_by_length_only() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(TOKEN_PATH))
+            .respond_with(ResponseTemplate::new(502).set_body_string("y".repeat(5000)))
+            .mount(&server)
+            .await;
+        let cache = cache_for(&server);
+
+        let err = cache.bearer().await.unwrap_err();
+        let msg = err.to_string();
+
+        assert!(
+            msg.contains("5000 bytes"),
+            "expected a length-only note, got: {msg}"
+        );
+        assert!(
+            !msg.contains("yyyy"),
+            "raw non-JSON body must not be echoed: {msg}"
+        );
+    }
+
+    /// I-1: `code == 0` with an empty token is a failure, not a cacheable answer —
+    /// serving "" would make every outbound call look like a missing header.
+    #[tokio::test(start_paused = true)]
+    async fn empty_token_with_zero_code_is_rejected() {
+        let server = fixed_server(
+            200,
+            serde_json::json!({
+                "code": 0, "msg": "ok", "tenant_access_token": "", "expire": 7200
+            }),
+        )
+        .await;
+        let cache = cache_for(&server);
+
+        let err = cache.bearer().await.unwrap_err();
+
+        assert!(matches!(err, AgentError::InternalError(_)), "got: {err:?}");
+        // And it is not cached: the next call goes back to the endpoint.
+        let _ = cache.bearer().await.unwrap_err();
+        assert_eq!(hits(&server).await, 2);
+    }
+
+    /// I-2: `expire` is server-controlled; a bogus huge value must neither panic
+    /// the clock arithmetic nor become an infinite cache (design caps it at 2h).
+    #[tokio::test(start_paused = true)]
+    async fn huge_expire_is_clamped_to_two_hours() {
+        let server = rotating_server(u64::MAX).await;
+        let cache = cache_for(&server);
+
+        assert_eq!(cache.bearer().await.unwrap(), "t-1");
+        tokio::time::advance(Duration::from_secs(6901)).await;
+
+        assert_eq!(
+            cache.bearer().await.unwrap(),
+            "t-2",
+            "expire must be clamped to 7200s (7200 - 300 lead = 6900s)"
+        );
+    }
+
+    /// M6: Feishu omits `msg` on some rejections; that must not degrade the
+    /// diagnosis into "shape mismatch" (and drop the code with it).
+    #[tokio::test(start_paused = true)]
+    async fn rejection_without_msg_still_reports_the_code() {
+        let server = fixed_server(
+            200,
+            serde_json::json!({ "code": 10003, "tenant_access_token": "", "expire": 0 }),
+        )
+        .await;
+        let cache = cache_for(&server);
+
+        let err = cache.bearer().await.unwrap_err();
+        let msg = err.to_string();
+
+        assert!(
+            msg.contains("rejected"),
+            "expected the code!=0 branch: {msg}"
+        );
+        assert!(msg.contains("10003"), "code must be attached: {msg}");
+    }
+
+    /// M9: `domain` may be configured with a trailing slash.
+    #[tokio::test(start_paused = true)]
+    async fn trailing_slash_in_domain_still_fetches() {
+        let server = rotating_server(7200).await;
+        let cache = TokenCache::new(
+            reqwest::Client::new(),
+            format!("{}/", server.uri()),
+            "cli_test".into(),
+            "s3cr3t".into(),
+        );
+
+        assert_eq!(cache.bearer().await.unwrap(), "t-1");
+        assert_eq!(hits(&server).await, 1);
+    }
+
+    /// M10: pins the window Task 10's retry path actually hits — `invalidate()`
+    /// landing while a fetch is in flight. The in-flight caller still gets its
+    /// freshly minted token (safe, and it self-heals), but the entry carries the
+    /// pre-invalidation epoch so the **next** call re-fetches. Semantics pinned,
+    /// not changed.
+    #[tokio::test(start_paused = true)]
+    async fn invalidate_during_inflight_fetch_self_heals() {
+        let server = delayed_first_server(7200, Duration::from_millis(500)).await;
+        let cache = Arc::new(cache_for(&server));
+
+        let inflight = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.bearer().await })
+        };
+        tokio::task::yield_now().await; // let it reach the endpoint call
+        cache.invalidate();
+        tokio::time::advance(Duration::from_millis(500)).await;
+
+        assert_eq!(inflight.await.unwrap().unwrap(), "t-1");
+        assert_eq!(cache.bearer().await.unwrap(), "t-2");
+        assert_eq!(hits(&server).await, 2);
     }
 }
