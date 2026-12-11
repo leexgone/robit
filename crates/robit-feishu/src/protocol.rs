@@ -354,8 +354,8 @@ pub(crate) fn classify_reject(code: i64, http: u16, reset_hdr: Option<u64>) -> R
         code::APP_TOKEN_INVALID => Reject::Permanent(
             "the app token is invalid (99991664): check the app status and the credential type (self-built vs marketplace)",
         ),
-        // 网关常在不带 body code 的情况下用 401/403 表达 token 过期——落 Unknown 会让
-        // 出站会因此起冷却而不是重取 token。真机口径未定，见设计 §6.4 / §8-3。
+        // 网关常在不带 body code 的情况下用 401/403 表达 token 过期——落 Unknown 就等于
+        // 让出站起冷却而不是重取 token。真机口径未定，见设计 §6.4 / §8-3。
         0 if matches!(http, 401 | 403) => Reject::TokenInvalid,
         // 未知码：官方频控页说限流回 429（旧接口 400）——状态命中也按频控。
         _ if http == 429 => rate_limited(),
@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn card_envelope_overhead_is_under_120_bytes() {
-        // The design 6.3 arithmetic premise: the empty-card envelope is
+        // Design §6.3's arithmetic premise: the empty-card envelope is
         // ~100 B, so 7400 chars × 4 B still lands under 30 KB. Pinned byte-for-byte
         // as well, because the budget is spent on this exact overhead (serde_json
         // has no `preserve_order`, so its map keys come out sorted).
@@ -702,8 +702,8 @@ mod tests {
 
     #[test]
     fn auth_status_without_code_is_token_invalid() {
-        // 网关在 token 过期时常直接回 401/403 而没有可读 `code`；落 Unknown 会让
-        // 出站会因此起冷却而不是重取 token。真机口径未定，见设计 §6.4 / §8-3。
+        // 网关在 token 过期时常直接回 401/403 而没有可读 `code`；落 Unknown 就等于
+        // 让出站起冷却而不是重取 token。真机口径未定，见设计 §6.4 / §8-3。
         for http in [401u16, 403] {
             let got = classify_reject(0, http, Some(30));
             assert_eq!(

@@ -935,6 +935,8 @@ impl FeishuPlatformAdapter {
             pending.chars().count()
         );
 
+        // 只有"某张卡没发出去"才会提前 break；跑满区间而仍有尾巴，才是真正的卡数不够。
+        let mut bailed_out_early = false;
         for slot in 0..outbound_budget::MAX_TURN_CARDS.saturating_sub(1) {
             let src = format!("{}{pending}", outbound_budget::CONTINUATION_PREFIX);
             let existing = chain.get(slot).cloned();
@@ -959,7 +961,10 @@ impl FeishuPlatformAdapter {
                 },
                 None => self.post_continuation_card(chat_id, id_type, &body).await,
             };
-            let Some(id) = alive else { break };
+            let Some(id) = alive else {
+                bailed_out_early = true;
+                break;
+            };
             if existing.is_none() {
                 self.outbound_msgs
                     .lock()
@@ -973,11 +978,19 @@ impl FeishuPlatformAdapter {
             }
         }
         if !pending.trim().is_empty() {
-            warn!(
-                "feishu: 回合正文超过 {} 张卡，仍有 {} 标量放不下（已丢弃，G2 终态不完整）: chat_id={chat_id}",
-                outbound_budget::MAX_TURN_CARDS,
-                pending.chars().count()
-            );
+            // 两种成因分开报，否则运维会顺着"超过 N 张卡"去调上限，而真因是某张卡没发出去。
+            if bailed_out_early {
+                warn!(
+                    "feishu: 续卡在发满之前就跳出（POST/PATCH 失败），剩余 {} 标量放不下（已丢弃，G2 终态不完整）: chat_id={chat_id}",
+                    pending.chars().count()
+                );
+            } else {
+                warn!(
+                    "feishu: 回合正文超过 {} 张卡，仍有 {} 标量放不下（已丢弃，G2 终态不完整）: chat_id={chat_id}",
+                    outbound_budget::MAX_TURN_CARDS,
+                    pending.chars().count()
+                );
+            }
         }
     }
 

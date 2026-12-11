@@ -204,22 +204,38 @@
 - **预期观感**
   - 一次：进程在有限窗口内收尾退出（在途回合被打断而不是僵死）。
   - 二次：立刻强退。
-  - ConPTY 场景 **Ctrl+C 也有反应**（`main.rs:137-139` 说明共享 `spawn_shutdown_watch` 同时认 0x03 字节）。
-- **⚠ 退出码不可分辨（本项要确认的既有事实）**
-  - 致命失败（supervisor 永久放弃）：`main.rs:159-169` → `std::process::exit(1)`。
-  - 二次强退：`spawn_shutdown_watch` 的强退路径同样非 0。
-  - → **退出码现已分流（评审 M-3）**：`111` 工作目录锁被占、`112` 缺配置/配置非法/首次连接失败、`203` 长连接致命放弃，三者互不相同且都**避开 `1`**（`1` 留给 `spawn_shutdown_watch` 的"第二次 Ctrl+C 强退"）。运维侧判"致命离线"可以直接 `ExitCode=203`，不必再靠 grep 日志行。本条改前是"两者同值 1、只能靠日志区分"，已不成立。真机核对仍建议确认一次：`echo $?`（或 systemd `ExecStopPost` 里记录 `$EXIT_STATUS`）应为 **203**，同时日志有 `进程以退出码 203 结束`。
-- → **systemd `Restart=` 的选择因此变了**：`Restart=on-failure` 会把 `111`/`112` 也当崩溃反复拉起（配置没填对时这是纯粹的重启风暴），而 `203` 重启**可能**有意义（换凭据、平台恢复）。推荐 `Restart=always` + `RestartSec=5` + `SuccessExitStatus=`（不给，因为致命态本就该非 0），或更精确地用 `ExecStopPost` 按码分诊；**不要**用 `Restart=on-failure` 配 `112`。详见 README「运行飞书 Bot」的部署一节。
-  - **已实测的一档（Task 13 交付前测）**：**配置缺失**走 panic 路径（`main.rs:100` 的 `.expect(...)`），退出码实测 **101**，不是 1（转录见 `task-13-report.md` B.8）。所以本项真机要区分的只有「致命离线 = 1」与「二次强退 = 非 0」两档；"没配好"会先以 101 炸掉，不会混进来。
-  - **未取证**：优雅退出（一次 Ctrl+C）的退出码**本轮没有实测**——本任务无真机凭据，S7 全部步骤都留待冒烟。按 `main.rs:167-171` 的读法非致命路径不走 `process::exit`，应为 0，但**这是代码推断，冒烟时必须亲眼看一次 `$LASTEXITCODE`**。
+  - ConPTY 场景 **Ctrl+C 也有反应**（`main.rs:196-204` 说明共享 `spawn_shutdown_watch` 同时认 0x03 字节）。
+- **退出码分流（评审 M-3 已落地，本节按最终事实写）**
+  | 码 | 含义 | 出处 | 重启有用吗 |
+  | --- | --- | --- | --- |
+  | `0` | 正常停止（一次 Ctrl+C / SIGTERM，优雅收尾） | `main.rs:239` 之后自然返回 | 不适用 |
+  | `1` | 第二次 Ctrl+C 强退 | 基座 `spawn_shutdown_watch`（robit-chatbot，平台宿主不得复用） | 无用——有人主动要求的 |
+  | `111` | 工作目录被另一实例锁住 | `main.rs:75-79` → `exit_code::LOCK_HELD` | 无用——另一实例还在跑 |
+  | `112` | 缺配置 / 配置非法 / 首次连接失败 / manager 构造失败 | `main.rs:94`、`:118`、`:146`、`:170`、`:188` → `exit_code::CONFIG` | 无用——要改 config.toml |
+  | `203` | 长连接被永久拒绝，supervisor 已放弃重连 | `main.rs:215`、`:232-236` → `exit_code::LINK_FATAL` | **可能有用**——换凭据或平台恢复之后 |
+  - 常量定义在 `main.rs:38-45`（`mod exit_code`）；分诊与两条日志在 `main.rs:215-236`。
+  - 首次运行没配 `config.toml` **不再以 panic 收场**：那是一条人话提示 + `112`（`main.rs:83-96`）。
+    改前实测过的 `101`（`.expect()` 的 panic 退出码）已不复现，旧转录不要再引用。
+- → **systemd `Restart=` 的选择因此定了**：`Restart=on-failure` 会把 `111`/`112` 也当崩溃反复拉起
+  （配置没填对时就是一场纯粹的重启风暴），而 `203` 重启**可能**有意义。推荐
+  `Restart=always` + `RestartSec=5`，或用 `ExecStopPost` 按码分诊；**不要**用
+  `Restart=on-failure` 配 `112`。详见 README「运行飞书 Bot」的部署一节与 CLAUDE.md 的退出码表。
+  - **未取证**：`0` / `1` / `111` / `112` / `203` 五档的真机实测退出码**本轮没有做过**——
+    本任务无真机凭据，S7 全部步骤留待冒烟。真机要逐档确认：一次 Ctrl+C → `0`；
+    两次 → `1`；同目录双实例 → 第二个 `111`；删掉 config.toml → `112`；
+    故意写错 `app_secret`（见 S12）→ `203`，且日志有"进程以退出码 203 结束"。
 - **观测点**
-  - `main.rs:145`（`spawn_shutdown_watch`）、`main.rs:147-148`（run 返回后 abort watch）、`main.rs:154`（`supervisor_fatal()`）、`main.rs:156-161`（分诊 + 两条日志）、`main.rs:165`（收尾留 200ms flush）。
-  - 优雅收尾标志：`INFO robit-feishu bot has stopped`（`main.rs:171`）——**只在非致命路径出现**（`main.rs:167-169` 先 exit）。这是"优雅 vs 致命"最省事的判别行。
+  - `main.rs:206`（`spawn_shutdown_watch`）、`main.rs:215`（`supervisor_fatal()`）、
+    `main.rs:216-236`（分诊 + 两条日志 + `exit_code::LINK_FATAL`）、`main.rs:238`（收尾留 200ms flush）、
+    `main.rs:196-204`（终止请求由基座统一收口，同时认 0x03 字节）。
+  - 优雅收尾标志：`INFO robit-feishu bot has stopped`（`main.rs:239`）——**只在非致命路径出现**
+    （`main.rs:232-236` 先 `exit(203)`）。这是"优雅 vs 致命"最省事的判别行。
   - supervisor 自己 cancel 的痕迹：`platform.rs:374`（`feishu: supervisor 收到关停信号`）、`platform.rs:380`（`feishu: 长连接已随关停退出`）。
 - **若不符要改哪里**
-  - 一次 Ctrl+C 僵住不退 → `manager.run` 的 `drain_agents` 窗口（`main.rs:143` 注释所指）或 `shutdown` token 未传给 `connect`（`main.rs:109-113`）。
+  - 一次 Ctrl+C 僵住不退 → `manager.run` 的 `drain_agents` 窗口（`main.rs:206` 上方注释所指）或 `shutdown` token 未传给 `connect`。
   - ConPTY 无反应 → 基座 `spawn_shutdown_watch`（`robit-chatbot`，禁改，交控制器）。
-  - 需要可区分退出码 → 本 crate 可改：`main.rs:168` 的 `exit(1)` 换成专用码（如 `exit(2)` 表示"永久离线"），属行为变更需进 CHANGELOG。
+  - ~~需要可区分退出码~~ **已完成（M-3）**：`111`/`112`/`203` 三个专用码已落地（`main.rs:38-45`），
+    各自的行为变更已进 CHANGELOG。若真机测出某档仍是 `1`，说明那条路径没接上分诊。
 
 ---
 
@@ -343,7 +359,7 @@
   - 永久分类臂：`platform.rs:400-412`；`Error::is_permanent()` 取值集 `feishu_ws/error.rs:26-31`（`Rejected` / `Unreachable` / `Tls`）。
   - endpoint 往返：`feishu_ws/client.rs:255-256`（`connect()` 首步 `self.endpoint(settings)`）。
   - vendored 层的拒绝日志（对照）：`client.rs:237-240`（`feishu refused the connection`，`warn!`）。
-  - 致命标志 → 退出码链：`platform.rs:583`（`supervisor_fatal`）→ `main.rs:154` → `main.rs:167-169`。
+  - 致命标志 → 退出码链：`platform.rs:583`（`supervisor_fatal`）→ `main.rs:215` → `main.rs:232-236`（`exit(203)`）。
 - **若不符要改哪里**
   - 若出现"反复重试 endpoint" → 违反 `Error::Rejected` 应判永久；先确认 `is_permanent()` 的 `Rejected` 臂是否真覆盖到本例。
   - 若观感不可接受（需要"凭据错立刻失败、零噪音启动"）→ 需要给 vendored 层加**新 delta**（暴露一次性 `fetch_endpoint()` 供宿主预检），或在本 crate 侧 `connect()` 之前先用 `token.rs` 打一次 `auth/v3/tenant_access_token/internal` 做凭据自检（后者不碰 vendored，优先）。选定后回填设计 §6.2/§8 并进 CHANGELOG。
@@ -382,16 +398,18 @@
   5. **同目录双实例**：`--workdir A` 起两次，看第二次是否被目录锁挡住。
   6. 分别给 A、B 配**不同**的 `[app.bot] instance_id` 再双实例跑一轮（验证会话命名空间，见 CLAUDE.md `[app.bot]`）。
 - **预期观感**
-  - 步骤 2 的库路径切换**真的生效**（对照：`robit-qq` / `robit-wechat` 的 `--global-storage` 声明了但没接，是 inert flag——本 crate **故意不复制那个缺陷**，`main.rs:65-67`）。
+  - 步骤 2 的库路径切换**真的生效**（三宿主现已同口径：`robit-qq` / `robit-wechat` 的
+    `--global-storage` 也已接线，见提交 `ece7ed9`；改前那两个是 inert flag，本 crate 当时是唯一生效的）。
   - 步骤 4：**两个进程都启动成功**（目录锁锁不住跨目录），但**两边日志里都必须出现单实例 WARN**；实际只有其一收到事件（发消息只有一边动）。
-  - 步骤 5：第二次启动**直接失败退出**（`无法锁定工作目录 …`，`main.rs:56-60`，`exit(1)`）。
+  - 步骤 5：第二次启动**直接失败退出**，退出码 **`111`**（`无法锁定工作目录 …`，
+    `main.rs:75-79` → `exit_code::LOCK_HELD`；M-3 之前是 `exit(1)`，已不适用）。
 - **观测点**
-  - flag 接线：`main.rs:37-39`（声明）、`main.rs:64-72`（落到 `config.app.global_storage = Some(true)`，注释 `main.rs:65-67` 点名 qq/wechat 的缺陷）。
-  - 目录锁：`main.rs:55`（`DirectoryLock::acquire(&working_dir, "robit-feishu")`）与其上的注释 `main.rs:52-54`（只锁同 workdir）。
+  - flag 接线：`main.rs:57-59`（声明）、`main.rs:97-103`（落到 `config.app.global_storage = Some(true)`）。
+  - 目录锁：`main.rs:75`（`DirectoryLock::acquire(&working_dir, "robit-feishu")`）与其上的注释 `main.rs:72-74`（只锁同 workdir）。
   - 单实例 WARN 出处：`platform.rs:498`（"启动时 `warn!` 一次 C1 单实例告警"）与文案体 `platform.rs:531`（"只有其一收到事件（长连接为集群模式，不广播）… DirectoryLock 只锁同一工作目录"）；同处还有 `DirectoryLock::acquire` 字面量的引用 `platform.rs:1404`。
   - 库路径实际消费者在 `robit-agent::memory` / `storage`（本清单只需看结果路径，不必读其码）。
 - **若不符要改哪里**
-  - 步骤 2 库仍在 A → flag 落空：查 `main.rs:68-71`（`get_or_insert_with(Default::default)` 是否真被 `ChatbotManager` 读到）与 `[app] global_storage` 在配置里的优先级。
+  - 步骤 2 库仍在 A → flag 落空：查 `main.rs:99-103`（`get_or_insert_with(Default::default)` 是否真被 `ChatbotManager` 读到）与 `[app] global_storage` 在配置里的优先级。
   - 步骤 4 没 WARN → `platform.rs:498-531` 的 warn 调用被条件挡住或位置在 `connect()` 之后（必须启动就提示）。
   - 步骤 6 两个实例会话互相劫持 → `instance_id` 未生效（`[app.bot] instance_id` 命名空间，CLAUDE.md）；跨目录双实例本就不被支持（C1），WARN 是唯一防线，别试图"修好"它。
 
@@ -461,7 +479,7 @@
 | 飞书按 1000 进制判 10MB / 30MB | `IMAGE_UPLOAD_MAX_BYTES`（`outbound.rs:138`）＋ caps `max_upload_size`（**`adapter.rs:222`，禁改 → 交控制器**） | S11 |
 | 多余收尾 PATCH 真撞 429 | `frontend.rs:456-471` 加去重位（**禁改 → 交控制器**）；或 `outbound.rs` 的 `edit_message` 同串短路 | S15 |
 | 凭据错"先成功后立死"不可接受 | 新增 delta（vendored 暴露一次性 endpoint）或本 crate 侧先打一次 `tenant_access_token` 自检 | S12 |
-| 致命退出码与二次强退同值不可区分 | `main.rs:168` 的 `exit(1)` → 专用码（行为变更，进 CHANGELOG） | S7 |
+| ~~致命退出码与二次强退同值不可区分~~ **已解决（M-3）** | `main.rs:38-45` 的 `111`/`112`/`203` 三档已分流；真机只需逐档实测确认 | S7 |
 
 ### ② 要改**设计文档**的（**全部由控制器落笔**，本任务不动 `docs/robit-rfc-feishu-bot-design.md`）
 
@@ -510,7 +528,7 @@
 | S11 上传进制 | 本地挡/服务端挡 矩阵：___ | ☐ | | `outbound.rs:138` |
 | S12 凭据错误形状 | 启动→退出耗时=___s，endpoint 次数=___ | ☐ | | `main.rs` / delta |
 | S13 控制台页面名 | 确切页面名=___，缺步骤=___ | ☐ | | README 两处 |
-| S14 `--global-storage` + 单实例 WARN | 库路径=___，WARN 出现=___边 | ☐ | | `main.rs:64-72` |
+| S14 `--global-storage` + 单实例 WARN | 库路径=___，WARN 出现=___边 | ☐ | | `main.rs:97-103` |
 | S15 收尾多余 PATCH / 旧提示卡 | 多余 PATCH=___ 次，卡住时长=___s | ☐ | | `frontend.rs:456-471` |
 | S16 同 app 双实例投递归属 | 每条事件落在=___，漂移? ___，`device_id`=___ | ☐ | | §3-C1 |
 

@@ -167,6 +167,8 @@ max_files = 2000      # 只保留最新 N 个文件（0 = 不限）
 
 正因为做了分流，**不要**无脑上 `Restart=on-failure`：它连 `111`/`112` 一起拉起，配置没填对时就是一场纯重启风暴。推荐 `Restart=always` 配合理的 `RestartSec`；若坚持 `on-failure`，请在 `ExecStopPost` 里按码分诊。（`1` 刻意留给强退，所以人为停止永远不会被误判成崩溃。）
 
+## 配置
+
 robit 使用统一配置文件 `config.toml`。加载顺序为：
 
 1. `workdir/.robit/config.toml` 或当前目录 `.robit/config.toml`

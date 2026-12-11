@@ -174,6 +174,7 @@ max_files = 2000      # keep only the newest N files (0 = unlimited)
 ```
 
 **Exit codes.** Each terminal outcome has its own code, so an orchestrator can triage without grepping logs:
+
 | Code | Meaning | Does restarting help? |
 | --- | --- | --- |
 | `0` | Clean stop (Ctrl+C / SIGTERM) | n/a |
