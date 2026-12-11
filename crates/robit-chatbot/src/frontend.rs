@@ -230,10 +230,12 @@ impl ChatbotFrontend {
 
     /// 回合结束（TurnComplete / Error / manager 硬中止）时清零**全部**回合级状态。
     ///
-    /// 收成一处是因为这四个字段是一个整体：漏任何一个都会把上一回合的状态带进下一回合
-    /// （`last_msg_id` 残留 ⇒ 下一回合首帧去 PATCH 旧卡；`turn_text` 残留 ⇒ 旧文本叠进
-    /// 新答案；`edit_broken` 残留 ⇒ 新回合一次编辑都不试；`progress_hint_sent` 残留 ⇒
-    /// 新回合永远没有进度提示——硬中止路径根本不发完成事件，靠的就是这里）。
+    /// 为什么这里只有一份清单：Task 11 评审前，三个调用点各自手抄一遍且**字段集不一致**
+    /// （Error 与 abort 两处漏了 `progress_hint_sent`，硬中止不发任何完成事件，于是提示位
+    /// 一路挂到下一回合，之后永远没有进度提示）。收成一处，日后加字段只需要改这里。
+    ///
+    /// 行为差异（`edits_in_place = false` 的平台，即 QQ/微信）与要进 CHANGELOG 的措辞见
+    /// 设计 §6.6 r19 与 Task 12 的 CHANGELOG 草案；`flush_buffer` 的分族判据同在 §6.6 r19。
     async fn reset_turn_state(&self) {
         *self.progress_hint_sent.lock().await = false;
         *self.last_msg_id.lock().await = None;
