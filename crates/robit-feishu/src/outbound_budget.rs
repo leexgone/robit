@@ -66,8 +66,11 @@ use crate::protocol::{build_card_content, fits_card_budget, CARD_BODY_BYTE_LIMIT
 /// 预算自身不留余量；`truncation_marker_is_counted_in_budget` 的贴近断言钉的就是这点）。
 ///
 /// **这 365B 只覆盖"正文自己的转义增量"，不含两样东西**（Task 10 加进来的，别把它们算进头寸）：
-/// 1. **出站 at 前缀**（群聊 `"<at id=ou_x></at>\n"`，≈30B）——它由
-///    [`card_wire_body`] 拼在 L1 收紧**之后**，所以是净增，见该函数注释；
+/// 1. **出站 at 前缀**（群聊 `"<at id=ou_x></at>\n"`，真 open_id 下实测 ≈41B）——
+///    **它占的是 L1 预算本身，不是从这 365B 里白拿**（Task 10 评审 C-1）：
+///    [`bounded_card_body`] 先按 `L1_BYTE_BUDGET - at_prefix.len()` 收紧正文，所以
+///    "正文 + 前缀 ≤ 29488"这条不变量真的成立。代价是群聊比单聊少留约 41B 正文，
+///    由 `group_at_prefix_is_counted_in_the_l1_budget` 钉住；
 /// 2. **PATCH 编辑信封**与 POST 信封不同（少 `receive_id`/`msg_type`/`uuid`），那条路径
 ///    的 L2 比 POST 的小，不构成额外头寸需求。
 ///
@@ -102,6 +105,11 @@ const MAX_SHRINK_ITERATIONS: usize = 64;
 /// 第二道闸门：在 [`prepare_outbound`] 的字符闸门之上，把正文收紧到**卡片 JSON（L1）
 /// 字节数**落进预算为止，返回**未过 envelope 的正文**。
 ///
+/// `at_prefix_len` 是要拼在正文**之前**的出站 at 前缀字节数（单聊与编辑传 `0`）。预算是
+/// `L1_BYTE_BUDGET - at_prefix_len`：前缀计入预算而非白拿（Task 10 评审 C-1），因为本函数
+/// **贴着预算收尾**，前缀不计入就会把 L1 顶出上界（release 由 L2 兜住，debug 直接 panic）。
+/// 传 `0` 时行为与旧版逐字节一致。
+///
 /// 保证（每条都有同名测试钉住，见模块 `tests`）：
 ///
 /// - `build_card_content(&out).len() <= CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE`
@@ -128,7 +136,12 @@ const MAX_SHRINK_ITERATIONS: usize = 64;
 ///    `prepare_outbound` 字节化，本期不改公共函数语义，才在平台侧补这道闸门；
 /// 2. `caps.max_message_length` 小于标记本身（<13 字符）时，输出会带标记并超出该上限；
 ///    这种 caps 不是飞书会用的量级（设计 §6.3 取 7400）。
-pub(crate) fn shrink_to_card_budget(text: &str, caps: &PlatformCaps) -> String {
+pub(crate) fn shrink_to_card_budget(
+    text: &str,
+    caps: &PlatformCaps,
+    at_prefix_len: usize,
+) -> String {
+    let budget = L1_BYTE_BUDGET.saturating_sub(at_prefix_len);
     // 第一道：字符闸门（基座口径，含 Markdown 投影）。这里要的是**单条卡片**的正文，所以
     // 取第一段——飞书是可编辑平台（`PlatformCaps::feishu().supports_edit == true`），
     // `prepare_outbound` 在编辑平台上只截断不分段，恒为一段。传入非编辑 caps 时后续段会被
@@ -148,7 +161,7 @@ pub(crate) fn shrink_to_card_budget(text: &str, caps: &PlatformCaps) -> String {
     let mut body = prepared.segments.into_iter().next().unwrap_or_default();
 
     // 常见路径：第一道的产物已经落进第二道的字节预算，原样返回，不加截断标记。
-    if build_card_content(&body).len() <= L1_BYTE_BUDGET {
+    if build_card_content(&body).len() <= budget {
         return body;
     }
 
@@ -158,9 +171,7 @@ pub(crate) fn shrink_to_card_budget(text: &str, caps: &PlatformCaps) -> String {
     loop {
         // 标记先拼上再量，它占的字节和字符就都算进预算（不会砍完再随手贴上撑爆）。
         let candidate = format!("{}{}", body, TRUNCATION_MARKER);
-        let over = build_card_content(&candidate)
-            .len()
-            .saturating_sub(L1_BYTE_BUDGET);
+        let over = build_card_content(&candidate).len().saturating_sub(budget);
         if over == 0 {
             debug_assert!(
                 iterations <= MAX_SHRINK_ITERATIONS,
@@ -247,9 +258,17 @@ pub(crate) fn card_edit_request_body(content_json: &str) -> String {
 
 /// 卡片出站请求体的**唯一生产者**：L1 收紧 → 拼上出站 at 前缀 → 包成 L2 → 撞终闸就回退重切。
 ///
-/// 返回 `(要逐字节上线的请求体, 最终卡片正文)`。调用方必须把第一个值**原样**当 HTTP body 发
-/// （`.body(String)`，不是 `.json(&Value)`——后者会让 serde 重排键，`outer = 147` 的实测
-/// 就作废）；第二个值记进登记表，编辑时复用同一个 at 前缀。
+/// 返回 `(要逐字节上线的请求体, 最终卡片正文)`。调用方必须把第一个值**原样**当 HTTP body 发。
+///
+/// **订正（评审 I-3 期间实测）**：此处原先写"不能用 `.json(&Value)`，后者会重排键、
+/// `outer = 147` 作废"——**那句是错的**。本仓库 `serde_json` 未开 `preserve_order`
+/// （`cargo tree -e features` 确认，`Value::Object` 是 `BTreeMap`），键序**恒为字典序**，
+/// `json!` 直出与 `Value` 往返产出同一串字节（实测两者都是
+/// `{"content":…,"msg_type":…,"receive_id":…,"uuid":…}`）。选 `.body(String)` 的真实
+/// 理由是**发送侧不再解析/重建一遍 JSON**：少一次往返就少一处能改坏行为的地方。
+///
+/// 第二个返回值是**最终卡片正文**，仅供调用方诊断/断言用：登记表里存的是 `at_prefix` 本身
+/// （`OutboundMsg::at_prefix`），编辑时复用那个前缀串、不回收正文（每轮 edit 重新收紧）。
 ///
 /// `wrap` 是信封拼装器：POST 用 [`card_request_body_for`]、PATCH 用 [`card_edit_request_body`]。
 /// 两条路共用同一套字节纪律，这正是 Step 3.5 要防的——出站体一旦由调用方手搓 `json!`，
@@ -266,7 +285,15 @@ pub(crate) fn bounded_card_body<W: Fn(&str) -> String>(
     text: &str,
     wrap: W,
 ) -> (String, String) {
-    let mut card_text = format!("{at_prefix}{}", shrink_to_card_budget(text, caps));
+    // **前缀计入 L1 预算**（Task 10 评审 C-1）。`shrink_to_card_budget` 是**贴着**预算
+    // 收尾的，前缀若在收缩之后白加约 41B，L1 就会落在 (29488-41, 29488] 这段格子里越过
+    // 上界：release 有 L2 回退兜住（线上不炸），但层间不变量被违反，且 debug 构建直接
+    // panic —— `group_at_prefix_is_counted_in_the_l1_budget` 钉的就是这个。
+    // 前缀为空（单聊、编辑旧卡）时这里就是 `L1_BYTE_BUDGET`，与旧行为逐字节一致、零成本。
+    let mut card_text = format!(
+        "{at_prefix}{}",
+        shrink_to_card_budget(text, caps, at_prefix.len())
+    );
     // 层间不变量：第二道（L1）的产物必须真的落进 L1 预算。今天由 `shrink_to_card_budget`
     // 保证，但两个函数分处两地，改任何一侧都可能悄悄破掉——断言把它变成可见失败，
     // release 构建里零成本。
@@ -306,7 +333,7 @@ pub(crate) fn bounded_card_body<W: Fn(&str) -> String>(
     (body, card_text)
 }
 
-/// [`card_wire_body`] 的 L2 回退轮数上限（防死循环；正常一轮就够）。
+/// [`bounded_card_body`] 的 L2 回退轮数上限（防死循环；正常一轮就够）。
 const MAX_L2_ROUNDS: usize = 16;
 
 /// 终闸（**L2**）：整个序列化后的请求体是否已超飞书硬限。
@@ -394,7 +421,7 @@ mod tests {
             22_301,
             "空信封 101B + 7400×3B：fixture 的字节口径必须钉住"
         );
-        let out = shrink_to_card_budget(&text, &caps);
+        let out = shrink_to_card_budget(&text, &caps, 0);
         assert_eq!(out, text, "预算内必须逐字不改（不加标记）");
     }
 
@@ -410,14 +437,14 @@ mod tests {
             "7000×4B + 101B：这个 fixture 的 L1 在预算内（28_101 <= 29_488）"
         );
         assert_eq!(
-            shrink_to_card_budget(&under, &caps),
+            shrink_to_card_budget(&under, &caps, 0),
             under,
             "字符闸门与字节闸门都没理由动它"
         );
 
         let over = "🚀".repeat(9000);
         assert!(l1_len(&over) > CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE);
-        let out = shrink_to_card_budget(&over, &caps);
+        let out = shrink_to_card_budget(&over, &caps, 0);
         assert!(
             out.chars().count() < over.chars().count(),
             "字节闸门必须收紧：{} chars 原样返回说明它没生效",
@@ -448,7 +475,7 @@ mod tests {
             l1_len(&candidate)
         );
 
-        let out = shrink_to_card_budget(&text, &caps);
+        let out = shrink_to_card_budget(&text, &caps, 0);
         assert!(l1_len(&out) < CARD_BODY_BYTE_LIMIT, "l1={}", l1_len(&out));
         assert!(l1_len(&out) <= CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE);
         assert!(out.chars().count() < candidate.chars().count());
@@ -468,7 +495,7 @@ mod tests {
         );
         assert!(l1.len() > CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE);
 
-        let out = shrink_to_card_budget(&text, &caps);
+        let out = shrink_to_card_budget(&text, &caps, 0);
         assert!(
             l1_len(&out) <= CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE,
             "没有头寸时这条会原样返回 29_701B 的正文：l1={}",
@@ -481,7 +508,7 @@ mod tests {
     fn empty_text_stays_empty() {
         // 空正文不能因为"要加标记"就变成一条只有标记的卡片。
         let caps = card_caps(7400);
-        assert_eq!(shrink_to_card_budget("", &caps), "");
+        assert_eq!(shrink_to_card_budget("", &caps, 0), "");
     }
 
     // ----------------------------------------------------------- 截断点安全性
@@ -552,7 +579,7 @@ mod tests {
                 .into_iter()
                 .next()
                 .unwrap();
-            let out = shrink_to_card_budget(&text, caps);
+            let out = shrink_to_card_budget(&text, caps, 0);
             assert!(!out.is_empty(), "len {len} 输出为空");
             let head = out.strip_suffix(TRUNCATION_MARKER).unwrap_or(&out);
             assert!(
@@ -588,8 +615,8 @@ mod tests {
         ];
         let mut byte_gated = 0usize;
         for text in &fixtures {
-            let once = shrink_to_card_budget(text, &caps);
-            let twice = shrink_to_card_budget(&once, &caps);
+            let once = shrink_to_card_budget(text, &caps, 0);
+            let twice = shrink_to_card_budget(&once, &caps, 0);
             assert_eq!(
                 once,
                 twice,
@@ -622,7 +649,7 @@ mod tests {
     fn truncation_marker_is_counted_in_budget() {
         // 标记本身占字符也占字节：收紧后的输出必须**连同标记**一起满足两个预算。
         let caps = card_caps(7400);
-        let out = shrink_to_card_budget(&"🚀".repeat(7400), &caps);
+        let out = shrink_to_card_budget(&"🚀".repeat(7400), &caps, 0);
         assert!(
             out.ends_with(TRUNCATION_MARKER),
             "收紧却没带标记（只报长度）：chars={} l1={}",
@@ -715,7 +742,7 @@ mod tests {
         // 这就是 body_over_limit 不能被第二道（L1）替代的原因。
         let caps = card_caps(30_000);
         let text = "\"".repeat(14_000);
-        let out = shrink_to_card_budget(&text, &caps);
+        let out = shrink_to_card_budget(&text, &caps, 0);
         let l1 = build_card_content(&out);
         assert!(
             fits_card_budget(&l1),
@@ -740,7 +767,7 @@ mod tests {
         let text = (0..1100)
             .map(|i| format!("let msg{i} = \"第{i}行说明\"; // 注释\n"))
             .collect::<String>();
-        let out = shrink_to_card_budget(&text, &caps);
+        let out = shrink_to_card_budget(&text, &caps, 0);
         let l1 = build_card_content(&out);
         let body = request_body(&l1);
 
@@ -774,7 +801,7 @@ mod tests {
         let short = (0..200)
             .map(|i| format!("let msg{i} = \"第{i}行说明\"; // 注释\n"))
             .collect::<String>();
-        let short_out = shrink_to_card_budget(&short, &caps);
+        let short_out = shrink_to_card_budget(&short, &caps, 0);
         assert_eq!(short_out, short, "短文两道都不该动手");
         assert!(!body_over_limit(&request_body(&build_card_content(
             &short_out
@@ -812,7 +839,7 @@ mod tests {
         );
 
         let marker_chars = TRUNCATION_MARKER.chars().count();
-        let out = shrink_to_card_budget(&text, &caps);
+        let out = shrink_to_card_budget(&text, &caps, 0);
         assert!(
             out.chars().count() > marker_chars,
             "正文被砍到只剩标记：chars={}",
@@ -886,7 +913,7 @@ mod tests {
             l1_len(&candidate)
         );
 
-        let out = shrink_to_card_budget(&nasty, &caps);
+        let out = shrink_to_card_budget(&nasty, &caps, 0);
         assert!(out.is_char_boundary(out.len()));
         assert!(l1_len(&out) <= CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE);
         assert!(out.chars().count() <= caps.max_message_length);

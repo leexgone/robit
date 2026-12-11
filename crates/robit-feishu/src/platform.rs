@@ -9,9 +9,10 @@
 //! 把一切 `await` 挤到事件泵里；`Client::run(&self, handler: &H, ..)` 的借用边界把
 //! `Handler` 挤到独立的 [`InboundBridge`](crate::inbound::InboundBridge) 上。
 //!
-//! 出站（`send_message` / `edit_message` / 两个节流面 / 上传）是 Task 10；在那之前
-//! 这两个方法是**返回 `Err` 的显式 stub**，不是 `todo!()`——误调用要看得见错误，
-//! 不能把宿主进程打崩。`upload_file` / `send_media_message` 用 trait 默认实现。
+//! 出站（`send_message` / `edit_message` / 两个节流面 / 上传）已在 Task 10 落地：
+//! 只有卡片形态（裁定 3，没有 text 兜底），edit 绝不回落 send（裁定 5），send 走
+//! per-chat 令牌桶、edit 走 per-message 节拍，两面互不共享（裁定 4）。细节见设计
+//! §6.3 与下面各方法的文档。
 //!
 //! 秘密卫生（Task 4/5 立的规矩，Task 10 Step 0 起只有一份实现）：远端响应体只经
 //! [`body_preview`](crate::token::body_preview)（掩蔽 + 截断）进入错误串与日志，
@@ -91,6 +92,12 @@ impl OutboundMsg {
             last_edit_ms: 0,
         }
     }
+
+    /// 测试用：登记一张无前缀的可编辑卡片。
+    #[cfg(test)]
+    fn card() -> Self {
+        Self::new(OutboundKind::Card, String::new())
+    }
 }
 
 /// chat_id → 最近一条触发消息的定位信息（泵登记、出站读取）。
@@ -133,7 +140,7 @@ pub struct OutboundState {
     pub window_len_ms: u64,
 }
 
-/// 飞书平台适配器。入站面见 [`crate::inbound`] / [`crate::media`]，出站面在本模块。
+/// 飞书平台适配器。入站面见 `inbound` / `media` 两个私有模块，出站面在本模块。
 pub struct FeishuPlatformAdapter {
     pub(crate) config: FeishuConfig,
     pub(crate) http: reqwest::Client,
@@ -153,7 +160,14 @@ pub struct FeishuPlatformAdapter {
     /// **节流面 2**（per-message 250ms 节拍，C7/C8 单卡片 5 QPS）：`msg_id` → 登记项，
     /// 其中 `last_edit_ms` 就是节拍读数。裁定 2 把"形态"与"上次编辑时刻"合成一条记录，
     /// 所以不再有独立的第二张节拍表——同一份状态一次加锁读写，不会出现两表各自演化。
-    pub(crate) msg_kind: Mutex<HashMap<String, OutboundMsg>>,
+    ///
+    /// `shortcut:` 这张表**只插不删**（全文无 prune 路径，已核），键是每一条出站卡片的
+    /// `message_id`，所以它比 `send_limiters`（按会话数增长）**涨得快一个量级**：一个长期
+    /// 运行的群机器人每条回复都留 一项、且永不清理。本期不收口是因为判死/节拍都必须跨
+    /// 回合记忆，而消息 id 的唯一可靠淘汰依据是飞书 14 天编辑窗（§6.3 C7）——那需要一个
+    /// 时间轮或按 `created_ms` 的窗口表，与 `dedup::SeenEvents` 同一口径。**收口归 Task 11/12**；
+    /// 升级时顺带把 `at_prefix` 的 String 换成 `Box<str>` 或直接丢弃不再被编辑的条目。
+    pub(crate) outbound_msgs: Mutex<HashMap<String, OutboundMsg>>,
     /// **节流面 1**（per-chat 令牌桶，C8 同一用户/群组 5 QPS）：chat_id → limiter。
     /// `SendLimiter` 不是 `Clone`，所以存 `Arc`；按 chat 懒建。
     /// **与 edit 节拍互不共享**：edit 从不 `reserve`，send 从不看 `last_edit_ms`。
@@ -229,7 +243,7 @@ impl FeishuPlatformAdapter {
             bridge,
             seen,
             last_inbound_msg: Mutex::new(HashMap::new()),
-            msg_kind: Mutex::new(HashMap::new()),
+            outbound_msgs: Mutex::new(HashMap::new()),
             send_limiters: Mutex::new(HashMap::new()),
             send_seq: AtomicU32::new(0),
             shutdown,
@@ -320,7 +334,7 @@ impl FeishuPlatformAdapter {
 /// 测试期的构造入口（Task 9 之前不接真飞书）。
 #[cfg(test)]
 impl FeishuPlatformAdapter {
-    /// 只测入站映射 / 出站 stub：不碰磁盘，媒体目录指向临时位置。
+    /// 轻量夹具：不碰磁盘，媒体目录指向临时位置（出站用例走 wiremock，不用这个）。
     pub(crate) fn for_test(config: FeishuConfig) -> Arc<Self> {
         Self::new(
             config,
@@ -750,7 +764,12 @@ enum Attempt {
     /// token 失效族。调用方据此 `invalidate()` 后**只重取重试一次**（裁定 9）。
     TokenInvalid,
     /// 其余四族：已翻成宿主可用的错误，并起冷却 + 落日志，直接返回。
-    Rejected(AgentError),
+    ///
+    /// 带上 `Option<Reject>` 是**判死依据**（评审 I-1）：只有平台明确说了"这条写不进去"
+    /// 的族（`NotWritable` / `Permanent`）才能让 edit 把 msg_id 标成不可用。传输层失败
+    /// 与 token 端点自己失败在这里是 `None`——一次网络抖动就把本来可编辑的卡片永久判死，
+    /// 之后每帧 flush 零请求直接拒、基座随即发新消息，正是 §2 反目标。
+    Rejected(AgentError, Option<Reject>),
 }
 
 impl FeishuPlatformAdapter {
@@ -831,15 +850,19 @@ impl FeishuPlatformAdapter {
         let token = match self.tokens.bearer().await {
             Ok(token) => token,
             // token 端点自己失败：Task 4 已把它报成 InternalError（带 code + 掩蔽摘要）。
-            Err(err) => return Attempt::Rejected(err),
+            Err(err) => return Attempt::Rejected(err, None),
         };
         let response = match build(&token).send().await {
             Ok(response) => response,
             Err(e) => {
-                return Attempt::Rejected(internal(format!(
-                    "feishu {} request failed: chat_id={} {}",
-                    ctx.what, ctx.chat_id, e
-                )));
+                // 传输层失败：族未知，绝不能据此判死（评审 I-1）。
+                return Attempt::Rejected(
+                    internal(format!(
+                        "feishu {} request failed: chat_id={} {}",
+                        ctx.what, ctx.chat_id, e
+                    )),
+                    None,
+                );
             }
         };
         let status = response.status();
@@ -876,8 +899,10 @@ impl FeishuPlatformAdapter {
             return Attempt::TokenInvalid;
         }
         Attempt::Rejected(
-            self.reject_to_agent_error(reject, code, status.as_u16(), &raw, ctx)
+            self.reject_to_agent_error(reject.clone(), code, status.as_u16(), &raw, ctx)
                 .await,
+            // 带着族出去：调用方要靠它决定"要不要判死"（评审 I-1）。
+            Some(reject),
         )
     }
 
@@ -885,24 +910,36 @@ impl FeishuPlatformAdapter {
     ///
     /// 重试复用**同一个 body 字符串**，因此 uuid 不变 —— 服务端那一小时幂等正好挡掉
     /// "第一次其实已送达"的重复。请求总数可点：最多 2 次 bearer + 2 次业务请求。
-    async fn send_with_token_retry<F>(&self, build: F, ctx: &RejectCtx<'_>) -> Result<Value>
+    ///
+    /// 失败时连带返回**拒绝族**（`None` = 不是平台拒绝：传输层失败 / token 端点自己失败 /
+    /// 重取后仍 token 失效）。edit 只用 `NotWritable | Permanent` 判死，其余一律保留
+    /// 可编辑性（评审 I-1）。
+    async fn send_with_token_retry<F>(
+        &self,
+        build: F,
+        ctx: &RejectCtx<'_>,
+    ) -> std::result::Result<Value, Box<(AgentError, Option<Reject>)>>
     where
         F: Fn(&str) -> reqwest::RequestBuilder,
     {
         match self.fire_once(&build, ctx).await {
             Attempt::Done(data) => Ok(data),
-            Attempt::Rejected(err) => Err(err),
+            Attempt::Rejected(err, family) => Err(Box::new((err, family))),
             Attempt::TokenInvalid => {
                 self.tokens.invalidate();
                 match self.fire_once(&build, ctx).await {
                     Attempt::Done(data) => Ok(data),
-                    Attempt::Rejected(err) => Err(err),
+                    Attempt::Rejected(err, family) => Err(Box::new((err, family))),
                     // 重取后仍被判 token 失效 ⇒ 不是过期，是 token 类型/权限问题
                     // （设计 §6.4："重取后仍报 → 判为 token 类型/权限问题"）。
-                    Attempt::TokenInvalid => Err(internal(format!(
-                        "feishu {} refused: chat_id={} token still invalid after ONE refetch\
-                         （凭据类型或权限问题，继续重取不会好）",
-                        ctx.what, ctx.chat_id
+                    // 这不是"这条写不进去"，不判死。
+                    Attempt::TokenInvalid => Err(Box::new((
+                        internal(format!(
+                            "feishu {} refused: chat_id={} token still invalid after ONE refetch\
+                             （凭据类型或权限问题，继续重取不会好）",
+                            ctx.what, ctx.chat_id
+                        )),
+                        None,
                     ))),
                 }
             }
@@ -1045,7 +1082,8 @@ impl FeishuPlatformAdapter {
                 },
                 &ctx,
             )
-            .await?;
+            .await
+            .map_err(|b| b.0)?;
 
         let msg_id = data
             .get("message_id")
@@ -1059,7 +1097,7 @@ impl FeishuPlatformAdapter {
             warn!("feishu: 发送成功但响应没有 data.message_id，本条无法原地更新");
             return Ok(Some(SendResult { msg_id }));
         }
-        self.msg_kind.lock().await.insert(
+        self.outbound_msgs.lock().await.insert(
             msg_id.clone(),
             OutboundMsg::new(OutboundKind::Card, at_prefix),
         );
@@ -1105,7 +1143,8 @@ impl FeishuPlatformAdapter {
                 },
                 &ctx,
             )
-            .await?;
+            .await
+            .map_err(|b| b.0)?;
 
         let msg_id = data
             .get("message_id")
@@ -1117,7 +1156,7 @@ impl FeishuPlatformAdapter {
             return Ok(SendResult { msg_id });
         }
         // 登记成非卡片：飞书没有媒体消息的原地更新接口，edit 会零请求拒掉。
-        self.msg_kind.lock().await.insert(
+        self.outbound_msgs.lock().await.insert(
             msg_id.clone(),
             OutboundMsg::new(OutboundKind::Media, String::new()),
         );
@@ -1157,7 +1196,7 @@ impl PlatformAdapter for FeishuPlatformAdapter {
     /// （per-message 节拍），**从不碰 per-chat 令牌桶**（裁定 4/5）。
     async fn edit_message(&self, chat_id: &str, msg_id: &str, text: &str) -> Result<()> {
         let (at_prefix, prev) = {
-            let registry = self.msg_kind.lock().await;
+            let registry = self.outbound_msgs.lock().await;
             match registry.get(msg_id) {
                 // 未知 id：我们没发过它。不猜形态、不打 PATCH（会撞 230071），
                 // 也**绝不**因此发一条新消息。
@@ -1167,7 +1206,15 @@ impl PlatformAdapter for FeishuPlatformAdapter {
                          （未知 id 一律拒绝编辑）"
                     )));
                 }
-                Some(msg) if msg.kind != OutboundKind::Card => {
+                Some(msg) if msg.kind == OutboundKind::Media => {
+                    // 这条从来就不是卡片，不是"被判死"——文案要说清原因，否则运维会去查
+                    // 一个根本不存在的拒绝码。
+                    return Err(internal(format!(
+                        "feishu: edit refused: chat_id={chat_id} msg_id={msg_id} 是媒体消息\
+                         （image/file），飞书没有媒体消息的原地更新接口"
+                    )));
+                }
+                Some(msg) if msg.kind == OutboundKind::Unusable => {
                     return Err(internal(format!(
                         "feishu: edit refused: chat_id={chat_id} msg_id={msg_id} 编辑已被判死\
                          （不可写/永久族），本条不再发 PATCH"
@@ -1189,7 +1236,7 @@ impl PlatformAdapter for FeishuPlatformAdapter {
                 ));
             }
         }
-        self.msg_kind
+        self.outbound_msgs
             .lock()
             .await
             .entry(msg_id.to_string())
@@ -1221,12 +1268,22 @@ impl PlatformAdapter for FeishuPlatformAdapter {
             )
             .await;
 
-        // 失败处置（裁定 5）：**不回落 send**。非频控族一律把这条判成不可编辑，
-        // 后续 edit 命中上面的分支、零请求直接拒；`ChatbotFrontend` 因此自然不再对
-        // 同一条刷 PATCH。频控是瞬态，不改判（下一次 flush 再试）。
-        if let Err(err) = result {
-            if !err.is_rate_limited() {
-                self.msg_kind
+        // 失败处置（裁定 5 + 评审 I-1）：**不回落 send**，且**只有平台明确说"这条写不进去"
+        // 的族才判死**：
+        // - `NotWritable` / `Permanent` ⇒ 标 `Unusable`，后续 edit 零请求直接拒，
+        //   `ChatbotFrontend` 因此不再对同一条刷 PATCH；
+        // - `RateLimited` / `Unknown` ⇒ 瞬态（或我们猜的），不改判，下一次 flush 再试；
+        // - **族为 `None`**（传输层失败、token 端点自己失败、重取后仍 token 失效）⇒ 绝不判死。
+        //   早先用 `!err.is_rate_limited()` 判死，把这三类也算进去了：一次网络抖动就把一张
+        //   本来可编辑的卡片永久标死，之后每帧 flush 零请求被拒、基座随即发新消息——
+        //   正是 §2 反目标，而且症状是"机器人对同一回合反复发新消息"，极难归因。
+        if let Err(boxed) = result {
+            let (err, family) = *boxed;
+            if matches!(
+                family,
+                Some(Reject::NotWritable(_)) | Some(Reject::Permanent(_))
+            ) {
+                self.outbound_msgs
                     .lock()
                     .await
                     .entry(msg_id.to_string())
@@ -1273,7 +1330,10 @@ impl PlatformAdapter for FeishuPlatformAdapter {
                 "upload-file"
             },
             chat_id,
-            arms_send_bucket: true,
+            // 上传配额（C12，按 app/按资源）与"能不能往这个会话发消息"（C1/C11）**不同域**：
+            // 一次图片上传被频控不代表该会话该进冷却，否则传一张大图会顺带掐掉这个群的
+            // 文本回复。与 edit 同一处置理由（裁定 4 的两面隔离）。
+            arms_send_bucket: false,
         };
         let data = self
             .send_with_token_retry(
@@ -1296,7 +1356,8 @@ impl PlatformAdapter for FeishuPlatformAdapter {
                 },
                 &ctx,
             )
-            .await?;
+            .await
+            .map_err(|b| b.0)?;
 
         let key = data
             .get(key_field)
@@ -1486,10 +1547,15 @@ pub(crate) mod tests {
     #[test]
     fn platform_identity_is_feishu() {
         assert_eq!(FeishuPlatformAdapter::platform_name(), "feishu");
+        // 原来这里比 `capabilities()` 与 `PlatformCaps::feishu()` 的 Debug 串——**恒真**：
+        // 前者字面 return 后者，改坏 caps 两边一起变，什么都测不到。改成钉住出站路径
+        // 真正依赖的能力位（取值本身归 Task 11）。
+        let caps = FeishuPlatformAdapter::capabilities();
+        assert!(caps.supports_edit, "原地编辑的前提，edit_message 全靠它");
         assert_eq!(
-            format!("{:?}", FeishuPlatformAdapter::capabilities()),
-            format!("{:?}", PlatformCaps::feishu()),
-            "capabilities() 必须原样转发 PlatformCaps::feishu()"
+            caps.max_message_length,
+            PlatformCaps::feishu().max_message_length,
+            "caps 必须转发基座取值，不在平台侧另定一套"
         );
     }
 
@@ -2243,10 +2309,10 @@ pub(crate) mod tests {
             "出站只有卡片一种形态（裁定 3）"
         );
         assert_eq!(parsed["receive_id"], "oc_chat", "前缀必须剥掉: {parsed}");
-        // msg_kind 登记表：这条 id 是卡片，edit_message 据此才肯 PATCH。
+        // outbound_msgs 登记表：这条 id 是卡片，edit_message 据此才肯 PATCH。
         assert_eq!(
             adapter
-                .msg_kind
+                .outbound_msgs
                 .lock()
                 .await
                 .get("om_card_1")
@@ -2356,7 +2422,6 @@ pub(crate) mod tests {
         let posts = outbound_requests(&server, "/im/v1/messages")
             .await
             .into_iter()
-            .filter(|(_, _, _)| true)
             .filter(|r| r.0 == "POST")
             .count();
         assert_eq!(
@@ -2369,7 +2434,12 @@ pub(crate) mod tests {
         );
         // 频控是瞬态：不得把这条标成"编辑不可用"，否则下一次 flush 也救不回来。
         assert_eq!(
-            adapter.msg_kind.lock().await.get("om_nofb").map(|m| m.kind),
+            adapter
+                .outbound_msgs
+                .lock()
+                .await
+                .get("om_nofb")
+                .map(|m| m.kind),
             Some(OutboundKind::Card),
             "RateLimited 不得改判形态"
         );
@@ -2454,11 +2524,25 @@ pub(crate) mod tests {
         assert_eq!(before.window_capacity, 1);
 
         let started = std::time::Instant::now();
-        for i in 0..3 {
-            adapter
-                .edit_message("chat:ocA", "om_beat", &format!("第{i}次编辑"))
-                .await
-                .unwrap_or_else(|e| panic!("第 {i} 次编辑不该被满窗口挡住: {e}"));
+        // r14 形状：真实小间隔（40ms）+ `timeout` 包住，用例永不因节拍算错而挂死。
+        // 上限给足（10s），慢 CI 也不会误红；下面的 70ms 只是**下界**断言。
+        let edits = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut last = None;
+            for i in 0..3 {
+                if let Err(e) = adapter
+                    .edit_message("chat:ocA", "om_beat", &format!("第{i}次编辑"))
+                    .await
+                {
+                    last = Some(format!("第 {i} 次编辑不该被满窗口挡住: {e}"));
+                    break;
+                }
+            }
+            last
+        })
+        .await
+        .expect("三次编辑不该超时（节拍或 shutdown 接线有问题）");
+        if let Some(msg) = edits {
+            panic!("{msg}");
         }
         let elapsed = started.elapsed();
 
@@ -2618,39 +2702,6 @@ pub(crate) mod tests {
     }
 
     // -------------------------------------------------------- Step 3.5 / 3.6 断言
-
-    /// Step 3.5 的硬要求：**实际收到的 HTTP body 必须逐字节等于 `card_request_body_for`'s
-    /// 输出**。有人改回 `.json(&Value)` 或手搓 `json!` 时这条立刻红——那时 147/365 的
-    /// 实测就变成"描述一条没人发送的请求体"。比较对象是线上收到的原始字节。
-    #[tokio::test]
-    async fn send_wire_body_is_exactly_what_outbound_budget_produced() {
-        let server = fake_feishu().await;
-        mock_send_ok(&server, "om_wire").await;
-        let adapter = outbound_adapter(&server);
-        // 带引号/反斜杠/换行：转义密集才能暴露"重新序列化"造成的字节差。
-        let text = "看这个 `\"quoted\"` 与 \\ 反斜杠\n以及第二行";
-
-        adapter
-            .send_message("chat:oc_wire", text)
-            .await
-            .expect("发送应成功");
-
-        let (method, url, received) = &outbound_requests(&server, "/im/v1/messages").await[0];
-        assert_eq!(method, "POST");
-        // 线上 body 自己解析出 content 与 uuid，再用**同一个生产函数**重算一遍。
-        let parsed: Value = serde_json::from_str(received).expect("线上 body 是合法 JSON");
-        let rebuilt = crate::outbound_budget::card_request_body_for(
-            parsed["receive_id"].as_str().unwrap(),
-            parsed["content"].as_str().unwrap(),
-            parsed["uuid"].as_str().unwrap(),
-        );
-        assert_eq!(
-            received.as_str(),
-            rebuilt,
-            "实际收到的请求体必须与 outbound_budget 的输出逐字节相同"
-        );
-        assert!(url.contains("receive_id_type=chat_id"), "{url}");
-    }
 
     /// Step 3.6：`body_over_limit` 为真时的回退重切要**真做**。Task 6 实测 14000 个
     /// 引号能过 L1=28101 却让请求体到 56244B，这里正是那条路径。
@@ -3212,5 +3263,290 @@ pub(crate) mod tests {
             .await
             .expect("编辑被限流不得影响后续发送");
         assert_eq!(again.msg_id, "om_iso");
+    }
+
+    /// **C-1 的复现/回归钉子**（Task 10 评审）。
+    ///
+    /// 群聊出站把 `<at id=ou_x></at>\n`（真 open_id 下约 41B）拼在 L1 收紧**之后**，
+    /// 而 `shrink_to_card_budget` 是**贴着** 29488 收尾的 ⇒ L1 落在
+    /// `(29488−41, 29488]` 的群聊长回复会让层间不变量 `debug_assert!` 在 debug 构建
+    /// 直接 panic（release 有 L2 兜住，所以线上不炸，但不变量被违反、开发期崩）。
+    ///
+    /// 其余出站用例的 `record_trigger` 都配短正文，恰好绕开了这个格子，所以原来全绿。
+    /// 断言有三处：不 panic、请求体仍在硬限内、且**群聊保留的正文比单聊同输入短**
+    /// （差值 ≈ 前缀字节）——最后这条证明确实是"前缀计入预算"，而不是碰巧没崩。
+    #[tokio::test]
+    async fn group_at_prefix_is_counted_in_the_l1_budget() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_c1").await;
+        let adapter = outbound_adapter(&server);
+        let text = "中".repeat(12_000); // 36_000B，必然走完收紧并贴到预算边界
+
+        // 群聊：有 open_id ⇒ 有前缀。
+        record_trigger(
+            &adapter,
+            "chat:oc_c1",
+            "om_trigger_1",
+            "ou_sender_real_open_id_0123456789",
+        )
+        .await;
+        let group = adapter
+            .send_message("chat:oc_c1", &text)
+            .await
+            .expect("群聊贴预算正文不得 panic");
+
+        // 单聊：同输入、无前缀，作为对照组。
+        let solo = adapter
+            .send_message("user:ou_other", &text)
+            .await
+            .expect("单聊同样要发出去");
+        assert!(
+            !group.msg_id.is_empty() && !solo.msg_id.is_empty(),
+            "两条都必须真的发成功"
+        );
+
+        let sends = outbound_requests(&server, "/im/v1/messages").await;
+        assert_eq!(sends.len(), 2);
+        let card_len = |raw: &str| -> usize {
+            let p: Value = serde_json::from_str(raw).unwrap();
+            p["content"].as_str().unwrap().len()
+        };
+        let group_l1 = card_len(&sends[0].2);
+        let solo_l1 = card_len(&sends[1].2);
+
+        for (label, raw) in [("群聊", &sends[0].2), ("单聊", &sends[1].2)] {
+            assert!(
+                !crate::outbound_budget::body_over_limit(raw),
+                "{label} 请求体必须落进 30000B，实测 {}B",
+                raw.len()
+            );
+        }
+        // 前缀计入预算 ⇒ 群聊那张卡的正文只能更短（不可能更长）。
+        assert!(
+            group_l1 >= solo_l1,
+            "群聊卡带了前缀，L1 只会 ≥ 单聊，got group={group_l1} solo={solo_l1}"
+        );
+        // 而**正文**（扣掉前缀那 41B）必须真的被少留，否则说明前缀没进预算、
+        // 只是靠 L2 回退兜住——那正是 C-1 的原始缺陷形状。
+        let prefix_bytes = "<at id=ou_sender_real_open_id_0123456789></at>\n".len();
+        let group_body = {
+            let p: Value = serde_json::from_str(&sends[0].2).unwrap();
+            let card: Value = serde_json::from_str(p["content"].as_str().unwrap()).unwrap();
+            card["body"]["elements"][0]["content"]
+                .as_str()
+                .unwrap()
+                .len()
+                - prefix_bytes
+        };
+        let solo_body = {
+            let p: Value = serde_json::from_str(&sends[1].2).unwrap();
+            let card: Value = serde_json::from_str(p["content"].as_str().unwrap()).unwrap();
+            card["body"]["elements"][0]["content"]
+                .as_str()
+                .unwrap()
+                .len()
+        };
+        assert!(
+            group_body <= solo_body,
+            "前缀必须从 L1 预算里扣：群聊正文 {group_body}B > 单聊正文 {solo_body}B \
+             说明前缀是白得的，贴着预算加上去（C-1 原缺陷）"
+        );
+    }
+
+    // ------------------------------------------- 评审 I-1 / I-3 / I-4 补的钉子
+
+    /// **I-1**：传输层失败（拒绝族 = `None`）**绝不判死**。
+    ///
+    /// 一次 DNS 抖动/连接重置就把本来可编辑的卡片永久标成 `Unusable`，之后每帧 flush
+    /// 零请求被拒、基座随即发新消息——正是 §2 反目标，而且症状是"同一回合反复冒新消息"，
+    /// 极难归因。早先用 `!err.is_rate_limited()` 判死，把这一类一起算了进去。
+    ///
+    /// 断言的比较对象是登记表里那条记录**仍为 `Card`**（不是"没报错"）。
+    #[tokio::test]
+    async fn transport_failure_does_not_mark_the_card_unusable() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_net").await;
+        let adapter = outbound_adapter(&server);
+        adapter.send_message("chat:oc_net", "初稿").await.unwrap();
+        assert_eq!(
+            adapter
+                .outbound_msgs
+                .lock()
+                .await
+                .get("om_net")
+                .map(|m| m.kind),
+            Some(OutboundKind::Card),
+            "前置条件：发送后必须是 Card"
+        );
+
+        // 另建一个指向必然连不上端口的适配器（127.0.0.1:1 立刻拒连，不会挂到超时）。
+        // 另建一个指向必然连不上端口的适配器（127.0.0.1:1 立刻拒连，不会挂到超时）。
+        // 登记一条同名卡片，保证测的是**判死逻辑**而不是"登记表里没这条所以走了别的分支"。
+        let dead = FeishuPlatformAdapter::for_test_media(
+            unthrottled_config("http://127.0.0.1:1"),
+            std::env::temp_dir().join("robit-feishu-i1-unused"),
+            1 << 20,
+        );
+        dead.outbound_msgs
+            .lock()
+            .await
+            .insert("om_net".to_string(), OutboundMsg::card());
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(30),
+            dead.edit_message("chat:oc_net", "om_net", "抖动这一次"),
+        )
+        .await
+        .expect("不得挂死")
+        .expect_err("连不上必须报错");
+        assert!(matches!(err, AgentError::InternalError(_)), "{err:?}");
+        assert!(!err.is_rate_limited(), "{err}");
+
+        assert_eq!(
+            dead.outbound_msgs
+                .lock()
+                .await
+                .get("om_net")
+                .map(|m| m.kind),
+            Some(OutboundKind::Card),
+            "传输层失败不得判死：族是 None（不是 NotWritable/Permanent），下一次 flush 还得能试"
+        );
+    }
+
+    /// **I-3**：Step 3.5 的守卫不能自指涉。
+    ///
+    /// 原先先从**收到的 body** 里解析字段、再喂回 `card_request_body_for` 重算 ⇒ 手搓
+    /// `json!({...})` 也照样绿（字段本来就从那里来的）。这里改成**测试侧独立预言**，
+    /// 分两段，各自钉住不同东西：
+    ///
+    /// 1. **短正文 ⇒ 逐字节相等**：期望串由本轮已知输入（固定的 `receive_id`、
+    ///    `build_card_content(text)` 手工转义、以及线上读回的 uuid）拼出，**不调用**
+    ///    `card_request_body_for`/`bounded_card_body`。键被改名/多删少删/取值变了都会红。
+    /// 2. **长正文 ⇒ 必须仍在硬限内且带截断标记**：绕过 `bounded_card_body` 的手搓拼装
+    ///    不会做 L1 收紧与 L2 回退，字节数就会越界——这一段才是"没人调用预算函数"的探针。
+    ///
+    /// **诚实边界**：短正文那一段抓不住"改回 `.json(&Value)`"——本仓库 `serde_json` 未开
+    /// `preserve_order`，`Value` 是 `BTreeMap`，键序恒为字典序，两条路产出同一串字节
+    /// （实测见 `outbound_budget` 模块文档）。那条改动本来就不改变线上字节，不是漏网。
+    #[tokio::test]
+    async fn send_wire_body_matches_an_independent_expected_body() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_oracle").await;
+        let adapter = outbound_adapter(&server);
+        let text = "独立预言";
+
+        adapter
+            .send_message("user:ou_oracle", text)
+            .await
+            .expect("发送应成功");
+
+        let (method, url, received) = &outbound_requests(&server, "/im/v1/messages").await[0];
+        assert_eq!(method, "POST");
+        assert!(url.contains("receive_id_type=open_id"), "{url}");
+
+        // 段 1：期望串完全由已知输入构造，不借道任何生产拼装函数。
+        // uuid 是唯一无法预测的量（含自增 seq），从线上读回后作为已知输入用。
+        let parsed: Value = serde_json::from_str(received).unwrap();
+        let uuid = parsed["uuid"].as_str().expect("带 uuid").to_string();
+        let escaped = crate::protocol::build_card_content(text)
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let expected = format!(
+            "{{\"content\":\"{escaped}\",\"msg_type\":\"interactive\",\"receive_id\":\"ou_oracle\",\"uuid\":\"{uuid}\"}}"
+        );
+        assert_eq!(
+            received.as_str(),
+            expected,
+            "线上 body 必须逐字节等于独立算出的期望串"
+        );
+
+        // 段 2：长正文必须还是"收紧过"的形状——绕过预算函数就露馅。
+        let long = "\"".repeat(14_000);
+        adapter
+            .send_message("user:ou_oracle", &long)
+            .await
+            .expect("长正文也要发出去");
+        let sends = outbound_requests(&server, "/im/v1/messages").await;
+        let (_, _, long_body) = &sends[sends.len() - 1];
+        assert!(
+            !crate::outbound_budget::body_over_limit(long_body),
+            "绕过 bounded_card_body 的手搓拼装会让请求体越过硬限，实测 {}B",
+            long_body.len()
+        );
+        let lp: Value = serde_json::from_str(long_body).unwrap();
+        assert!(
+            lp["content"].as_str().unwrap().contains("已截断"),
+            "越界正文必须带截断标记（说明真的执行过收紧/回退，不是原样塞进去）"
+        );
+    }
+
+    /// **I-4**：`is_safe_at_id` 是唯一挡住"远端可控 open_id 往我们主动发出的卡片里塞标签"
+    /// 的守卫，此前零测试。
+    #[tokio::test]
+    async fn hostile_open_id_never_becomes_an_at_tag() {
+        let long = "ou_".to_string() + &"x".repeat(70);
+        for (case, open) in [
+            ("html", "<script>x</script>"),
+            ("quote-break", "ou_x\" onclick=\"evil"),
+            ("newline", "ou_x\n<at id=ou_y></at>"),
+            ("empty", ""),
+            ("too-long", long.as_str()),
+        ] {
+            let server = fake_feishu().await;
+            mock_send_ok(&server, "om_evil").await;
+            let adapter = outbound_adapter(&server);
+            record_trigger(&adapter, "chat:oc_evil", "om_trigger_1", open).await;
+
+            adapter
+                .send_message("chat:oc_evil", "正文在这里")
+                .await
+                .expect("发送本身要成功");
+
+            let received = &outbound_requests(&server, "/im/v1/messages").await[0].2;
+            let parsed: Value = serde_json::from_str(received).unwrap();
+            let content = parsed["content"].as_str().unwrap();
+            assert!(
+                !content.contains("<at "),
+                "[{case}] 不合规格的 open_id 竟被拼成 @ 标签: {content}"
+            );
+            assert!(
+                !content.contains("evil") && !content.contains("script"),
+                "[{case}] 远端文本被回显进出站卡片: {content}"
+            );
+            assert!(
+                content.contains("正文在这里"),
+                "[{case}] 丢掉前缀不能把正文一起丢掉: {content}"
+            );
+        }
+    }
+
+    /// **I-4 另一半**：同回合两条发送的 uuid 必须不同。
+    /// 飞书口径"同 uuid 1 小时内至多成功一条"⇒ 撞车就是**第二条被服务端当重复丢弃**
+    /// （用户看到"机器人没回第二句"）。这是那条丢弃的唯一防线，此前无测试。
+    #[tokio::test]
+    async fn two_sends_in_one_chat_get_different_uuids() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_u").await;
+        let adapter = outbound_adapter(&server);
+        record_trigger(&adapter, "chat:oc_u", "om_trigger_1", "ou_sender").await;
+
+        adapter.send_message("chat:oc_u", "第一条").await.unwrap();
+        adapter.send_message("chat:oc_u", "第二条").await.unwrap();
+
+        let uuids: Vec<String> = outbound_requests(&server, "/im/v1/messages")
+            .await
+            .iter()
+            .map(|(_, _, b)| {
+                serde_json::from_str::<Value>(b).unwrap()["uuid"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(uuids.len(), 2, "两条都要真的发出去");
+        assert_ne!(
+            uuids[0], uuids[1],
+            "同回合两条发送的 uuid 相同 ⇒ 第二条会被服务端当重复丢弃"
+        );
     }
 }
