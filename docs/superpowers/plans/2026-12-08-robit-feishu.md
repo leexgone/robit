@@ -328,7 +328,7 @@
   - `send_media_message_uses_image_or_file_content`。
   - `oversized_answer_is_byte_bounded_before_send`：投 20000 字符中文 → 实际请求体 `content` 字段 UTF-8 字节 < 30000（串起 Task 6）。
   - `group_send_prefixes_at_mention`：`chat_id = "chat:oc_x"` 且 `last_inbound_msg` 里有发送者 open_id → 出站卡片正文以 `<at id=ou_x></at>` 开头；单聊不加（§6.3 群聊形态）。
-  - `token_expiry_code_refetches_once`：第一次带过期 token 得 `{"code":99991663}` → `invalidate()` → 重取 → 重试一次成功；总请求数 = 3（含 token 端点 2 次）。
+  - `token_expiry_code_refetches_once`：第一次带过期 token 得 `{"code":99991663}` → `invalidate()` → 重取 → 重试一次成功；**总请求数 = 4**（token 2 + messages 2，且两次 messages 的 uuid 相同）。r18 订正：原写"= 3"漏数了被拒那次 messages；Task 10 已按 4 落地并同时钉 token=2 / messages=2 / total=4 三个可点数。
   - `need_a_token_code_is_our_bug_not_retry`：`{"code":99991661}` → **不重取 token**，直接 `InternalError`。
 - [ ] **Step 2: 跑测试确认失败**。
 - [ ] **Step 3: 实现出站**：统一走一个私有 `post_message(&self, chat_id, msg_type, content_json, uuid: Option<&str>) -> Result<SendResult>`；`edit_message` 按 `msg_kind` 选 PATCH；节流：send 侧 `HashMap<chat_id, Arc<SendLimiter>>`（`SendLimiter::new(cfg)` 懒建），edit 侧 `HashMap<msg_id, u64 unix-ms>` 上次编辑时刻 + `tokio::time::sleep` 补差（等待要 `select!` 上 `shutdown`）。
@@ -352,6 +352,7 @@
 - Consumes: 无新外部接口
 - Produces: `ChatbotFrontend.turn_text: Mutex<String>`（**私有字段**，同文件 tests 可直接访问）；`PlatformCaps::feishu()` 的新取值
 
+- [ ] **Step 0（r18 补，Task 10 评审员的规模结论）**：先把**出站**搬进 `crates/robit-feishu/src/outbound.rs`（纯搬移、0 行为变更，与 `inbound.rs`/`media.rs` 同构）：搬 `platform.rs` 的出站生产码（`send_card`/`send_content`/`fire_once`/`edit_message`/上传/`OutboundState`/`OutboundKind` 一族）与其测试尾巴。理由：Task 10 之后 `platform.rs` 又长回 **3216 行**（生产 1376 + 测试 1839），生产侧与 qq(971)/wechat(949) 同量级尚可，**测试尾巴是主要增量**；Step 0 四分拆的立项理由就是"先拆后写才不返工"。搬完单独一个 commit，前后 `--lib` 名单与计数必须一致。
 - [ ] **Step 1: 写 caps 的失败断言**（现有 pin 只断言 `supports_typing`/`supports_edit`，两条都要**新增**）：
   ```rust
   assert_eq!(PlatformCaps::feishu().max_message_length, 7400);
