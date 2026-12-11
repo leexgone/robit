@@ -44,7 +44,7 @@ tokio-util = "0.7"
 # feature 合并让全图共用同一份 tokio-tungstenite，两套信任库并存即可）
 # shortcut: webpki-roots 是共享 feature，副作用落在 robit-qq 上——它调
 # connect_async 不带显式 Connector（crates/robit-qq/src/platform.rs:205），走
-# tokio-tungstenite 自动装配路径（src/tls.rs:95-123），信任库从此是
+# tokio-tungstenite 自动装配路径（tokio-tungstenite-0.30.0/src/tls.rs:95-123），信任库从此是
 # native ∪ webpki 并集，且"OS 信任库为空即硬错"的保护（同文件 :110-113 的
 # #[cfg(not(feature = "rustls-tls-webpki-roots"))]）被编译掉。实际无害（Mozilla
 # roots 是 web 信任基线），升级条件：给 robit-qq 显式注入

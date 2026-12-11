@@ -143,7 +143,7 @@ $PACKAGES = [ordered]@{
             @{ from = '```no_run'; to = '```ignore' }
         )
         check    = @(
-            'cargo test -p {crate} --lib   # 8 passed; e2e flakes are the upstream race, see VENDOR.md'
+            'cargo test -p {crate} --lib   # all green (the 8 vendored tests are in-tree; e2e determinism: VENDOR.md delta 5)'
             'cargo clippy -p {crate} --all-targets'
             'cargo fmt -p {crate} -- --check   # exit 0 = the #[rustfmt::skip] guard still holds'
         )

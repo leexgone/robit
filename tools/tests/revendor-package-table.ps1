@@ -84,6 +84,34 @@ function Cut-Lines([string[]]$Lines, $Regions, [string]$Key) {
     return $out.ToArray()
 }
 
+# Byte-level twin of Cut-Lines for manual-delta files (Task 12 ruling 9):
+# drop the registered 1-based inclusive line spans from RAW text keeping each
+# line's terminator attached, so the remainder can be hashed byte-for-byte.
+# Get-Content strips EOLs, so an extra trailing blank line, a missing final
+# newline, or any content-byte drift OUTSIDE the regions passes the line
+# comparison above invisibly — the zero-diff Get-FileHash checks never run on
+# these files. EOL CAVEAT (measured 2026-12-12, `git ls-files --eol`): the
+# blobs are `i/lf`; a working tree checked out with core.autocrlf=true carries
+# `w/crlf`, so raw hand-vs-replay bytes would be machine-dependent. Undoing
+# CRLF->LF on BOTH sides removes exactly that one conversion variable: trailing
+# blank lines, the final newline, stray lone CRs and every content byte stay
+# pinned. (BOM caveat: Get-Content -Raw decodes away a leading BOM; BOM
+# fidelity stays with the whole-file Get-FileHash checks of zero-diff files.)
+function Remove-Regions([string]$Raw, $Regions, [string]$Key) {
+    $Raw = $Raw -replace "`r`n", "`n"
+    $segs = @([regex]::Split($Raw, '(?<=\n)'))
+    $drop = New-Object bool[] $segs.Count
+    foreach ($r in $Regions) {
+        $span = $r.$Key
+        for ($i = [Math]::Max(1, $span[0]); $i -le [Math]::Min($segs.Count, $span[1]); $i++) {
+            $drop[$i - 1] = $true
+        }
+    }
+    $out = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $segs.Count; $i++) { if (-not $drop[$i]) { $out.Add($segs[$i]) } }
+    return ($out -join '')
+}
+
 $clone = $null   # synthetic weixin-agent git clone, reused by phase [5]
 
 try {
@@ -181,14 +209,13 @@ try {
             (Get-Item -LiteralPath $vendorMd).LastWriteTimeUtc.Ticks -eq $vendorStamp) `
             'VENDOR.md mtime preserved (round-tripped, not regenerated)'
 
-        # mod.rs: the template already carries Step 6.5's `module-wide` wording; the
-        # hand-vendored header still says `crate-wide` (Step 8.5 fixes that file), so
-        # exactly that one line is allowed to differ.
+        # mod.rs: Task 12 (Step 8.5) aligned the hand-vendored header with the
+        # script template (`module-wide`), and the template was already aligned —
+        # the one-line wording difference this gate used to exempt no longer
+        # exists, so the comparison is byte-exact again.
         $d = Compare-Files "$sbSrc\feishu_ws\mod.rs" "$wsRoot\crates\robit-feishu\src\feishu_ws\mod.rs"
-        $lines = @($d.Text -split "`n" | Where-Object { $_ -match '^[-+]' -and $_ -notmatch '^(---|\+\+\+)' })
-        $onlyWording = ($lines.Count -eq 2) -and (@($lines | Where-Object { $_ -match 'crate-wide|module-wide' }).Count -eq 2)
-        Assert ($d.Same -or $onlyWording) `
-            'mod.rs = vendoring header + upstream doc block (delta 1) + body; only the crate-wide->module-wide wording may differ'
+        Assert $d.Same `
+            'mod.rs = vendoring header + upstream doc block (delta 1) + body, byte-identical to the replay'
 
         foreach ($f in @(
                 @{ gen = "$sbSrc\feishu_ws\error.rs"; hand = "$wsRoot\crates\robit-feishu\src\feishu_ws\error.rs"; why = 'error.rs has no delta' },
@@ -268,6 +295,19 @@ try {
                     if ($firstDiff -gt 0) {
                         "`n  first difference at line $firstDiff`n  hand:   $($kept[$firstDiff - 1])`n  replay: $($base[$firstDiff - 1])"
                     }))
+            # Byte-level twin (Task 12 ruling): the line array from Get-Content
+            # drops terminators, so an EOL flip or a trailing-newline difference
+            # OUTSIDE the regions would pass the assertion above. Hash the kept
+            # raw segments instead — the shape the removed zero-diff line had.
+            $handKept = Remove-Regions (Get-Content -Raw -LiteralPath $f.hand) $f.regions 'hand'
+            $genKept = Remove-Regions (Get-Content -Raw -LiteralPath $f.gen) $f.regions 'replay'
+            $hk = Join-Path $tmp "kept-$name-hand.bin"
+            $gk = Join-Path $tmp "kept-$name-gen.bin"
+            [IO.File]::WriteAllBytes($hk, [Text.Encoding]::UTF8.GetBytes($handKept))
+            [IO.File]::WriteAllBytes($gk, [Text.Encoding]::UTF8.GetBytes($genKept))
+            Assert ((Get-FileHash -LiteralPath $hk).Hash -eq (Get-FileHash -LiteralPath $gk).Hash) `
+                "$name outside its registered delta regions is the replay byte-for-byte (EOL / trailing newline included)" `
+                ("hand: $((Get-FileHash -LiteralPath $hk).Hash)`n  replay: $((Get-FileHash -LiteralPath $gk).Hash)")
         }
 
         $gen = Get-ChildItem $sbSrc -Recurse -Filter '*.rs' | Get-Content -Raw

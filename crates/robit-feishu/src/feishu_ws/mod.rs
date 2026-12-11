@@ -7,7 +7,7 @@
 //! is the only guard that holds on stable rustfmt (the `exclude` key in
 //! `.rustfmt.toml` is nightly-only). Upstream improvements go to upstream first,
 //! then re-import per the runbook in [`VENDOR.md`]. Lints are relaxed
-//! crate-wide: the goal here is fidelity to upstream, not style.
+//! module-wide: the goal here is fidelity to upstream, not style.
 #![allow(dead_code, unused_imports)]
 #![allow(clippy::all, clippy::pedantic, clippy::missing_errors_doc)]
 
