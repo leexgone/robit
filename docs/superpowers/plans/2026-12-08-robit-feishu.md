@@ -320,7 +320,7 @@
   - `send_message_sets_idempotency_uuid_on_first_send`（Task 5 的 `send_uuid`）。
   - `edit_uses_patch_and_card_body`：断言 HTTP PATCH、body 只含 `content`。
   - `edit_never_falls_back_to_send`:让 PATCH 返回 429 + `{"code":99991400}`，断言**没有**第二次 POST 到 messages（§2 反目标 + Review Focus）。
-  - `send_uses_per_chat_budget_and_edit_uses_per_message_beat`：连发 5 次 edit 同一条 msg → 只有第 1 次立即通过，其余被推迟 ≥250ms（用 `tokio::time::pause/advance` 断言）；同时另一个 chat_id 的 send 不受影响。
+  - `send_uses_per_chat_budget_and_edit_uses_per_message_beat`：连发 5 次 edit 同一条 msg → 只有第 1 次立即通过，其余被推迟 ≥250ms；同时另一个 chat_id 的 send 不受影响。**r14 订正（不要用 `tokio::time::pause/advance`）**：`SendLimiter::now_ms()` 与平台侧 `now_ms()` 都取 `SystemTime`，`start_paused` 只推进 tokio 虚拟时钟、`SystemTime` 不动 ⇒ `reserve(Final)` 的等待永不缩短，测试会空转或挂死。改法：节拍判定抽成**纯函数** `next_due(prev, now, min) -> Option<Duration>`，用 250ms 精确单测钉死（无时钟依赖）；集成侧用真实小间隔 + `tokio::time::timeout` 包住，断言"第二次 edit 晚于第一次"，并在报告里写清它证明了什么、没证明什么（不主张生产时钟下的 250ms 精度，只主张按 `config.edit_min_interval` 生效）。
   - `best_effort_returns_none_when_budget_saturated`：`reserve(BestEffort)` 被拒 → `Ok(None)` 且 `request_log` 零增长。
   - `rate_limited_response_sets_cooldown_from_reset_header`：429 + `x-ogw-ratelimit-reset: 7` → 后续 `Final` 发送在 7s 内被拒为 `AgentError::RateLimited`。
   - `not_writable_error_is_not_rate_limited`：`400 {"code":230002}` → `err.is_rate_limited() == false`，日志级别 warn 且含 message_id/chat_id/code（不打印 token）。
