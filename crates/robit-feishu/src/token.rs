@@ -18,7 +18,7 @@
 //!
 //! Out of scope here, deliberately: the failure-code families
 //! (`99991661`/`99991663`/`99991665`, 429, …) belong to
-//! `protocol::classify_reject` (Task 5); this module only reports a non-zero
+//! `protocol::classify_reject`; this module only reports a non-zero
 //! `code` with its `code`/`msg` attached. The token is never persisted — a
 //! restart re-fetches (design §6.4).
 //!
@@ -65,7 +65,7 @@ const PREVIEW_CAP: usize = 160;
 
 /// 读错误 body 的字节上限：先钉死尺寸，远端不能用大 body 顶爆内存。
 ///
-/// Task 10 Step 0 从 `platform.rs` 上移到这里——它补的是 Task 4 留下的"读 body 前先设
+/// 从 `platform.rs` 上移到这里——它补的是早期版本留下的"读 body 前先设
 /// 上限"的口子，和 [`PREVIEW_CAP`] 是同一套纪律的两半（一半管**读多少**，一半管
 /// **说多少**），所以放在同一个模块里只留一份实现。
 const BODY_READ_CAP: usize = 512;
@@ -73,9 +73,9 @@ const BODY_READ_CAP: usize = 512;
 /// 只读 body 的前 [`BODY_READ_CAP`] 字节：读多少由我们定，不由远端定。
 ///
 /// `pub(crate)`：入站媒体下载与出站两层（请求被拒 / token 被拒）都要它，而任何一份
-/// 本地复刻都会在下一任务漂掉。
+/// 本地复刻都会在下一次改动时漂掉。
 ///
-/// **上限必须在 `extend_from_slice` 之前算，不是之后**（Task 10 Step 0.3 修的就是这点）：
+/// **上限必须在 `extend_from_slice` 之前算，不是之后**（这里修的就是这点）：
 /// 旧写法 `while bytes.len() < CAP { bytes.extend_from_slice(&chunk) }` 只约束了循环
 /// 轮数，第一个 chunk 多大就吃多少——实测 8 KB 的错误正文会整块进内存（8118 字节），
 /// "512 上限"形同不存在。远端控制的尺寸不能变成我们的分配量。
@@ -129,7 +129,7 @@ fn cache_lifetime(expire: u64) -> Duration {
 /// preview ends in `…`). Design §6.4 forbids a full access token in a log line,
 /// and these strings reach logs — and, through the agent, user-visible replies.
 ///
-/// `pub(crate)` since Task 10 Step 0: the outbound layer and the inbound media
+/// `pub(crate)`: the outbound layer and the inbound media
 /// download need **the same** mask, and `platform.rs` had grown a second
 /// implementation of it. Two copies of a discipline implementation is how they
 /// start drifting, so there is now exactly one (the old
@@ -237,7 +237,7 @@ impl TokenCache {
     /// the `Authorization` header), fetching a fresh one only when the cache is
     /// empty, invalidated, or inside the refresh lead time.
     ///
-    /// Contract for callers (Task 10), all of it deliberate:
+    /// Contract for callers, all of it deliberate:
     /// - **Failures are not cached and not backed off.** A failed fetch returns
     ///   immediately and the next call hits the endpoint again. Single flight
     ///   covers the *success* path only: if the fetch fails while N callers wait,
@@ -309,7 +309,7 @@ impl TokenCache {
                 capped(&e.to_string())
             ))
         })?;
-        // No error-code family here (Task 5 owns that): a rejection carries the
+        // No error-code family here (`classify_reject` owns that): a rejection carries the
         // platform's own code and msg so the caller can log/classify it. `msg` is
         // remote text, so it goes through the same cap and never renders empty.
         if parsed.code != 0 {
@@ -324,7 +324,7 @@ impl TokenCache {
             )));
         }
         // `code: 0` with an empty token must not be cached: the caller would send
-        // `Authorization: Bearer ` and Task 5 would read that back as our own
+        // `Authorization: Bearer ` and `classify_reject` would read that back as our own
         // missing-header bug (99991661).
         if parsed.tenant_access_token.is_empty() {
             return Err(AgentError::InternalError(
@@ -789,7 +789,7 @@ mod tests {
         assert_eq!(hits(&server).await, 1);
     }
 
-    /// M10: pins the window Task 10's retry path actually hits — `invalidate()`
+    /// M10: pins the window the outbound retry path actually hits — `invalidate()`
     /// landing while a fetch is in flight. The in-flight caller still gets its
     /// freshly minted token (safe, and it self-heals), but the entry carries the
     /// pre-invalidation epoch so the **next** call re-fetches. Semantics pinned,
@@ -866,7 +866,7 @@ mod tests {
 
     /// 裁定 9 的正向半边：错误摘要必须**掩蔽 + 截断**。
     ///
-    /// Task 10 Step 0 从 `platform::tests::remote_preview_masks_secret_keys_and_caps_length`
+    /// 从 `platform::tests::remote_preview_masks_secret_keys_and_caps_length`
     /// 搬来并改名：`platform.rs` 那份 `remote_preview` 是本函数逐字相同的复刻，已随
     /// helper 合并删除（两份纪律实现必然漂移）。断言本体一字未改——包括"上限按**字节**
     /// 比"这条，用 `chars().count()` 的话"改成 163 字符"这种回归照样是绿的。
@@ -900,7 +900,7 @@ mod tests {
         );
     }
 
-    /// Step 0.3 的钉子：**读多少由我们定，不由远端定**。旧实现把复查放在
+    /// **读多少由我们定，不由远端定**。旧实现把复查放在
     /// `extend_from_slice` 之后（`while bytes.len() < CAP { chunk → extend_all }`），
     /// 于是远端一次推多大就吃多少——"上限"只约束了循环轮数，没约束单轮摄入量，
     /// 一个 8 KB 的 chunk 就能让"512 字节上限"变成 8192 字节实际占用。

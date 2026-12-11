@@ -1,23 +1,23 @@
 //! `PlatformAdapter` 的飞书实现：适配器、事件泵与长连接 supervisor。
 //!
-//! 入站面按职责拆在三个兄弟模块里——载荷映射 [`crate::inbound_map`]、同步入站桥
-//! [`crate::inbound`]、媒体下载 [`crate::media`]；本模块留**适配器本身**：状态字段、
-//! 事件泵 [`FeishuPlatformAdapter::run_inbound_pump`]、[`FeishuPlatformAdapter::connect`]
+//! 入站面按职责拆在三个兄弟模块里——载荷映射 `crate::inbound_map`、同步入站桥
+//! `crate::inbound`、媒体下载 `crate::media`；本模块留**适配器本身**：状态字段、
+//! 事件泵 `FeishuPlatformAdapter::run_inbound_pump`、[`FeishuPlatformAdapter::connect`]
 //! 起的重启 supervisor，以及 `PlatformAdapter` 的出站面。
 //!
-//! 两条塑造了这套形状的硬约束（详见 [`crate::inbound`] 模块头）：C2 的 3 秒 ACK 窗口
+//! 两条塑造了这套形状的硬约束（详见 `crate::inbound` 模块头）：C2 的 3 秒 ACK 窗口
 //! 把一切 `await` 挤到事件泵里；`Client::run(&self, handler: &H, ..)` 的借用边界把
-//! `Handler` 挤到独立的 [`InboundBridge`](crate::inbound::InboundBridge) 上。
+//! `Handler` 挤到独立的 `crate::inbound::InboundBridge` 上。
 //!
 //! 出站（`send_message` / `edit_message` / 两个节流面 / 上传 / 预算快照）的实现住在
-//! [`crate::outbound`]（Task 11 Step 0 自本文件纯搬移）。`PlatformAdapter` 的 trait impl
+//! `crate::outbound`（自本文件纯搬移）。`PlatformAdapter` 的 trait impl
 //! 块留在这里——同一个 trait 的 impl 块不能跨文件拆，出站三方法按行转发过去。口径本身没动：
 //! 只有卡片形态（裁定 3，没有 text 兜底），edit 绝不回落 send（裁定 5），send 走
 //! per-chat 令牌桶、edit 走 per-message 节拍，两面互不共享（裁定 4）。细节见设计 §6.3。
 //!
-//! 秘密卫生（Task 4/5 立的规矩，Task 10 Step 0 起只有一份实现）：远端响应体只经
-//! [`body_preview`](crate::token::body_preview)（掩蔽 + 截断）进入错误串与日志，
-//! 并且读取前先设上限（[`read_capped`](crate::token::read_capped)）。本模块不打印
+//! 秘密卫生（本 crate 的规矩，全层只有一份实现）：远端响应体只经
+//! `crate::token::body_preview`（掩蔽 + 截断）进入错误串与日志，
+//! 并且读取前先设上限（`crate::token::read_capped`）。本模块不打印
 //! token、不打印 `app_secret`、不回显原始 body。
 
 use std::collections::HashMap;
@@ -68,7 +68,7 @@ impl InboundRef {
 type MediaLane = (mpsc::UnboundedSender<InboundFrame>, JoinHandle<()>);
 
 /// 飞书平台适配器。入站面见 `inbound` / `media` 两个私有模块，出站面见
-/// [`crate::outbound`]（trait impl 留在这里，按行转发过去）。
+/// `crate::outbound`（trait impl 留在这里，按行转发过去）。
 pub struct FeishuPlatformAdapter {
     pub(crate) config: FeishuConfig,
     pub(crate) http: reqwest::Client,
@@ -78,7 +78,7 @@ pub struct FeishuPlatformAdapter {
     rx: Mutex<mpsc::UnboundedReceiver<PlatformEvent>>,
     /// 桥 → 事件泵（无界，理由见模块头）。由 [`Self::take_pump_receiver`] 交给泵。
     pump_rx: StdMutex<Option<mpsc::UnboundedReceiver<InboundFrame>>>,
-    /// 连接状态流，Task 9 的 supervisor 用 [`Self::take_state_receiver`] 取走。
+    /// 连接状态流，由 supervisor 经 [`Self::take_state_receiver`] 取走。
     state_rx: StdMutex<Option<mpsc::UnboundedReceiver<State>>>,
     bridge: Arc<InboundBridge>,
     #[allow(dead_code)] // 与桥共享同一张去重表，留句柄便于诊断
@@ -93,7 +93,7 @@ pub struct FeishuPlatformAdapter {
     /// `message_id`，所以它比 `send_limiters`（按会话数增长）**涨得快一个量级**：一个长期
     /// 运行的群机器人每条回复都留 一项、且永不清理。本期不收口是因为判死/节拍都必须跨
     /// 回合记忆，而消息 id 的唯一可靠淘汰依据是飞书 14 天编辑窗（§6.3 C7）——那需要一个
-    /// 时间轮或按 `created_ms` 的窗口表，与 `dedup::SeenEvents` 同一口径。**收口归 Task 11/12**；
+    /// 时间轮或按 `created_ms` 的窗口表，与 `dedup::SeenEvents` 同一口径。**收口见 `docs/roadmap.md`**；
     /// 升级时顺带把 `at_prefix` 的 String 换成 `Box<str>` 或直接丢弃不再被编辑的条目。
     pub(crate) outbound_msgs: Mutex<HashMap<String, OutboundMsg>>,
     /// **节流面 1**（per-chat 令牌桶，C8 同一用户/群组 5 QPS）：chat_id → limiter。
@@ -138,7 +138,7 @@ pub struct FeishuPlatformAdapter {
 }
 
 impl FeishuPlatformAdapter {
-    /// 组装入站面。Task 9 的 `connect()` 用它，然后
+    /// 组装入站面，`connect()` 用它，然后
     /// `take_pump_receiver` + [`Self::run_inbound_pump`] 起泵、
     /// `take_state_receiver` 把状态流交给 supervisor。
     ///
@@ -411,7 +411,7 @@ impl FeishuPlatformAdapter {
     }
 }
 
-/// 测试期的构造入口（Task 9 之前不接真飞书）。
+/// 测试期的构造入口（生产路径走 `connect()`）。
 #[cfg(test)]
 impl FeishuPlatformAdapter {
     /// 轻量夹具：不碰磁盘，媒体目录指向临时位置（出站用例走 wiremock，不用这个）。
@@ -817,7 +817,7 @@ pub(crate) fn internal(text: String) -> AgentError {
 #[async_trait]
 impl PlatformAdapter for FeishuPlatformAdapter {
     fn capabilities() -> PlatformCaps {
-        // Task 11 调 caps 取值（C13 是行为变更，要进 CHANGELOG），本任务原样转发。
+        // 改 caps 取值是行为变更（C13），须进 CHANGELOG；这里原样转发基座口径。
         PlatformCaps::feishu()
     }
 
@@ -844,13 +844,13 @@ impl PlatformAdapter for FeishuPlatformAdapter {
 
     /// 原地编辑卡片。**绝不回落成 send**（§2 反目标），走**节流面 2**（per-message 节拍），
     /// **从不碰 per-chat 令牌桶**（裁定 4/5）。实现见
-    /// [`FeishuPlatformAdapter::edit_card`](crate::outbound)（Task 11 Step 0 纯搬移）。
+    /// 实现见 `crate::outbound` 的 `edit_card`（纯搬移）。
     async fn edit_message(&self, chat_id: &str, msg_id: &str, text: &str) -> Result<()> {
         self.edit_card(chat_id, msg_id, text).await
     }
 
     /// 上传媒体换资源 key（C12）。实现见
-    /// [`FeishuPlatformAdapter::upload_media`](crate::outbound)（Task 11 Step 0 纯搬移）。
+    /// 实现见 `crate::outbound` 的 `upload_media`（纯搬移）。
     async fn upload_file(
         &self,
         chat_id: &str,
@@ -861,7 +861,7 @@ impl PlatformAdapter for FeishuPlatformAdapter {
     }
 
     /// 发媒体消息，`file_url` 装的是资源 key。实现见
-    /// [`FeishuPlatformAdapter::send_media_card`](crate::outbound)（Task 11 Step 0 纯搬移）。
+    /// 实现见 `crate::outbound` 的 `send_media_card`（纯搬移）。
     async fn send_media_message(
         &self,
         chat_id: &str,
@@ -989,7 +989,7 @@ pub(crate) mod tests {
         assert!(edit.is_err());
     }
 
-    /// 平台标识与 caps（裁定 5；§6.5 的取值在 Task 11 落地）。
+    /// 平台标识与 caps（裁定 5；取值口径见设计 §6.5）。
     #[test]
     fn platform_identity_is_feishu() {
         assert_eq!(FeishuPlatformAdapter::platform_name(), "feishu");
@@ -1027,7 +1027,7 @@ pub(crate) mod tests {
             other => panic!("应是 Message, got {other:?}"),
         }
     }
-    // ===================================================== Task 9: 接线与重启循环
+    // ===================================================== 接线与重启循环
 
     /// 假的 `POST {domain}/callback/ws/endpoint`：`code = 0` 让 vendored 层认为凭据可用，
     /// 但 `data.URL` **不带 `service_id`** —— `client.rs:265` 会在建任何 TCP 连接之前
@@ -1056,7 +1056,7 @@ pub(crate) mod tests {
         server
     }
 
-    /// **本任务最关键的一条**：`connect()` 之后，往桥 `on_event` 投一条事件，
+    /// **接线里最关键的一条**：`connect()` 之后，往桥 `on_event` 投一条事件，
     /// `ChatbotManager::recv_event()` 必须取得到。
     ///
     /// 断言的比较对象是**从 `recv_event()` 取出的那个 `PlatformEvent` 的正文**，
@@ -1690,7 +1690,7 @@ pub(crate) mod tests {
 
     /// 退出码的另一半在 `main.rs`：把致命标志变成**专属**非 0 码。钉的是 main 判定分支的
     /// **源码形状**（`--lib` 里跑不了 `#[tokio::main] fn main`）；真二进制的 exit code 属
-    /// Task 13 冒烟。也就是说：这条证明"main 读了标志、且在优雅收尾之后按标志退出"这段
+    /// 真机冒烟。也就是说：这条证明"main 读了标志、且在优雅收尾之后按标志退出"这段
     /// 代码存在且顺序对，**不**证明真进程实测退出码。
     ///
     /// 评审 M-3 之后要求的是**分流**而不只是"非 0"：致命链路必须与"用户按了两下
@@ -1793,7 +1793,7 @@ pub(crate) mod tests {
     /// `connect()` callsite，于是"我这轮装的订阅者收不收得到那条 warn"取决于测试并发
     /// 顺序——实测 8 轮全量里红过 1 次（`connecting to feishu failed` 收到了，
     /// `connect()` 自己那条没收到）。钉一条日志需要把整个套件串行化，代价不成比例。
-    /// 运行时的日志形状属真机冒烟（设计 §6.9 末段 / Task 13）。
+    /// 运行时的日志形状属真机冒烟（设计 §6.9 末段）。
     #[test]
     fn connect_wires_single_instance_warning_and_never_debug_prints_config() {
         let source = include_str!("platform.rs");
@@ -1857,7 +1857,7 @@ pub(crate) mod tests {
         assert!(rendered.contains("[masked]"), "应走遮蔽 Debug: {rendered}");
     }
 
-    /// `main.rs` 的链条是"漏一环就编不过或静默少一步"的形状（Task 1 就漏过 skill 装配）。
+    /// `main.rs` 的链条是"漏一环就编不过或静默少一步"的形状（曾漏过 skill 装配）。
     /// 二进制本身没法在 --lib 里跑，所以这里按源码顺序钉住每一环（同
     /// `on_event_body_has_no_await_and_no_unwrap` 的源码形状断言）。
     #[test]

@@ -6,12 +6,12 @@
 //!
 //! Shape of the returned bodies: [`build_card_content`] and its siblings return
 //! the value of Feishu's `content` field (a JSON **string**, layer L1), never the
-//! whole request body (L2). Who does what downstream: Task 6 keeps the **byte
-//! budgets** (`shrink_to_card_budget` on L1, `body_over_limit` on L2), Task 10
-//! builds the actual request — it wraps these strings into
+//! whole request body (L2). Who does what downstream: `outbound_budget` owns the
+//! **byte budgets** (`shrink_to_card_budget` on L1, `body_over_limit` on L2),
+//! `outbound` builds the actual request — it wraps these strings into
 //! `{"receive_id_type", "msg_type", "content", "uuid", …}` and fires the HTTP.
 //!
-//! Secret hygiene (plan Task 5 Step 0, the rule Task 4 established): nothing here
+//! Secret hygiene (the rule this module never breaks): nothing here
 //! accepts, stores or interpolates remote text. [`classify_reject`] takes three
 //! already-parsed scalars (`code`/HTTP status/reset header) and its descriptions
 //! are `&'static str` compile-time constants; [`send_uuid`] hashes its tag, so no
@@ -81,7 +81,7 @@ fn im_root(domain: &str) -> String {
 // receive_id_type
 // ===========================================================================
 
-/// Inbound chat-id prefixes written by the event mapping (Task 8).
+/// Inbound chat-id prefixes written by the event mapping in `inbound_map`.
 const USER_PREFIX: &str = "user:";
 /// Group chat prefix (design §6.2).
 const CHAT_PREFIX: &str = "chat:";
@@ -91,7 +91,7 @@ const CHAT_PREFIX: &str = "chat:";
 /// Returns `open_id` for a `user:`-prefixed id, `chat_id` for `chat:`. Anything
 /// else is a malformed id on our side: `AgentError::InternalError`, and the
 /// message reports only the **length** — the id itself is derived from inbound
-/// platform text and must not be echoed (plan Task 5 Step 0).
+/// platform text and must not be echoed.
 pub(crate) fn receive_id_type_for(chat_id: &str) -> Result<&'static str> {
     if chat_id.starts_with(USER_PREFIX) {
         Ok("open_id")
@@ -127,11 +127,11 @@ pub(crate) fn build_card_content(text: &str) -> String {
 /// `msg_type = "text"`. Kept for the media/error paths only — text does not
 /// render Markdown (C5), which is why it is not the reply shape.
 ///
-/// **Task 10 起无人调用**（裁定 3：出站只有卡片，没有 `card_mode`、没有 text 兜底）。
+/// **生产路径无调用方**（裁定 3：出站只有卡片，没有 `card_mode`、没有 text 兜底）。
 /// 留窄口 `allow` 而不是直接删：它是本模块"四种 msg_type content 构造器"完整表的成员，
 /// 与 [`build_image_content`] / [`build_file_content`] 同族，且
 /// `build_text_image_file_content_are_single_key_json` 有用例钉它的形状。真要永久
-/// 放弃 text 形态，正确收口是**连该族用例一起**删（Task 11/12 决定），而不是让出站
+/// 放弃 text 形态，正确收口是**连该族用例一起**删（见 `docs/roadmap.md`），而不是让出站
 /// 哪天悄悄长出第二种形态。
 #[allow(dead_code)] // 裁定 3 砍掉 text 兜底；删除须与同族用例一起收口
 pub(crate) fn build_text_content(text: &str) -> String {
@@ -155,7 +155,7 @@ pub(crate) fn build_file_content(file_key: &str) -> String {
 ///
 /// Two gates share this number, on **different layers**: [`fits_card_budget`]
 /// measures L1 (the card JSON string, i.e. the value of `content`) while
-/// shrinking candidates, and Task 6's `body_over_limit` measures L2 (the whole
+/// shrinking candidates, while `outbound_budget::body_over_limit` measures L2 (the whole
 /// serialized request body), which is the authoritative one.
 pub(crate) const CARD_BODY_BYTE_LIMIT: usize = 30_000;
 
@@ -166,7 +166,7 @@ pub(crate) const CARD_BODY_BYTE_LIMIT: usize = 30_000;
 /// This is *not* the wire size. The text crosses a second JSON layer when it is
 /// embedded into the request body, and every `"`/`\` inside L1 doubles again
 /// there, so `fits_card_budget(l1) == true` does **not** imply the request fits:
-/// L2 is Task 6's `body_over_limit` (see the inflation test for the measured
+/// L2 is `outbound_budget::body_over_limit` (see the inflation test for the measured
 /// gap). Keeping the two functions on different layers is deliberate — do not
 /// "unify" them by feeding L2 here.
 pub(crate) fn fits_card_budget(content_json: &str) -> bool {
@@ -258,7 +258,7 @@ mod code {
 ///
 /// The families differ by **remedy**, and that is the whole point of the split:
 /// a limit that heals by waiting must not be confused with one that never heals.
-/// Mapping onto `AgentError` is Task 10's job — this enum deliberately stays
+/// Mapping onto `AgentError` is the outbound layer's job — this enum deliberately stays
 /// crate-private and platform-shaped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reject {
@@ -274,7 +274,7 @@ pub(crate) enum Reject {
     /// Our own request-building bug. Re-minting a token does not help either, so
     /// this must not reach the retryable paths.
     Permanent(&'static str),
-    /// Unrecognised code. Task 10 reports it as rate limited **and warns that the
+    /// Unrecognised code. The caller reports it as rate limited **and warns that the
     /// bucket is a guess** (§6.4); nothing here pretends to know.
     Unknown,
 }
@@ -292,7 +292,7 @@ const MAX_RETRY_AFTER_SECS: u64 = 3600;
 /// Inputs are the three **already-parsed scalars** the caller can read without
 /// touching the body: the JSON `code`, the HTTP status, and
 /// `x-ogw-ratelimit-reset` in seconds. No response text, no `msg`, nothing
-/// remote-controlled beyond those numbers (plan Task 5 Step 0) — the caller keeps
+/// remote-controlled beyond those numbers — the caller keeps
 /// the body for its own masked/capped logging (`token::body_preview`-style).
 ///
 /// Order is load-bearing: a code that names a non-waiting remedy wins over the
@@ -355,11 +355,11 @@ pub(crate) fn classify_reject(code: i64, http: u16, reset_hdr: Option<u64>) -> R
             "the app token is invalid (99991664): check the app status and the credential type (self-built vs marketplace)",
         ),
         // 网关常在不带 body code 的情况下用 401/403 表达 token 过期——落 Unknown 会让
-        // Task 10 起冷却而不是重取 token。真机口径未定，见设计 §6.4 / §8-3。
+        // 出站会因此起冷却而不是重取 token。真机口径未定，见设计 §6.4 / §8-3。
         0 if matches!(http, 401 | 403) => Reject::TokenInvalid,
         // 未知码：官方频控页说限流回 429（旧接口 400）——状态命中也按频控。
         _ if http == 429 => rate_limited(),
-        // 其余一律 Unknown（Task 10 按频控上报但 warn 明说是猜）。
+        // 其余一律 Unknown（出站按频控上报，但 warn 明说是猜）。
         _ => Reject::Unknown,
     }
 }
@@ -376,7 +376,7 @@ const SEND_UUID_PREFIX: &str = "robit-fs";
 /// most once per hour, ≤50 chars — this is the server-side half of our duplicate
 /// suppression, so a collision would silently drop a reply).
 ///
-/// `turn_tag` is inbound-derived (an event id / chat id, Task 8), so it is
+/// `turn_tag` is inbound-derived (an event id / chat id), so it is
 /// **hashed rather than echoed**: the output is fixed-length, `[a-z0-9_-]` only,
 /// and carries no remote text. Same `(turn_tag, seq)` always yields the same
 /// value; `seq` keeps successive flushes of one turn distinct.
@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn card_envelope_overhead_is_under_120_bytes() {
-        // Task 6's arithmetic premise (design §6.3): the empty-card envelope is
+        // The design 6.3 arithmetic premise: the empty-card envelope is
         // ~100 B, so 7400 chars × 4 B still lands under 30 KB. Pinned byte-for-byte
         // as well, because the budget is spent on this exact overhead (serde_json
         // has no `preserve_order`, so its map keys come out sorted).
@@ -491,7 +491,7 @@ mod tests {
 
     #[test]
     fn build_card_content_is_the_content_field_not_the_request_body() {
-        // Task 6/10 wrap this into `{"receive_id_type","msg_type","content",…}`;
+        // The outbound layer wraps this into `{"receive_id_type","msg_type","content",…}`;
         // leaking request-body keys in here would double-wrap them.
         let json = build_card_content("hi");
         for foreign in ["msg_type", "receive_id", "uuid"] {
@@ -536,7 +536,7 @@ mod tests {
         // 两层 JSON（设计 §3 C10 / §6.3 r9）：L1 = build_card_content 的卡片串（飞书
         // `content` 字段的值），L2 = 真正上线的请求体 `{"content":"<L1>"}`。L1 里每个
         // `"` 和 `\` 在外层再翻一倍，最坏 2×，所以 **L1 ≤ 30000 不蕴含 L2 ≤ 30000**。
-        // fits_card_budget 量的是 L1；L2 闸门是 Task 6 的 `body_over_limit`。
+        // fits_card_budget 量的是 L1；L2 闸门是 `body_over_limit`。
         let text = "\"".repeat(5000) + &"\\".repeat(5000);
         let l1 = build_card_content(&text);
         let l2 = serde_json::json!({ "content": l1 }).to_string();
@@ -577,7 +577,7 @@ mod tests {
 
     #[test]
     fn receive_id_type_error_does_not_echo_the_chat_id() {
-        // 秘密卫生纪律（plan Task 5 Step 0）：the offending id may be
+        // 秘密卫生纪律：the offending id may be
         // the error names the contract, not the payload.
         let err = receive_id_type_for("raw_ou_leakme_unprefixed")
             .unwrap_err()
@@ -638,7 +638,7 @@ mod tests {
 
     #[test]
     fn not_writable_code_beats_a_429_status() {
-        // 互斥优先：不可写码即便配着 429 也必须保持不可写，否则 Task 10 会对
+        // 互斥优先：不可写码即便配着 429 也必须保持不可写，否则出站会对
         // "机器人不在会话"起冷却并无限重试（设计 §6.4：处置互斥）。
         for code in [
             230031, 230072, 230071, 230075, 230002, 234004, 234003, 230017, 230025,
@@ -703,7 +703,7 @@ mod tests {
     #[test]
     fn auth_status_without_code_is_token_invalid() {
         // 网关在 token 过期时常直接回 401/403 而没有可读 `code`；落 Unknown 会让
-        // Task 10 起冷却而不是重取 token。真机口径未定，见设计 §6.4 / §8-3。
+        // 出站会因此起冷却而不是重取 token。真机口径未定，见设计 §6.4 / §8-3。
         for http in [401u16, 403] {
             let got = classify_reject(0, http, Some(30));
             assert_eq!(
@@ -739,7 +739,7 @@ mod tests {
 
     #[test]
     fn reset_header_zero_passes_through_and_huge_value_is_capped() {
-        // `0` means "the window is already over" — pass it through, Task 10 decides.
+        // `0` means "the window is already over" — pass it through, the caller decides.
         assert_eq!(
             classify_reject(230020, 429, Some(0)),
             Reject::RateLimited {

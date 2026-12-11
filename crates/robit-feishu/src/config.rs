@@ -242,7 +242,7 @@ mod tests {
         }
     }
 
-    /// 缺 `[channels.feishu_bot]` 必须报错，且文案点名要补哪一段（Task 9 直接展示它）。
+    /// 缺 `[channels.feishu_bot]` 必须报错，且文案点名要补哪一段——二进制入口直接展示它。
     #[test]
     fn from_config_requires_section() {
         let cfg = parse(

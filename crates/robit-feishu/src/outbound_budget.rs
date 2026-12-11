@@ -15,26 +15,26 @@
 //!                  ├─ 第一道：prepare_outbound（**字符**口径，caps.max_message_length）
 //!                  └─ 第二道：build_card_content(&候选).len()（**L1 字节**口径）
 //!                                     │
-//!                    Task 10: build_card_content → 飞书 `content` 字段的值 = L1
+//!                    出站侧：build_card_content → 飞书 `content` 字段的值 = L1
 //!                                     │
-//!                    Task 10: card_request_body_for(...) → {"receive_id","msg_type","content","uuid"} = L2
+//!                    出站侧：card_request_body_for(...) → {"receive_id","msg_type","content","uuid"} = L2
 //!                                     │
 //!                    body_over_limit（**L2 字节**口径，发前最终闸门）
 //! ```
 //!
 //! 第二道**贴着 L1 预算收尾**，而外层还要再吃"固定 147B + 每处引号/反斜杠 2B + 每个换行
 //! 1B"（见 [`REQUEST_ENVELOPE_ALLOWANCE`] 的实测式子）。"第二道过 ⇒ 终闸过"是否成立**取决于
-//! `caps.max_message_length`**：§6.5 的 7400 已由 Task 11 落地，`L2 ≤ 248 + 4×7400 = 29848 <
+//! `caps.max_message_length`**：§6.5 的 7400 已落地，`L2 ≤ 248 + 4×7400 = 29848 <
 //! 30000` ⇒ 引号/换行类的长回复在字符闸门就闭合了，只剩**控制字符**这一条路要撞终闸回退。
-//! 回退重切的动作归 Task 10。
+//! 回退重切的动作归 outbound 侧。
 //!
-//! 本模块只返回**未过 envelope 的正文**（envelope 归 Task 10 调
+//! 本模块只返回**未过 envelope 的正文**（envelope 由出站侧调
 //! [`build_card_content`]，在这里 envelope 就是双重编码），也不做任何错误映射
 //! （`classify_reject` 在 `protocol.rs`）。
 //!
 //! 编号对齐：设计 §6.3 只提"第二道闸门"（那句写在 `protocol.rs` 里、量的是**序列化后的
 //! 请求体**，且"超限按字节回退重切一次"），对应的谓词是本模块的**终闸**
-//! [`body_over_limit`]，而"回退重切"这个动作归 Task 10。控制器裁定把这道拆成"先按 L1
+//! [`body_over_limit`]，而"回退重切"这个动作归 outbound 侧。控制器裁定把这道拆成"先按 L1
 //! 预收紧（第二道）+ 发前按 L2 复核（终闸）"两步，故本模块的编号比设计多一级。
 
 use robit_chatbot::adapter::PlatformCaps;
@@ -48,7 +48,7 @@ use crate::protocol::{build_card_content, fits_card_budget, CARD_BODY_BYTE_LIMIT
 ///
 /// 理由：第二道只能看到 L1（卡片 JSON 串），而线上真正被飞书计量的是 L2 —— 外面还要再
 /// 包一层 JSON（[`card_request_body_for`] 的 `receive_id` / `msg_type` / `content` / `uuid`），
-/// 并且 L1 里的每个 `"` 和 `\` 在外层再翻一倍（Task 5 实测膨胀系数 ≈1.997×，见
+/// 并且 L1 里的每个 `"` 和 `\` 在外层再翻一倍（实测膨胀系数 ≈1.997×，见
 /// `protocol.rs` 的 `wrapping_the_card_into_a_request_body_inflates_it_past_the_limit`）。
 ///
 /// **L2 与 L1 的差是可以用式子写出来的**（`outer` 与两处增量都由测试实测，见
@@ -66,9 +66,9 @@ use crate::protocol::{build_card_content, fits_card_budget, CARD_BODY_BYTE_LIMIT
 /// 于是头寸的真实**适用面**只有 `512 − 147 = 365` 个转义增量（第二道是**贴着 29488 收尾**的，
 /// 预算自身不留余量；`truncation_marker_is_counted_in_budget` 的贴近断言钉的就是这点）。
 ///
-/// **这 365B 只覆盖"正文自己的转义增量"，不含两样东西**（Task 10 加进来的，别把它们算进头寸）：
+/// **这 365B 只覆盖"正文自己的转义增量"，不含下面两样**（别把它们算进头寸）：
 /// 1. **出站 at 前缀**（群聊 `"<at id=ou_x></at>\n"`：真 open_id 下**原始 33B，L1 里 34B**）——
-///    **它占的是 L1 预算本身，不是从这 365B 里白拿**（Task 10 评审 C-1）：
+///    **它占的是 L1 预算本身，不是从这 365B 里白拿**（评审 C-1）：
 ///    [`bounded_card_body`] 先按 `L1_BYTE_BUDGET - at_prefix_l1_cost(前缀)` 收紧正文，所以
 ///    **"正文 + 前缀 ≤ 29488"成立**。扣的必须是 **escaped 成本**而不是 `.len()`：前缀末尾的
 ///    `\n` 在 L1 里占 2B，按原始长度扣就少扣 1B，这句话会差一字节为假（评审第 1 条）。
@@ -79,14 +79,14 @@ use crate::protocol::{build_card_content, fits_card_budget, CARD_BODY_BYTE_LIMIT
 ///
 /// **能不能靠 365 兜住，取决于 `caps.max_message_length` 是多少**：
 ///
-/// - **过渡期（`max_message_length = 30000` 的预留值，Task 11 之前）**：正文长度不受字符
+/// - **过渡期口径（`max_message_length = 30000` 的预留值）**：正文长度不受字符
 ///   闸门约束，第二道把 L1 贴到 29488，于是几百行带引号/换行的典型长回复**常态化**撞 L2 ——
 ///   `escape_dense_reply_passes_l1_but_fails_l2` 钉的就是那个**过渡期**现象（自建 caps，
 ///   取值不受基座影响；实测过第二道却 `body_over_limit == true`）。
-/// - **§6.5 的设计值 7400 已由 Task 11 落地**（设计 §6.3 r5 的复算）：每个标量在 L2 至多
+/// - **§6.5 的设计值 7400 已落地**（设计 §6.3 r5 的复算）：每个标量在 L2 至多
 ///   **4 字节**（CJK 3、emoji 4、`"`/`\` 4、`\n` 3），于是
 ///   `L2 = 101 + 147 + Σ ≤ 248 + 4×7400 = 29848 < 30000` —— 第二道过就等于终闸过，
-///   **Task 10 不必按"永远要走二次回退"来设计**（这条不等式也是 512 不必调大的依据；
+///   出站侧**不必按"永远要走二次回退"来设计**（这条不等式也是 512 不必调大的依据；
 ///   生产接缝上的引号路径见 `outbound::tests::escape_dense_answer_is_recut_below_the_wire_limit`）。
 /// - **剩下的唯一出路是控制字符**：一个 U+0001 在 L1 是 `\u0001`（6B）、在 L2 是 `\\u0001`
 ///   （7B），4 字节上限不成立；即便第二道把它收到约 4891 字（推算），L2 仍约 34.5KB
@@ -112,7 +112,7 @@ const MAX_SHRINK_ITERATIONS: usize = 64;
 /// 字节数**落进预算为止，返回**未过 envelope 的正文**。
 ///
 /// `at_prefix_len` 是要拼在正文**之前**的出站 at 前缀字节数（单聊与编辑传 `0`）。预算是
-/// `L1_BYTE_BUDGET - at_prefix_len`：前缀计入预算而非白拿（Task 10 评审 C-1），因为本函数
+/// `L1_BYTE_BUDGET - at_prefix_len`：前缀计入预算而非白拿（评审 C-1），因为本函数
 /// **贴着预算收尾**，前缀不计入就会把 L1 顶出上界（release 由 L2 兜住，debug 直接 panic）。
 /// 传 `0` 时行为与旧版逐字节一致。
 ///
@@ -120,7 +120,7 @@ const MAX_SHRINK_ITERATIONS: usize = 64;
 ///
 /// - `build_card_content(&out).len() <= CARD_BODY_BYTE_LIMIT - REQUEST_ENVELOPE_ALLOWANCE`
 ///   —— 边界取"包含"，与 `protocol::fits_card_budget` 的 `<=` 以及设计 §6.3"超过 30000
-///   才回退"同一严格性（裁定语的 `<` 与 brief 的 `<=` 冲突，按 `<=` 落地，差一字节）；
+///   才回退"同一严格性（设计裁定语写 `<`，实现按 `<=` 落地，差一字节）；
 /// - 截断点落在 char 边界上，绝不劈开标量（[`head_chars`] 只按 `char_indices` 偏移切）；
 /// - **`caps.max_message_length != 0` 时** `out.chars().count() <= caps.max_message_length`：
 ///   `TRUNCATION_MARKER` 自身占的 13 个字符、以及它在 L1 里占的字节，都算进预算（先拼标记
@@ -132,9 +132,9 @@ const MAX_SHRINK_ITERATIONS: usize = 64;
 ///
 /// **第二道过 ≠ 终闸（L2）过 —— 取决于 caps 取值**：预算把正文贴到 29488，而外层还要再吃
 /// 147B + 每处引号/反斜杠 2B（见 [`REQUEST_ENVELOPE_ALLOWANCE`] 的公式与 caps 条件式说明）。
-/// §6.5 的 7400 落地后（Task 11），引号/换行类正文在字符闸门就闭合了
+/// §6.5 的 7400 落地后，引号/换行类正文在字符闸门就闭合了
 /// （`248 + 4×7400 = 29848 < 30000`），只剩控制字符这一条路会撞终闸。
-/// 调用方（Task 10）仍必须在 [`card_request_body_for`] 之后用 [`body_over_limit`] 复核并保留回退。
+/// 调用方仍必须在 [`card_request_body_for`] 之后用 [`body_over_limit`] 复核并保留回退。
 ///
 /// `shortcut:` 两处已知的保守近似，升级时机都在设计 §6.3 / roadmap：
 /// 1. 每轮砍字按 **4 字节/scalar** 估，而 L1 的实际上限是 **6 字节**（控制字符编成
@@ -152,7 +152,7 @@ pub(crate) fn shrink_to_card_budget(
     // 第一道：字符闸门（基座口径，含 Markdown 投影）。这里要的是**单条卡片**的正文，所以
     // 取第一段——飞书是可编辑平台（`PlatformCaps::feishu().supports_edit == true`），
     // `prepare_outbound` 在编辑平台上只截断不分段，恒为一段。传入非编辑 caps 时后续段会被
-    // 丢弃，那是调用方的 caps 用错了（Task 10 传 feishu caps）；下面的 debug_assert 把这种
+    // 丢弃，那是调用方的 caps 用错了（这里要传 feishu caps）；下面的 debug_assert 把这种
     // 静默丢段变成开发期可见的失败。
     let prepared = prepare_outbound(text, caps);
     debug_assert_eq!(
@@ -221,11 +221,11 @@ pub(crate) fn shrink_to_card_budget(
 
 /// 拼出 `POST /im/v1/messages` 的**卡片请求体 JSON**（L2），供 [`body_over_limit`] 计量。
 ///
-/// Task 10 发送与本地计量都必须走这里：外层键集合与 id/uuid 的真实长度决定了 L2 相对 L1
+/// 发送与本地计量都必须走这里：外层键集合与 id/uuid 的真实长度决定了 L2 相对 L1
 /// 的净增（本模块测试实测 147B），拼装的形状一改，那个数和终闸判定就一起跟着变——把拼装
 /// 收在一个函数里，才不会出现"测试用手工串、线上用另一个串"的假精度。
 ///
-/// **名字里的"card"是承重的**（Task 10 Step 3.5 把它从通用名 `request_body_for` 改过来）：
+/// **名字里的"card"是承重的**（刻意不用通用名 `request_body_for`）：
 /// `msg_type` 在本函数里**硬编码 `"interactive"`**，而 `outer = 147` 与净头寸 `365` 两个
 /// 实测值正是**在 `msg_type = "interactive"` 这个形状上**量出来的。通用名会让下一个调用方
 /// 以为它是个中立拼装器，顺手塞进别的 msg_type，那 147/365 立刻变成"描述一条没人发送的
@@ -365,7 +365,7 @@ pub(crate) fn at_prefix_l1_cost(at_prefix: &str) -> usize {
 /// 不回收正文（每轮 edit 重新收紧）。保留而不是删掉：没有别的办法从外部观察收紧结果。
 ///
 /// `wrap` 是信封拼装器：POST 用 [`card_request_body_for`]、PATCH 用 [`card_edit_request_body`]。
-/// 两条路共用同一套字节纪律，这正是 Step 3.5 要防的——出站体一旦由调用方手搓 `json!`，
+/// 两条路共用同一套字节纪律，这正是收口在本函数要防的——出站体一旦由调用方手搓 `json!`，
 /// `101 / 147 / 365` 三处测量立刻退化成"描述一条没人发送的请求体"。
 ///
 /// 出站 at 前缀（群聊 @ 回发送者）**在这里拼、拼在 L1 收紧之后**：`prepare_outbound` 的
@@ -380,7 +380,7 @@ pub(crate) fn bounded_card_body<W: Fn(&str) -> String>(
     text: &str,
     wrap: W,
 ) -> (String, String) {
-    // **前缀计入 L1 预算**（Task 10 评审 C-1）。`shrink_to_card_budget` 是**贴着**预算
+    // **前缀计入 L1 预算**（评审 C-1）。`shrink_to_card_budget` 是**贴着**预算
     // 收尾的，前缀若在收缩之后白加这 34B，L1 就会落在 (29488-34, 29488] 这段格子里越过
     // 上界：release 有 L2 回退兜住（线上不炸），但层间不变量被违反，且 debug 构建直接
     // panic —— `group_at_prefix_is_counted_in_the_l1_budget` 钉的就是这个。
@@ -399,8 +399,8 @@ pub(crate) fn bounded_card_body<W: Fn(&str) -> String>(
     );
     let mut body = wrap(&build_card_content(&card_text));
 
-    // 终闸（L2）回退重切。**这是控制字符兜底路径，不是常态**：caps 落到设计值 7400（Task 11
-    // 已按 §6.5 落地）之后
+    // 终闸（L2）回退重切。**这是控制字符兜底路径，不是常态**：caps 落到设计值 7400
+    // （§6.5 的口径）之后
     // `L2 ≤ 101 + 147 + 4×7400 = 29848 < 30000`（见 `REQUEST_ENVELOPE_ALLOWANCE` 与设计
     // §6.3 r5），只有"每标量在 L2 占 7 字节的控制字符"还能越过（生产接缝那条：
     // `outbound::tests::control_char_answer_still_needs_the_l2_recut_at_production_caps`）。
@@ -434,7 +434,7 @@ const MAX_L2_ROUNDS: usize = 16;
 
 /// 终闸（**L2**）：整个序列化后的请求体是否已超飞书硬限。
 ///
-/// Task 10 在 [`card_request_body_for`] 拼出请求体之后、发 HTTP 之前调用——它量的是包含
+/// 出站侧在 [`card_request_body_for`] 拼出请求体之后、发 HTTP 之前调用——它量的是包含
 /// `receive_id` / `msg_type` / `uuid` 的整个 POST body，是第二道（L1）覆盖不到的那层
 /// 转义膨胀的最终兜底。边界与 `protocol::fits_card_budget` 一致：**`<=` 通过**。
 ///
@@ -460,7 +460,7 @@ mod tests {
     use robit_chatbot::adapter::MarkdownFeatures;
 
     /// 自建 caps：刻意**不读** `PlatformCaps::feishu()` 的 `max_message_length`——本模块要
-    /// 同时钉住 7400（§6.5 的设计值，Task 11 已落地）与 30000（预留值，`escape_dense_*` /
+    /// 同时钉住 7400（§6.5 的设计值，已落地）与 30000（预留值，`escape_dense_*` /
     /// `control_chars_*` 靠它复现"第二道贴预算收尾仍破终闸"那个格子）两种口径，基座取值
     /// 怎么变都不影响这里的算术。
     /// 形状照 `robit-chatbot/src/outbound.rs` 测试区的 `edit_caps(max_len)`；字段逐条
@@ -481,7 +481,7 @@ mod tests {
         build_card_content(body).len()
     }
 
-    /// L2 请求体的拼装**必须走生产函数** [`card_request_body_for`]（Task 10 也用它），否则
+    /// L2 请求体的拼装**必须走生产函数** [`card_request_body_for`]（出站发送路径也用它），否则
     /// "外层净增 147B"只是测试里手搓的假精度。id 取真实长度（`oc_` + 32 hex），uuid 取
     /// [`send_uuid`] 的产物（设计 §6.4 的 ≤50 字符形态）。
     const FIXTURE_RECEIVE_ID: &str = "oc_a0deea595d5f4f15c0e3a4d33ac59d2b";
@@ -798,11 +798,7 @@ mod tests {
         // 结构字符被再转义。头寸要为它留出足够余量。
         let l1 = build_card_content("");
         let outer = outer_overhead();
-        assert_eq!(
-            l1.len(),
-            101,
-            "空信封 101B 是 §6.3 算术的前提（Task 5 实测）"
-        );
+        assert_eq!(l1.len(), 101, "空信封 101B 是 §6.3 算术的前提（实测）");
         assert_eq!(
             outer,
             147,
@@ -830,7 +826,7 @@ mod tests {
         assert_eq!(
             REQUEST_ENVELOPE_ALLOWANCE - outer,
             365,
-            "第二道贴着预算收尾，超出这个转义增量就必须靠 Task 10 的 L2 回退"
+            "第二道贴着预算收尾，超出这个转义增量就必须靠 L2 回退"
         );
     }
 
@@ -860,7 +856,7 @@ mod tests {
     fn escape_dense_reply_passes_l1_but_fails_l2() {
         // 真·典型的长回复：几百行代码式文本，每行带引号与换行。**不需要**任何对抗性输入，
         // 第二道按 L1 贴着 29488 收尾，外层再转义一次就把 L2 顶过 30000。
-        // 这条是给 Task 10 的输入：第二道过 ≠ 终闸过，撞到这里必须回退重切，不能只 warn。
+        // 这条给的是出站侧输入：第二道过 ≠ 终闸过，撞到这里必须回退重切，不能只 warn。
         let caps = card_caps(30_000);
         let text = (0..1100)
             .map(|i| format!("let msg{i} = \"第{i}行说明\"; // 注释\n"))
@@ -890,7 +886,7 @@ mod tests {
         );
         assert!(
             body_over_limit(&body),
-            "典型 29KB 级密集回复本应撞终闸（Task 10 得回退）：l1={}, l2={}",
+            "典型 29KB 级密集回复本应撞终闸（要靠 L2 回退）：l1={}, l2={}",
             l1.len(),
             body.len()
         );
@@ -966,7 +962,7 @@ mod tests {
     /// **C9 的出站钉子**：`bounded_card_body` 必须真的先跑 `prepare_outbound`
     /// （字符闸门 + Markdown 投影），而不只是把字节压进预算。
     ///
-    /// 这条是被 Task 10 变异测试逼出来的：把 `shrink_to_card_budget` 换成裸正文，
+    /// 这条是被变异测试逼出来的：把 `shrink_to_card_budget` 换成裸正文，
     /// 出站侧"请求体 < 30000B"的用例**照样全绿**——因为 L2 回退重切独立地把字节数兜住了。
     /// 也就是说"字节有界"这个断言证不了"字符闸门与投影跑过"，删掉 C9 契约没人会红。
     ///

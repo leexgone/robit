@@ -9,8 +9,8 @@
 //! `load_config` → `init_logging` → LLM 客户端 → skill 装配 → 工具注册 →
 //! `FeishuConfig` → `connect` → `ChatbotManager` → 关停监视 → `run` → 收尾。
 //!
-//! 出站（发消息 / 编辑卡片）在 Task 10 落地；在那之前本二进制**收得到但回不出**
-//! （`send_message` / `edit_message` 返回显式 `Err`，不是 panic）。
+//! 出站（发消息 / 编辑卡片）也挂在本二进制这条链上：`send_message` /
+//! `edit_message` 的任何失败都返回显式 `Err`，不是 panic。
 
 use std::sync::Arc;
 

@@ -1,8 +1,8 @@
 //! 入站**媒体下载**（C11/C12）：把事件里的资源 key 换成本地文件。
 //!
-//! Task 10 Step 0 四分拆从 `platform.rs` 搬来，**行为逐字未变**；掩蔽 helper 与
-//! `read_capped` 则按同一步骤的第 2 条**合并上移**到 [`crate::token`]——Task 4/5/8
-//! 各留了一份掩蔽实现就是"多份纪律实现必然漂移"的开始，这里只引用、不再复刻。
+//! 本模块是 `platform.rs` 四分拆的产物，**行为逐字未变**；掩蔽 helper 与
+//! `read_capped` 已**合并上移**到 [`crate::token`]：
+//! 各留一份掩蔽实现就是"多份纪律实现必然漂移"的开始，这里只引用、不再复刻。
 //!
 //! 为什么下载在这里而不在 [`crate::inbound`] 的 `on_event` 里：`on_event` 是同步 fn，
 //! 坐在 C2 的 3 秒 ACK 窗口上；下载要发 HTTP、要写盘，只能落在事件泵。泵由
@@ -13,7 +13,7 @@
 //! **测试时钟警告**：本 crate 的 `reqwest` client 带真实 `connect_timeout`/`read_timeout`，
 //! 而 `now_ms()` 与 `SendLimiter` 都走 `SystemTime`。`#[tokio::test(start_paused = true)]` 只
 //! 推进 tokio 的虚拟时钟 ⇒ **凡走网络路径的用例禁用 `start_paused`**，否则请求会被瞬间超时
-//! 打回、断言拿到 `0 次请求` 这种假信号（Task 10 实测踩过）。虚拟时钟只用于纯 `TokenCache
+//! 打回、断言拿到 `0 次请求` 这种假信号（实测踩过）。虚拟时钟只用于纯 `TokenCache
 //! + wiremock` 且自己不带超时的用例。
 
 use robit_agent::error::Result;
@@ -113,7 +113,7 @@ impl FeishuPlatformAdapter {
                 .and_then(|v| v.get("code").and_then(Value::as_i64))
                 .unwrap_or(0);
             let reject = classify_reject(code, status.as_u16(), None);
-            // Step 0.5：命中 token 失效族**必须**作废缓存，否则被提前踢掉的 token
+            // 命中 token 失效族**必须**作废缓存，否则被提前踢掉的 token
             // 要等到自己的 TTL（最长 6900s）才换新的，这期间每一条入站媒体都失败，
             // 而且日志和"应用没进群"（234004，NotWritable 族）长得一模一样。
             // 其余四族一律不作废：频控要等、不可写要人来处理、Permanent 是我们的
@@ -822,7 +822,7 @@ mod tests {
         handle.abort();
     }
 
-    /// Step 0.5 的钉子：入站媒体命中 `Reject::TokenInvalid` 必须作废 token 缓存。
+    /// 失效族钉子：入站媒体命中 `Reject::TokenInvalid` 必须作废 token 缓存。
     ///
     /// 不作废的后果：token 被提前踢掉（改密 / 后台停用 / 租户切换）之后，缓存要等到
     /// 自己的 TTL（最长 6900s）才刷新，这期间**每一条**入站媒体都失败；而日志里它

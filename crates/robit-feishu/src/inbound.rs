@@ -1,6 +1,6 @@
 //! 长连接 → 事件泵 的**入站桥**（[`Handler`] 的实现处）。
 //!
-//! Task 10 Step 0 四分拆从 `platform.rs` 搬来，**行为逐字未变**。载荷映射在
+//! 本模块是 `platform.rs` 四分拆的产物，**行为逐字未变**。载荷映射在
 //! [`crate::inbound_map`]，适配器与事件泵在 [`crate::platform`]；这里只有那座桥。
 //!
 //! 塑造这个模块形状的两条硬约束：
@@ -11,7 +11,7 @@
 //!    返回后**无条件**回 `{"code":200}` —— 有界队列满即丢 = 已 ACK = 永久丢消息。
 //! 2. **`Handler` 挂在 [`InboundBridge`] 上，不挂在适配器上**：`Client::run(&self,
 //!    handler: &H, ..)` 把 `&H` 借给整个会话循环，挂在适配器上会与适配器自身的
-//!    可变方法形成借用冲突（前序任务核实过的边界）。
+//!    可变方法形成借用冲突（vendored 层 `Client::run` 的签名边界）。
 //!
 //! 设计：`docs/robit-rfc-feishu-bot-design.md` §6.2。
 
@@ -31,7 +31,7 @@ use crate::inbound_map::{build_chat_message, event_type_of};
 /// **偏离裁定 2 的字段形状之处**（那里写的是 `tx: UnboundedSender<PlatformEvent>`）：
 /// 媒体下载端点是 `/im/v1/messages/{message_id}/resources/{file_key}`（C11/C12），
 /// 必须 `message_id` 与 `file_key` **成对**，而 `PlatformEvent::Message` 里没有任何
-/// 地方能带上 message_id（`ChatMessage` 是基座公共类型，本任务不许改它）。
+/// 地方能带上 message_id（`ChatMessage` 是基座公共类型，宿主侧不改它）。
 /// 用"chat_id → 最近一条 message_id"兜则会在同会话连着两条带媒体消息时拿错 id
 /// （撞 `234003`，媒体白丢）。所以让 id 与事件同帧投递；除多包一层外，
 /// 桥的其余形状（`tx` / `seen` / `state_tx` 三个字段、Handler 不挂在适配器上）不变。
@@ -106,9 +106,9 @@ impl Handler for InboundBridge {
     }
 
     fn on_state(&self, state: State) {
-        // 只做通道投递：Task 9 的 `observe_states` 把它取干并落日志（外加"连上过"的清零
+        // 只做通道投递：supervisor 的 `observe_states` 把它取干并落日志（外加"连上过"的清零
         // 信号）。事件通道上的 `PlatformEvent::Disconnected` **只**由 supervisor 在永久
-        // 错误时投——照状态投事件会让基座在每次网络抖动时拆掉全部会话（Task 10 加出站时
+        // 错误时投——照状态投事件会让基座在每次网络抖动时拆掉全部会话（扩展出站时
         // 别顺着这条注释往这里补事件）。
         let _ = self.state_tx.send(state);
     }
@@ -254,7 +254,7 @@ pub(crate) mod tests {
         bridge.on_event(ws_event(json!({"event": "不是对象"})));
     }
 
-    /// `on_state` 把状态投给 supervisor（Task 9 用它生成 Disconnected）。
+    /// `on_state` 把状态投给 supervisor，supervisor 据此生成 Disconnected。
     #[test]
     fn bridge_forwards_connection_states() {
         let mut fx = bridge_fixture();

@@ -1,6 +1,6 @@
 //! 入站事件的**纯函数映射**：飞书 `im.message.receive_v1` 载荷 → `ChatMessage`。
 //!
-//! Task 10 Step 0 四分拆从 `platform.rs` 搬来，**行为逐字未变**。这里只有"拿一个
+//! 本模块是 `platform.rs` 四分拆的产物，**行为逐字未变**。这里只有"拿一个
 //! `serde_json::Value` 换另一个值"的纯函数：没有 IO、没有 `async`、没有状态。
 //!
 //! 单独立模块的理由是静态的：`Handler::on_event` 坐在 C2 的 3 秒 ACK 窗口上（见
@@ -21,7 +21,7 @@ const EVENT_TYPE_MESSAGE: &str = "im.message.receive_v1";
 const AT_PLACEHOLDER: &str = "@_user_";
 /// 剥完 @ 之后正文为空时的提示。
 ///
-/// 选"最小提示"而不是空串的依据（grep 结论见 task-8 报告）：基座
+/// 选"最小提示"而不是空串的依据：基座
 /// `ChatbotManager::handle_message`（`robit-chatbot/src/manager.rs:427-553`）**没有
 /// 空文本丢弃分支**——空串会一路走到 `route_user_input`，变成一条空 user message
 /// 进模型，档案标题再回落成 `"feishu 会话"`（同文件 `:1434`）。也就是说空串不是

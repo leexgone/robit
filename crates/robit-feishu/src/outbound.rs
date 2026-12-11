@@ -1,6 +1,6 @@
 //! 出站面：卡片发送、原地编辑、上传与媒体、宿主可读的 per-chat 预算快照。
 //!
-//! **Task 11 Step 0 自 [`crate::platform`] 纯搬移**（0 行为变更）：Task 10 把出站写进了
+//! **自 [`crate::platform`] 纯搬移**（0 行为变更）：出站码原先写在
 //! `platform.rs`，让它长回 3500+ 行；本模块照 `inbound.rs` / `media.rs` 的既有分法接走
 //! 出站生产码与它的测试尾巴。`PlatformAdapter` 的 trait impl 块**不能跨文件拆分**，所以
 //! 它留在 [`crate::platform`] 里，`edit_message` / `upload_file` / `send_media_message`
@@ -33,7 +33,7 @@ use crate::token::{body_preview, read_capped_to, OUTBOUND_BODY_READ_CAP};
 /// 出站一条消息的形态：`edit_message` 据此决定肯不肯 PATCH（C7 的卡片更新接口只对
 /// 卡片合法），并据此**拒绝编辑自己没发过的 id**。
 ///
-/// Task 10 裁定 2 定义（计划里写"Task 8 的"是错的，Task 8 只做了入站）。
+/// 可编辑集合是设计裁定 2 的口径，不是"有 text 形态就能编"。
 /// 只有 `Card` 可编辑：本期出站没有 text/post 形态（裁定 3"没有 text 兜底"），
 /// 媒体消息（`image` / `file`）飞书没有原地更新接口，一律拒绝编辑。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +180,7 @@ pub(crate) const IMAGE_UPLOAD_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// "最大长度 64 字符"这条数据校验规则写的是**自定义 `user_id`**，而 `open_id` **没有公布
 /// 长度上限**；官方给出的 open_id 示例一律是 `ou_` + 32 位 hex（35 字符）。所以 64 = 观察值
 /// 35 向上取整到一个宽裕的界，既放过一切真实 open_id，又不给远端塞进超长文本的机会。
-/// **真机核对项已记在 §8-3 / 报告 Concerns**（Task 13）。
+/// 真机 `open_id` 长度仍是待核对项，见设计 §8-3。
 ///
 /// 字符集只放 `[A-Za-z0-9_-]`：这条才是真正挡住注入的臂——open_id 来自入站事件（远端可控），
 /// 而它会被拼进**我们主动发出**的卡片正文。有了字符集白名单，长度上限只是第二道保险；
@@ -271,7 +271,7 @@ struct RejectCtx<'a> {
     /// 只有走那个桶的路径（send / 媒体）才可以。`PATCH` 回 429 说的是"这张卡片
     /// 5 QPS 超了"（C8 的第三个配额域），跟"能不能再往这个会话发新消息"无关；
     /// 拿它去冷却发送端就把两个互不共享的节流面**焊在一起**了——一次密集的
-    /// 原地编辑会让后续答案集体排队 `RateLimited`（Task 10 变异测试 M1 抓到的正是这个）。
+    /// 原地编辑会让后续答案集体排队 `RateLimited`（变异测试 M1 抓到的正是这个）。
     arms_send_bucket: bool,
 }
 
@@ -422,7 +422,7 @@ impl FeishuPlatformAdapter {
     {
         let token = match self.tokens.bearer().await {
             Ok(token) => token,
-            // token 端点自己失败：Task 4 已把它报成 InternalError（带 code + 掩蔽摘要）。
+            // token 端点自己失败：`token` 已把它报成 InternalError（带 code + 掩蔽摘要）。
             Err(err) => return Attempt::Rejected(err, None),
         };
         let response = match build(&token).send().await {
@@ -637,7 +637,7 @@ impl FeishuPlatformAdapter {
         let at_prefix = self.group_at_prefix(chat_id).await;
         let fingerprint = Self::body_fingerprint(text);
         let uuid = self.next_send_uuid_for(chat_id, Some(fingerprint)).await;
-        // 请求体**必须**由 outbound_budget 产出（裁定 6 / Step 3.5）：L1 收紧、at 前缀、
+        // 请求体**必须**由 outbound_budget 产出（裁定 6）：L1 收紧、at 前缀、
         // L2 终闸回退重切全在那一个函数里，手搓 json! 会让 147/365 变成假精度。
         let caps = Self::capabilities();
         let (body, card_text) =
@@ -986,7 +986,7 @@ impl FeishuPlatformAdapter {
 }
 
 /// 出站的 inherent 实现：`platform.rs` 的 trait impl 转发到这里，让"出站面"整体只住在一个
-/// 文件里（Task 11 Step 0）。
+/// 文件里。
 impl FeishuPlatformAdapter {
     /// 原地编辑卡片。**绝不回落成 send**（§2 反目标），走**节流面 2**
     /// （per-message 节拍），**从不碰 per-chat 令牌桶**（裁定 4/5）。
@@ -1222,7 +1222,7 @@ mod tests {
 
     use super::*;
 
-    // ===================================================== Task 10: 出站 send / edit
+    // ===================================================== 出站 send / edit
 
     /// 把 `feishu_config` 调成"只留节拍、别把用例拖慢"的出站预算：
     /// `min_interval = 0` + 大窗口 ⇒ `reserve` 一律立刻通过，节流相关的断言
@@ -1775,11 +1775,11 @@ mod tests {
         assert!(!text.contains("secret_test"), "不得回显 app_secret: {text}");
     }
 
-    // -------------------------------------------------------- Step 3.5 / 3.6 断言
+    // -------------------------------------------------------- 双重闸门与终闸回退断言
 
-    /// Step 3.6：**引号密集**的长回复在 §6.5 的 7400 落地后走的是哪一道闸门。
+    /// **引号密集**的长回复在 §6.5 的 7400 落地后走的是哪一道闸门。
     ///
-    /// Task 6 的真机口径是"14000 个引号能过 L1=28101 却让请求体到 56244B"，那时
+    /// 早前的真机口径是"14000 个引号能过 L1=28101 却让请求体到 56244B"，那时
     /// `max_message_length` 还是预留值 30000 ⇒ 只能靠 L2 回退重切兜。**7400 落地之后**
     /// 这条路在字符闸门就被砍成 7400 个引号 + `…`：每个引号在卡片 JSON 里要写成 `\"`
     /// 占 2B ⇒ L1 = 101 + 2×7400 = 14901 ≈ 14.9KB，落进 29488 的头寸不触发 L1 收紧；
@@ -2054,9 +2054,9 @@ mod tests {
     /// 过期 token：invalidate → 重取 → 重试一次即成功。请求总数可点数：
     /// token 端点 2 次 + messages 端点 2 次 = **4 次**。
     ///
-    /// **brief Step 1 写的"总请求数 = 3"算漏了一次**：第一次被拒与第二次成功是两条
+    /// **"总请求数 = 3"这种口径算漏了一次**：第一次被拒与第二次成功是两条
     /// 独立请求（1 bearer + 1 messages 被拒 + 1 bearer + 1 messages 成功）。这里按
-    /// 真实可点数的 4 断言，并在报告里标注该订正。
+    /// 真实可点数的 4 断言，而不是 3。
     #[tokio::test]
     async fn token_expiry_code_refetches_once() {
         let (server, token_hits) = rotating_token_server().await;
@@ -2364,7 +2364,7 @@ mod tests {
         assert!(!err.is_rate_limited(), "{err}");
     }
 
-    // ------------------------------------------------------------ 预算可见性（Step 6）
+    // ------------------------------------------------------------ 预算可见性
 
     #[tokio::test]
     async fn outbound_state_reports_the_per_chat_budget() {
@@ -2396,7 +2396,7 @@ mod tests {
         assert_eq!(adapter.outbound_state("chat:oc_other").await.window_used, 0);
     }
 
-    /// 预算满 + 冷却同时可见（Step 6 要求的"预算满时 cooldown_remaining 有值"）。
+    /// 预算满 + 冷却同时可见（口径要求：预算满时 `cooldown_remaining` 必须有值）。
     #[tokio::test]
     async fn outbound_state_reports_cooldown_when_window_saturated_and_throttled() {
         let server = fake_feishu().await;
@@ -2423,7 +2423,7 @@ mod tests {
         assert_eq!(state.window_capacity, 1);
     }
 
-    /// **Task 11 Step 6**：`throttle.enabled = false` 时 `SendLimiter::reserve` 直接放行，
+    /// **`enabled` 字段的理由**：`throttle.enabled = false` 时 `SendLimiter::reserve` 直接放行，
     /// 但 `note_throttled` 照样写 `cooldown_until_ms` 原子值 ⇒ 宿主读到
     /// `cooling_down = true` 而发送其实不受阻。补 `enabled` 字段让宿主能分辨（照
     /// `robit-wechat` 的 `OutboundState::enabled`：节流关掉时窗口/冷却数字仅供参考）。
@@ -2526,7 +2526,7 @@ mod tests {
         );
     }
 
-    /// **两个节流面隔离的直接钉子**（Task 10 变异测试 M1 抓到的真 bug）。
+    /// **两个节流面隔离的直接钉子**（变异测试 M1 抓到的真 bug）。
     ///
     /// PATCH 回 429 说的是"这张卡片刷得太快"（C8 单卡片 5 QPS），与"能不能再往这个
     /// 会话发新消息"无关。若 edit 的频控处置去碰 per-chat 令牌桶，一次密集的原地编辑
@@ -2577,7 +2577,7 @@ mod tests {
         assert_eq!(again.msg_id, "om_iso");
     }
 
-    /// **C-1 的复现/回归钉子**（Task 10 评审）。
+    /// **C-1 的复现/回归钉子**。
     ///
     /// 群聊出站把 `<at id=ou_x></at>\n`（真 open_id 下原始 33B / **L1 里 34B**）拼在 L1 收紧
     /// **之后**，而 `shrink_to_card_budget` 是**贴着**预算收尾的 ⇒ L1 落在
@@ -2588,7 +2588,7 @@ mod tests {
     /// 断言有三处：不 panic、请求体仍在硬限内、且**群聊保留的正文比单聊同输入短**
     /// （差值 ≈ 前缀字节）——最后这条证明确实是"前缀计入预算"，而不是碰巧没崩。
     ///
-    /// **夹具口径（Task 11 随 §6.5 的 7400 更新）**：这条要的是"**字节闸门贴着预算收尾**"
+    /// **夹具口径**：这条要的是"**字节闸门贴着预算收尾**"
     /// 那个格子。纯中文正文在 caps=7400 时先被**字符闸门**砍到 7400 字符（含末尾那个
     /// `…`，见 [`escape_dense_answer_is_recut_below_the_wire_limit`] 的等长断言），
     /// L1 ≈ 22.3KB，第二道根本不触发，前缀格子随之消失（实测差值 1B），所以换成 emoji：
@@ -3254,7 +3254,7 @@ mod tests {
         );
     }
 
-    /// **I-3**：Step 3.5 的守卫不能自指涉。
+    /// **I-3**：终闸守卫不能自指涉。
     ///
     /// 原先先从**收到的 body** 里解析字段、再喂回 `card_request_body_for` 重算 ⇒ 手搓
     /// `json!({...})` 也照样绿（字段本来就从那里来的）。这里改成**测试侧独立预言**，

@@ -4,9 +4,9 @@
 //! platform (WebSocket long connection for inbound events + HTTP `im/v1` for
 //! outbound messages) and ships the `robit-feishu` binary.
 //!
-//! Public surface is intentionally narrow (design §6.1): [`FeishuConfig`] now,
-//! plus `FeishuPlatformAdapter` when the adapter lands — `dedup` / `platform`
-//! come with Tasks 8–10. Design: docs/robit-rfc-feishu-bot-design.md.
+//! Public surface is intentionally narrow (design §6.1): [`FeishuConfig`] and
+//! `FeishuPlatformAdapter`, plus the internal `dedup` / `inbound` / `outbound`
+//! modules. Design: docs/robit-rfc-feishu-bot-design.md.
 
 /// Vendored Feishu long-connection SDK (MIT OR Apache-2.0) — deltas & discipline
 /// in `src/feishu_ws/VENDOR.md`. Do not extend; upstream improvements land there
@@ -29,7 +29,7 @@ pub(crate) mod feishu_ws;
 mod fake_feishu;
 
 /// `tenant_access_token` cache (fetch + in-memory cache + refresh before expiry +
-/// single flight). 出站层与入站媒体下载都在用；`invalidate()` 自 Task 10 起由
+/// single flight). 出站层与入站媒体下载都在用；`invalidate()` 由
 /// token 失效族（含入站下载）调用，mod 级 `dead_code` allow 已摘。
 mod token;
 
@@ -40,7 +40,7 @@ mod token;
 /// the outbound layer, not here.
 /// 入站引用 `classify_reject` / `message_resource_url` / `Reject`；其余（四个 URL
 /// 构造器、`receive_id_type_for`、content 构造器、`send_uuid`、`fits_card_budget`、
-/// `fnv1a64`）自 Task 10 起由出站层调用。
+/// `fnv1a64`）由出站层调用。
 mod protocol;
 
 /// 长度双闸门：`prepare_outbound` 之后的卡片字节复核（`shrink_to_card_budget`，量 L1）
@@ -56,7 +56,7 @@ pub mod config;
 /// 设计 docs/robit-rfc-feishu-bot-design.md §6.2 / §3 C2。
 mod dedup;
 
-/// 入站事件的纯函数映射（Task 10 Step 0 四分拆自 `platform.rs`，行为未变）。
+/// 入站事件的纯函数映射（四分拆自 `platform.rs`，行为未变）。
 mod inbound_map;
 
 /// 长连接 → 事件泵的入站桥，`Handler` 的实现处（四分拆，行为未变）。
@@ -65,17 +65,17 @@ mod inbound;
 /// 入站媒体下载（C11/C12，四分拆，行为未变）。
 mod media;
 
-/// 出站面：卡片发送 / PATCH 编辑 / 上传 / per-chat 预算快照（Task 11 Step 0 自
+/// 出站面：卡片发送 / PATCH 编辑 / 上传 / per-chat 预算快照（自
 /// `platform.rs` 纯搬移，行为未变）。`PlatformAdapter` 的 trait impl 仍留在
 /// [`platform`]——同一个 trait 的 impl 块不能跨文件拆，那边按行转发过来。
 mod outbound;
 
-/// [`PlatformAdapter`](robit_chatbot::PlatformAdapter) 的飞书实现。Task 8 落的是
-/// **入站面**（事件映射、去重、事件泵里的媒体下载），Task 9 补上 [`connect`] 接线
-/// （取走并消费两条通道 + 长连接重启 supervisor + C1 单实例告警）与二进制入口；
-/// Task 10 补齐**出站面**：只有卡片的 `send_message` / `send_message_best_effort`、
+/// [`PlatformAdapter`](robit_chatbot::PlatformAdapter) 的飞书实现分两面。入站面是
+/// **事件映射、去重、事件泵里的媒体下载**，由 [`connect`] 接线
+/// （取走并消费两条通道 + 长连接重启 supervisor + C1 单实例告警）接上二进制入口；
+/// 出站面是只有卡片的 `send_message` / `send_message_best_effort`、
 /// 绝不回落 send 的 `edit_message`、两个互不共享的节流面、上传与媒体发送，
-/// 以及宿主可读的预算面 [`outbound::OutboundState`]（模块本体在 Task 11 Step 0 拆出）。
+/// 以及宿主可读的预算面 [`outbound::OutboundState`]。
 ///
 /// [`connect`]: platform::FeishuPlatformAdapter::connect
 pub mod platform;
