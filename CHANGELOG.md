@@ -6,7 +6,7 @@
 
 > 历史版本（v0.1.16 及更早）未回溯记录，自 v0.1.17 起维护。发版流程见 `CLAUDE.md` 的「发版流程」一节。
 
-## [Unreleased]
+## [0.13.0] - 2026-12-11
 
 飞书/Lark Bot 前端接入发版矩阵与全部文档触点（设计 [`robit-rfc-feishu-bot-design.md`](docs/robit-rfc-feishu-bot-design.md)）。`crates/robit-feishu` 是与 QQ/微信同构的第三个平台前端：长连接收事件（无需公网地址，仅企业自建应用）、卡片 JSON 2.0 交互卡回复（完整 Markdown 含表格）、**回合内 `PATCH` 整卡原地编辑让一条消息单调增长**、媒体收发、`event_id` 幂等去重、两个独立节流预算面（send 侧 per-chat 最小间隔 + 滑动窗口，edit 侧 per-message 250ms 节拍器——同一 `ThrottleConfig` 键面，不同粒度）。长连接协议层 vendored（`src/feishu_ws/`，feishu-ws 0.1.0，MIT OR Apache-2.0，五条 delta 见其 VENDOR.md）。
 
@@ -50,6 +50,9 @@
 - **robit-feishu / 群聊纯文本回合不再丢失 `<at>` 前缀，同会话顺序也不再被纯文本插队（评审 I-4 的回归）**：I-4 把下载挪进 per-chat 车道时，`run_inbound_pump` 的 `match` 只把**带附件**的帧交给车道，其余（也就是最常见的一条纯文本）走"零排队直接转发"那条腿。而 `record_inbound`（登记 `chat_id → 触发者 open_id + message_id`）**只存在于车道里**，于是文本消息根本不再更新那张表：文档与 CHANGELOG 承诺的"群聊回复带 @提问人"**静默消失**（`group_at_prefix` 产出空前缀）；更糟的是同会话此前那条媒体消息的登记会**留在表里**，回复于是 @ **更早的那个人**；`reply_msg_id` 同样返回过期值，把 uuid 的回合标签降级成 `chat_id`。另一半是同会话顺序：文本插到正在下载的车道前面，正是本文件 I-4 那条明写"不许"的行为（`platform.rs` 的泵注释也这么承诺，代码却到不了那条腿）。现在**每一条** `PlatformEvent::Message` 都走该会话的车道——无附件时不占下载并发闸门、不发下载请求，只过一遍 `record_inbound`，所以既恢复了 @ 记录与回合顺序，也没有让文本为一次空下载排队。
 - **robit-feishu / 车道任务死了不再静默吞帧**：派单处原来写 `let _ = existing.0.send(frame)`，依据是"条目在表里就意味着 tx 还活着"——这条推论只覆盖**正常退出**（正常退出前会在锁内自己摘条目）。车道 panic 时条目仍挂着而收端已没，send 必然失败，失败被吞 ⇒ 该会话之后每一条附件消息都**无日志消失**。现在 send 失败即摘除该条目并重新派活（一条 WARN 点名会话）。
 - 覆盖洞本身也补了：此前 at 前缀的用例全部**手工注入** `last_inbound_msg`，而泵的用例只检查"事件到达了"，所以这个回归无人可挡（`cargo test --lib -- record_inbound` 匹配 0 条测试）。新增 `same_chat_text_waits_behind_an_inflight_media_turn`、`group_text_turn_gets_at_prefix_from_the_pump_alone`（**不注入**，触发者只能由 `on_event` 经泵登记出来）、`dead_lane_entry_is_dropped_and_work_reattached`。三条在修复前均为红：第一条实测"先到的是纯文本"，第二条实测请求体里没有 `<at>`。
+- **robit-wechat / vendored 出站单测的假服务器先读请求（`VENDOR.md` delta 5，只改测试、不改被测代码）**：上游那个假服务器 `accept()` 后直接写响应并关闭（原注释 "No need to drain the request; reply and close."），客户端请求还没写完对端就已应答断开，二者形成竞态——hyper 侧报 `Canceled`/`UnexpectedMessage`，`send_message` 返回 `Error::Http`，响应体根本没进 `validate_send_message_response`，所以 `send_message_surfaces_server_ret_as_api_error` **从未真正测到它断言的 ret 映射**（Windows 上稳定复现红）。修法照抄本仓库既有 mock（`robit-agent/src/media.rs::spawn_http_server`）：读到 `\r\n\r\n` 再应答、随后 `shutdown()`，并把 `assert!(matches!(..))` 换成带实际值的 `assert!(…, "actual result: {got:?}")`。被测行为本身无误——同一映射的纯函数单测（`send_message_rejects_non_zero_ret_with_errcode_and_msg`）一直是绿的。
+- **robit-wechat / `OutboundRun` 文档示例改 `ignore`（`VENDOR.md` delta 6，纯文档层，不影响代码语义）**：示例写的是上游自己的路径，而 doctest 编成独立的 extern-crate 二进制、只看得见宿主 `robit_wechat` 的**公开** API，本目录在 `crates/robit-wechat/src/lib.rs:19` 是 `pub(crate) mod weixin_agent`——`use weixin_agent::{…}` 报 E0432（不存在名为 `weixin_agent` 的 crate），改写为 `use robit_wechat::weixin_agent::{…}` 报 E0603（模块私有，且 `ToolCallStatus` 未公开再导出）。要么把 vendored SDK 提升成公开 API 面（违背双轨纪律），要么把示例挪进单元测试（就不再是文档）；`ignore` 既不编译也不运行，保留上游原路径与原说明，`cargo test -p robit-wechat --doc` 现为 `1 ignored`（同法见 `crates/robit-feishu/src/feishu_ws/VENDOR.md` delta 1）。
+- **tools / revendor 产物不再取决于这个脚本自己被怎么检出**：本仓库 `core.autocrlf=true` 且没有 `.gitattributes` 钉 LF，`tools/revendor.ps1` 的工作副本是 `w/crlf`（`git ls-files --eol`），而 `$pkg.header` 是该文件里的 here-string——于是它生成的每个 `mod.rs` 都夹带 CR，vendored 内容与 registry 里的 LF 原件只差行尾。门禁 `tools/tests/revendor-package-table.ps1` 有 6 条断言（5 条 hand-vs-replay + 1 条 legacy-vs-current）把 git 的换行转换当成了内容漂移，同一份树在"被 git 重新物化过"与"从未被物化过"两种工作区状态下给出不同结论。现在 `$header` 落盘前统一成 LF，门禁的 `Compare-Files` 也只忽略 CRLF 里的那个 CR（仍是**字节层**摘要：BOM、非 UTF-8 字节、落单 CR、尾随空行、末行换行照旧钉住）。变异对照证明归一没把门禁看瞎：把 `src/feishu_ws/error.rs` 的 `Unreachable(u32)` 改成 `UnreachableX(u32)`（字节 1480→1481、**CR 数保持 38**，即差异与行尾无关），门禁只报 `zero diff: error.rs` 一条 FAIL，还原后哈希逐字节复原。
 
 ### 升级提示
 
