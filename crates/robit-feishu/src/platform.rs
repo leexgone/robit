@@ -763,20 +763,29 @@ pub(crate) mod tests {
         assert!(edit.is_err());
     }
 
-    /// 平台标识与 caps（裁定 5；caps 取值留给 Task 11）。
+    /// 平台标识与 caps（裁定 5；§6.5 的取值在 Task 11 落地）。
     #[test]
     fn platform_identity_is_feishu() {
         assert_eq!(FeishuPlatformAdapter::platform_name(), "feishu");
         // 原来这里比 `capabilities()` 与 `PlatformCaps::feishu()` 的 Debug 串——**恒真**：
         // 前者字面 return 后者，改坏 caps 两边一起变，什么都测不到。改成钉住出站路径
-        // 真正依赖的能力位（取值本身归 Task 11）。
+        // 真正依赖的能力位。
         let caps = FeishuPlatformAdapter::capabilities();
         assert!(caps.supports_edit, "原地编辑的前提，edit_message 全靠它");
+        // 出站按"整卡替换"取回合全文，靠的是这个位（设计 §6.6 / 基座 flush_buffer 分支）。
+        assert!(
+            caps.edits_in_place,
+            "飞书 PATCH 是整卡替换，基座必须带全量；漏掉这条就会退回每帧增量"
+        );
         assert_eq!(
             caps.max_message_length,
             PlatformCaps::feishu().max_message_length,
             "caps 必须转发基座取值，不在平台侧另定一套"
         );
+        // §6.5 落地值（C13 行为变更）：7400 而不是预留的 30000。断的是**适配器转发出来的**
+        // 那个值，所以基座取值被改回去时这里会红——上一条恒真的洞由这条补上。
+        assert_eq!(caps.max_message_length, 7400, "§6.5：卡片正文的字符预算");
+        assert_eq!(caps.max_upload_size, 30 * 1024 * 1024, "C12：文件 30MB");
     }
 
     /// `recv_event()` 直接吐通道里的 `PlatformEvent`（对照 robit-qq）。

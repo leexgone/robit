@@ -854,6 +854,7 @@ impl FeishuPlatformAdapter {
 
 #[cfg(test)]
 mod tests {
+    use robit_chatbot::adapter::PlatformCaps;
     use robit_chatbot::throttle::ThrottleConfig;
     use serde_json::json;
     use wiremock::matchers::{method, path};
@@ -1363,8 +1364,16 @@ mod tests {
 
     // -------------------------------------------------------- Step 3.5 / 3.6 断言
 
-    /// Step 3.6：`body_over_limit` 为真时的回退重切要**真做**。Task 6 实测 14000 个
-    /// 引号能过 L1=28101 却让请求体到 56244B，这里正是那条路径。
+    /// Step 3.6：**引号密集**的长回复在 §6.5 的 7400 落地后走的是哪一道闸门。
+    ///
+    /// Task 6 的真机口径是"14000 个引号能过 L1=28101 却让请求体到 56244B"，那时
+    /// `max_message_length` 还是预留值 30000 ⇒ 只能靠 L2 回退重切兜。**7400 落地之后**
+    /// 这条路在字符闸门就被砍成 7400 个引号 + `…`：L1 ≈ 14.9KB（每引号在卡片 JSON 里
+    /// 占 2B）落进 29488 的头寸，L2 = 101 + 147 + 2×L1 ≈ 29.8KB < 30000 —— 也就是设计
+    /// §6.3 r5 复算的 `248 + 4×7400 = 29848`。所以这条现在钉的是"**7400 的算术真的闭合了
+    /// 引号路径**"（绕过闸门原样发会直接把 L2 顶爆），而 L2 回退重切本身在飞书生产 caps
+    /// 下只剩**控制字符**一条路能撞，见
+    /// [`control_char_answer_still_needs_the_l2_recut_at_production_caps`]。
     #[tokio::test]
     async fn escape_dense_answer_is_recut_below_the_wire_limit() {
         let server = fake_feishu().await;
@@ -1382,7 +1391,7 @@ mod tests {
         let content = parsed["content"].as_str().unwrap();
         assert!(
             !crate::outbound_budget::body_over_limit(received),
-            "回退重切必须把请求体压进 30000B，实测 {}B",
+            "绕过两道闸门的原样正文会让请求体越过硬限，实测 {}B",
             received.len()
         );
         assert!(
@@ -1395,8 +1404,78 @@ mod tests {
             "回退把正文砍到没意义了: content={}B",
             content.len()
         );
+        // 砍短发生在**正文**上，不是在 envelope 上：正文长度正好是字符闸门的产物
+        // （`truncate_to_max` 把最后 1 个字符让给 `…`），且卡片里没有第二道的"已截断"。
+        let card: Value = serde_json::from_str(content).unwrap();
+        let body = card["body"]["elements"][0]["content"]
+            .as_str()
+            .unwrap_or_default();
+        assert_eq!(
+            body.chars().count(),
+            PlatformCaps::feishu().max_message_length,
+            "字符闸门必须把正文砍到 caps.max_message_length（含末尾的 `…`）"
+        );
+        assert!(body.ends_with('…'), "字符闸门的标记是 `…`: {body}");
+        assert!(
+            !body.contains("已截断"),
+            "字节闸门不该被触发（L1 已经落进预算）: {body}"
+        );
     }
 
+    /// **控制字符是 7400 之后仍能破 L2 的那条路**（设计 §6.3 r5 的保留条件），而且要在
+    /// **生产接缝**上验：caps 取 `FeishuPlatformAdapter::capabilities()`（= 基座快照），
+    /// 正文一路经 `send_card` → `bounded_card_body` → L2 回退重切。
+    ///
+    /// 每个控制标量在 L1 占 6B（`\u00XX`）、在外层再占 7B ⇒ 字符闸门砍到 7400 之后
+    /// L1 ≈ 44KB 仍超 29488，第二道字节闸门必须接手；只过第二道（贴到 29488）又会让
+    /// L2 到 ~34.6KB ⇒ 终闸回退必须再砍一轮。断言的比较对象是**线上请求体的字节数**。
+    #[tokio::test]
+    async fn control_char_answer_still_needs_the_l2_recut_at_production_caps() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_ctl").await;
+        let adapter = outbound_adapter(&server);
+        let text = "\u{1}".repeat(9_000); // 7400 个控制标量 ⇒ L1 ≈ 44KB，必撞第二道闸门
+
+        adapter
+            .send_message("chat:oc_ctl", &text)
+            .await
+            .expect("控制字符正文也要发出去");
+
+        let received = &outbound_requests(&server, "/im/v1/messages").await[0].2;
+        assert!(
+            !crate::outbound_budget::body_over_limit(received),
+            "L2 回退重切没生效，请求体 {}B 越过硬限",
+            received.len()
+        );
+        // 夹具必须真的把字节闸门顶起来（否则这条退化成"随便砍砍就过了"）：
+        // 只过字符闸门的产物 L1 会是 9000×6≈54KB，远超 29488。
+        let parsed: Value = serde_json::from_str(received).unwrap();
+        let content = parsed["content"].as_str().unwrap();
+        assert!(
+            content.len()
+                <= crate::protocol::CARD_BODY_BYTE_LIMIT
+                    - crate::outbound_budget::REQUEST_ENVELOPE_ALLOWANCE,
+            "第二道闸门的产物必须落进 L1 预算，实测 {}B",
+            content.len()
+        );
+        let card: Value = serde_json::from_str(content).unwrap();
+        let body = card["body"]["elements"][0]["content"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            body.contains("已截断"),
+            "字节闸门的标记是 TRUNCATION_MARKER（含\"已截断\"），漏了说明没走收紧: {body}"
+        );
+    }
+
+    /// 超长正文必须在**发出前**被压进卡片字节预算，且留下可见标记。
+    ///
+    /// §6.5 的 7400 落地后，60_000B 的纯中文正文先撞**字符闸门**（`prepare_outbound`
+    /// 在编辑型平台上截断为 `max_message_length` + `…`），产物 L1≈22.3KB 已经在
+    /// `L1_BYTE_BUDGET`=29488 之内 ⇒ 第二道字节闸门不再触发（`shrink_to_card_budget`
+    /// 的"不需要收紧时原样返回"分支）。所以这里断的是**结果**（在预算内 + 有可见标记），
+    /// 标记具体来自哪一道由 `edit_platform` 的截断符口径决定：字符闸门 ⇒ `…`，
+    /// 字节闸门 ⇒ `TRUNCATION_MARKER`（含"已截断"，见控制字符那条用例）。
     #[tokio::test]
     async fn oversized_answer_is_byte_bounded_before_send() {
         let server = fake_feishu().await;
@@ -1422,9 +1501,20 @@ mod tests {
             "整个请求体 {}B",
             received.len()
         );
+        // 卡片正文（不是 L1 的 JSON 外壳）：标记与"真的砍短过"都只在这里看得见。
+        let card: Value = serde_json::from_str(content).unwrap();
+        let body = card["body"]["elements"][0]["content"]
+            .as_str()
+            .unwrap_or_default();
         assert!(
-            content.contains("已截断"),
-            "收紧必须留下可见标记，不能静默吞掉用户的长回复"
+            body.contains("已截断") || body.ends_with('…'),
+            "收紧必须留下可见标记，不能静默吞掉用户的长回复: {body}"
+        );
+        assert!(
+            body.chars().count() < text.chars().count(),
+            "卡片正文 {} 字符，输入 {} 字符：没砍短就说明闸门没生效",
+            body.chars().count(),
+            text.chars().count()
         );
     }
 
@@ -1946,12 +2036,19 @@ mod tests {
     /// 其余出站用例的 `record_trigger` 都配短正文，恰好绕开了这个格子，所以原来全绿。
     /// 断言有三处：不 panic、请求体仍在硬限内、且**群聊保留的正文比单聊同输入短**
     /// （差值 ≈ 前缀字节）——最后这条证明确实是"前缀计入预算"，而不是碰巧没崩。
+    ///
+    /// **夹具口径（Task 11 随 §6.5 的 7400 更新）**：这条要的是"**字节闸门贴着预算收尾**"
+    /// 那个格子。纯中文正文在 caps=7400 时先被**字符闸门**砍到 7401 字符（L1 ≈ 22.3KB），
+    /// 第二道根本不触发，前缀格子随之消失（实测差值 1B），所以换成 emoji：每标量 UTF-8
+    /// 4B 且不额外转义 ⇒ `"🚀".repeat(7400)` 的 L1 = 101 + 4×7400 = 29701 > 29488 触发收紧，
+    /// 而 L2 = 29488 + 248 < 30000 **不走** L2 回退（控制字符会连 L2 一起触发，把两轮砍完
+    /// 后的差值抹平，实测两条只差 1B — 那种夹具钉不住 C-1）。
     #[tokio::test]
     async fn group_at_prefix_is_counted_in_the_l1_budget() {
         let server = fake_feishu().await;
         mock_send_ok(&server, "om_c1").await;
         let adapter = outbound_adapter(&server);
-        let text = "中".repeat(12_000); // 36_000B，必然走完收紧并贴到预算边界
+        let text = "🚀".repeat(9_000); // L1 ≈ 36KB：字符闸门之后仍必然走完字节收紧
 
         // 群聊：有 open_id ⇒ 有前缀。
         record_trigger(
@@ -1999,8 +2096,8 @@ mod tests {
         );
         // **正文必须因为前缀而少留，而且要少够一个前缀成本**。这里刻意不用 `<=`：
         // 当前实现下两条正文本来就不会反向，`<=` 恒成立、没有牙齿（评审第 2 条点名过）。
-        // 差值下限取前缀的 escaped 成本（34B）：shrink 按 3 字节/中文字符落点，实测群聊
-        // 少留 48B，所以 34 是既咬得住缺陷（0 差值）又不 flaky 的下限。
+        // 差值下限取前缀的 escaped 成本（`outbound_budget::at_prefix_l1_cost` 对这条真
+        // open_id 前缀的读数 = 34B），既咬得住缺陷（0 差值）又不 flaky。
         let prefix = "<at id=ou_sender_real_open_id_0123456789></at>\n";
         let prefix_cost = crate::outbound_budget::at_prefix_l1_cost(prefix);
         let inner_len = |raw: &str| -> usize {
@@ -2143,9 +2240,11 @@ mod tests {
             long_body.len()
         );
         let lp: Value = serde_json::from_str(long_body).unwrap();
+        let lp_content = lp["content"].as_str().unwrap_or_default();
         assert!(
-            lp["content"].as_str().unwrap().contains("已截断"),
-            "越界正文必须带截断标记（说明真的执行过收紧/回退，不是原样塞进去）"
+            lp_content.contains("已截断") || lp_content.contains('…'),
+            "越界正文必须带截断标记（说明真的执行过收紧/回退，不是原样塞进去）：\
+             字符闸门留 `…`、字节闸门留\"已截断\"，§6.5 落地 7400 后引号夹具走前者"
         );
     }
 

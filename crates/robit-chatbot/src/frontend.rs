@@ -1308,6 +1308,24 @@ mod tests {
         assert!(PlatformCaps::wechat().supports_typing);
         assert!(PlatformCaps::qq().supports_edit);
         assert!(!PlatformCaps::wechat().supports_edit);
+        // §6.5 的三项取值（C13：改取值是行为变更，进 CHANGELOG）。
+        // 飞书卡片预算不是"平台限额直译"：7400 = C6 的 30KB 卡片上限穿两层 JSON
+        // 转义（C10）后再留余量的结果，见设计 §6.3 的算术。
+        assert_eq!(PlatformCaps::feishu().max_message_length, 7400);
+        // 有 per-chat 预算（§6.7 rate_limit），进度提示可丢不可占额度 ⇒ BestEffort。
+        assert_eq!(
+            PlatformCaps::feishu().progress_hints,
+            HintPolicy::BestEffort
+        );
+        // C12：文件上传上限 30MB（图片另在 upload 处按 10MB 单独校验）。
+        assert_eq!(PlatformCaps::feishu().max_upload_size, 30 * 1024 * 1024);
+        // 编辑分型（§6.6）：只有"PATCH 整卡替换"的平台才该带回合全文；QQ 的 edit 是
+        // 再发一条，必须留在增量口径上。行为半边由
+        // `edit_platform_receives_monotonic_full_turn_text` /
+        // `qq_alias_edit_keeps_per_flush_increment` 钉。
+        assert!(PlatformCaps::feishu().edits_in_place);
+        assert!(!PlatformCaps::qq().edits_in_place);
+        assert!(!PlatformCaps::wechat().edits_in_place);
     }
 
 }

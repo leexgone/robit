@@ -24,8 +24,8 @@
 //!
 //! 第二道**贴着 L1 预算收尾**，而外层还要再吃"固定 147B + 每处引号/反斜杠 2B + 每个换行
 //! 1B"（见 [`REQUEST_ENVELOPE_ALLOWANCE`] 的实测式子）。"第二道过 ⇒ 终闸过"是否成立**取决于
-//! `caps.max_message_length`**：今天 30000 时带引号换行的长回复常态化撞 L2（过渡期现象），
-//! Task 11 落地 7400 后 `L2 ≤ 248 + 4×7400 = 29848 < 30000` 基本闭合，只剩控制字符这一条路。
+//! `caps.max_message_length`**：§6.5 的 7400 已由 Task 11 落地，`L2 ≤ 248 + 4×7400 = 29848 <
+//! 30000` ⇒ 引号/换行类的长回复在字符闸门就闭合了，只剩**控制字符**这一条路要撞终闸回退。
 //! 回退重切的动作归 Task 10。
 //!
 //! 本模块只返回**未过 envelope 的正文**（envelope 归 Task 10 调
@@ -78,17 +78,20 @@ use crate::protocol::{build_card_content, fits_card_budget, CARD_BODY_BYTE_LIMIT
 ///
 /// **能不能靠 365 兜住，取决于 `caps.max_message_length` 是多少**：
 ///
-/// - **今天（`max_message_length = 30000`，`adapter.rs:188`）**：正文长度不受字符闸门约束，
-///   第二道把 L1 贴到 29488，于是几百行带引号/换行的典型长回复**常态化**撞 L2 ——
-///   `escape_dense_reply_passes_l1_but_fails_l2` 钉的正是这个**过渡期**现象（实测过第二道
-///   却 `body_over_limit == true`）。
-/// - **Task 11 落地 7400 之后**（设计 §6.3 r5 的复算）：每个标量在 L2 至多 **4 字节**
-///   （CJK 3、emoji 4、`"`/`\` 4、`\n` 3），于是
+/// - **过渡期（`max_message_length = 30000` 的预留值，Task 11 之前）**：正文长度不受字符
+///   闸门约束，第二道把 L1 贴到 29488，于是几百行带引号/换行的典型长回复**常态化**撞 L2 ——
+///   `escape_dense_reply_passes_l1_but_fails_l2` 钉的就是那个**过渡期**现象（自建 caps，
+///   取值不受基座影响；实测过第二道却 `body_over_limit == true`）。
+/// - **§6.5 的设计值 7400 已由 Task 11 落地**（设计 §6.3 r5 的复算）：每个标量在 L2 至多
+///   **4 字节**（CJK 3、emoji 4、`"`/`\` 4、`\n` 3），于是
 ///   `L2 = 101 + 147 + Σ ≤ 248 + 4×7400 = 29848 < 30000` —— 第二道过就等于终闸过，
-///   **Task 10 不必按"永远要走二次回退"来设计**（这条不等式也是 512 不必调大的依据）。
+///   **Task 10 不必按"永远要走二次回退"来设计**（这条不等式也是 512 不必调大的依据；
+///   生产接缝上的引号路径见 `outbound::tests::escape_dense_answer_is_recut_below_the_wire_limit`）。
 /// - **剩下的唯一出路是控制字符**：一个 U+0001 在 L1 是 `\u0001`（6B）、在 L2 是 `\\u0001`
 ///   （7B），4 字节上限不成立；即便第二道把它收到约 4891 字（推算），L2 仍约 34.5KB
-///   （实测：`control_chars_cost_six_bytes_and_must_not_empty_the_body` 的终闸断言）
+///   （实测：`control_chars_cost_six_bytes_and_must_not_empty_the_body` 的终闸断言，
+///   生产接缝那条是
+///   `outbound::tests::control_char_answer_still_needs_the_l2_recut_at_production_caps`）
 ///   ⇒ **终闸与控制字符回退必须保留**，不能因为 7400 落地就删。
 ///
 /// **真机若出现 `230025`，先查这个头寸**（设计 §8-3：分母是 `content` 还是整个请求体、
@@ -128,7 +131,8 @@ const MAX_SHRINK_ITERATIONS: usize = 64;
 ///
 /// **第二道过 ≠ 终闸（L2）过 —— 取决于 caps**：预算把正文贴到 29488，而外层还要再吃
 /// 147B + 每处引号/反斜杠 2B（见 [`REQUEST_ENVELOPE_ALLOWANCE`] 的公式与 caps 条件式说明）。
-/// 今天 `max_message_length = 30000` 时这是常态路径，Task 11 落地 7400 后只剩控制字符一条路。
+/// 第二道过 ≠ 终闸过 —— 取决于 caps**取值**：§6.5 的 7400 落地后（Task 11），引号/换行类
+/// 正文在字符闸门就闭合了（`248 + 4×7400 = 29848 < 30000`），只剩控制字符这一条路会撞终闸。
 /// 调用方（Task 10）仍必须在 [`card_request_body_for`] 之后用 [`body_over_limit`] 复核并保留回退。
 ///
 /// `shortcut:` 两处已知的保守近似，升级时机都在设计 §6.3 / roadmap：
@@ -328,11 +332,12 @@ pub(crate) fn bounded_card_body<W: Fn(&str) -> String>(
     );
     let mut body = wrap(&build_card_content(&card_text));
 
-    // 终闸（L2）回退重切。**这是控制字符兜底路径，不是常态**：caps 落到设计值 7400 之后
+    // 终闸（L2）回退重切。**这是控制字符兜底路径，不是常态**：caps 落到设计值 7400（Task 11
+    // 已按 §6.5 落地）之后
     // `L2 ≤ 101 + 147 + 4×7400 = 29848 < 30000`（见 `REQUEST_ENVELOPE_ALLOWANCE` 与设计
-    // §6.3 r5），只有"每标量在 L2 占 7 字节的控制字符"还能越过。今天会高频触发**只因为
-    // `PlatformCaps::feishu().max_message_length` 还是 30000**（Task 11 才改 7400），
-    // 所以按"偶尔走一遍"实现，不把它当主路径优化。
+    // §6.3 r5），只有"每标量在 L2 占 7 字节的控制字符"还能越过（生产接缝那条：
+    // `outbound::tests::control_char_answer_still_needs_the_l2_recut_at_production_caps`）。
+    // 预留值 30000 时代的高频触发已经不存在，所以按"偶尔走一遍"实现，不把它当主路径优化。
     let mut rounds = 0usize;
     while body_over_limit(&body) && rounds < MAX_L2_ROUNDS {
         rounds += 1;
@@ -387,8 +392,10 @@ mod tests {
     use crate::protocol::{fits_card_budget, send_uuid};
     use robit_chatbot::adapter::MarkdownFeatures;
 
-    /// 自建 caps：刻意不读 `PlatformCaps::feishu()` 的 `max_message_length`（当前是
-    /// 30000，Task 11 才按设计 §6.3 改成 7400），本模块的测试必须自己钉住口径。
+    /// 自建 caps：刻意**不读** `PlatformCaps::feishu()` 的 `max_message_length`——本模块要
+    /// 同时钉住 7400（§6.5 的设计值，Task 11 已落地）与 30000（预留值，`escape_dense_*` /
+    /// `control_chars_*` 靠它复现"第二道贴预算收尾仍破终闸"那个格子）两种口径，基座取值
+    /// 怎么变都不影响这里的算术。
     /// 形状照 `robit-chatbot/src/outbound.rs` 测试区的 `edit_caps(max_len)`；字段逐条
     /// 显式赋值（`PlatformCaps` 是 `#[non_exhaustive]`，跨 crate 不能写字面量），这样
     /// `supports_edit` 也不藏在某个 preset 里。
