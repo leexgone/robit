@@ -1,2 +1,9 @@
+# 检出统一 LF：本仓库 core.autocrlf=true 会把 i/lf 再 smudge 成 CRLF，于是同一份提交
+# 在不同机器（甚至同一台机器是否被 git 重新物化过）上工作区行尾不同——任何做字节比较
+# 的工具都会把这次转换读成内容差异（v0.13.0 发版时 vendoring 门禁就此误报 6 条 FAIL）。
+# CI 在 Linux 上拿到的本来就是 LF，所以钉 LF 是向被验证过的那份形态看齐。
+# 属性优先于各人的 core.autocrlf，故对每个克隆生效。
+* text=auto eol=lf
+
 # Vendored third-party protocol SDK — exclude from language stats; sync via tools/revendor.ps1
 crates/robit-wechat/src/weixin_agent/** linguist-vendored
