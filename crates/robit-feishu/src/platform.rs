@@ -676,17 +676,29 @@ const RATELIMIT_RESET_HEADER: &str = "x-ogw-ratelimit-reset";
 
 /// 出站 body 的 `Content-Type`。
 ///
-/// **必须显式带**：我们把已经量过的**字符串**当 body 发（不用 `.json(&Value)`），好让
-/// 线上真正上线的字节与 `outbound_budget` 算过的那串**逐字节相同**——`.json()` 会让
-/// serde 重新序列化并排位键序，`outer = 147` 的实测就失去意义。`.body(String)` 不会
-/// 自己带类型头，所以这里补。
+/// **必须显式带**：`.body(String)` 不会自己带类型头，所以这里补。我们把已经量过的
+/// **字符串**当 body 发（不用 `.json(&Value)`），为的是发送侧不再解析/重建一遍 JSON——
+/// 线上上线的字节就是 `outbound_budget` 算过的那串，少一次往返就少一处能改坏行为的地方。
+///
+/// **订正（评审第 3 条）**：这里原来写的"`.json()` 会让 serde 重新序列化并**重排键序**、
+/// `outer = 147` 的实测就失去意义"**是错的**（连"排位键序"那个错字一起）。本仓库
+/// `serde_json` 未开 `preserve_order`（`cargo tree -e features` 确认），`Value::Object`
+/// 是 `BTreeMap`，键序**恒为字典序**，`json!` 直出与 `Value` 往返产出同一串字节
+/// ——所以 `.json()` 并不会作废 147。完整推论与实测见
+/// [`crate::outbound_budget::bounded_card_body`] 的文档。
 const JSON_CONTENT_TYPE: &str = "application/json";
 
 /// 群聊 open_id 的字符集守卫。
 ///
-/// open_id 来自入站事件（远端可控），直接插值进**我们主动发出**的卡片就是把未审阅的
-/// 远端文本回显出去。飞书实际形态是 `ou_` + hex；不合规格就**不加前缀**——宁可不 @，
-/// 也不能让远端往卡片里塞任意标签。
+/// 长度上限 **64 是保守上界，不是官方口径**（评审第 6 条要我写清来源）：飞书文档里
+/// "最大长度 64 字符"这条数据校验规则写的是**自定义 `user_id`**，而 `open_id` **没有公布
+/// 长度上限**；官方给出的 open_id 示例一律是 `ou_` + 32 位 hex（35 字符）。所以 64 = 观察值
+/// 35 向上取整到一个宽裕的界，既放过一切真实 open_id，又不给远端塞进超长文本的机会。
+/// **真机核对项已记在 §8-3 / 报告 Concerns**（Task 13）。
+///
+/// 字符集只放 `[A-Za-z0-9_-]`：这条才是真正挡住注入的臂——open_id 来自入站事件（远端可控），
+/// 而它会被拼进**我们主动发出**的卡片正文。有了字符集白名单，长度上限只是第二道保险；
+/// 防挂死的下限保证已经移到 `shrink_to_card_budget` 的预算夹取里，不再依赖本函数。
 fn is_safe_at_id(open_id: &str) -> bool {
     !open_id.is_empty()
         && open_id.len() <= 64
@@ -3198,16 +3210,23 @@ pub(crate) mod tests {
         let adapter = outbound_adapter(&server);
         adapter.send_message("chat:oc_d", "初稿").await.unwrap();
 
-        let first = adapter
-            .edit_message("chat:oc_d", "om_dead", "第二稿")
-            .await
-            .expect_err("230031 必须报错");
+        // r14 形状：edit 走真实 sleep 节拍，所以每个 await 都包 timeout，用例不可能挂住。
+        let first = tokio::time::timeout(
+            Duration::from_secs(30),
+            adapter.edit_message("chat:oc_d", "om_dead", "第二稿"),
+        )
+        .await
+        .expect("第一次编辑不该超时")
+        .expect_err("230031 必须报错");
         assert!(!first.is_rate_limited(), "超时限不是限流: {first}");
 
-        let second = adapter
-            .edit_message("chat:oc_d", "om_dead", "第三稿")
-            .await
-            .expect_err("已判死，后续直接拒");
+        let second = tokio::time::timeout(
+            Duration::from_secs(30),
+            adapter.edit_message("chat:oc_d", "om_dead", "第三稿"),
+        )
+        .await
+        .expect("第二次编辑不该超时（判死路径应当零请求直接返回）")
+        .expect_err("已判死，后续直接拒");
         assert!(!second.is_rate_limited(), "{second}");
 
         let patches = outbound_requests(&server, "/messages/om_dead").await;
@@ -3245,10 +3264,14 @@ pub(crate) mod tests {
             .send_message("chat:oc_iso", "原始卡片")
             .await
             .unwrap();
-        adapter
-            .edit_message("chat:oc_iso", "om_iso", "刷太快了")
-            .await
-            .expect_err("PATCH 429 必须报错");
+        // r14 形状：edit 带真实节拍 sleep，await 必须包 timeout。
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            adapter.edit_message("chat:oc_iso", "om_iso", "刷太快了"),
+        )
+        .await
+        .expect("编辑不该超时")
+        .expect_err("PATCH 429 必须报错");
 
         let state = adapter.outbound_state("chat:oc_iso").await;
         assert!(
@@ -3267,8 +3290,8 @@ pub(crate) mod tests {
 
     /// **C-1 的复现/回归钉子**（Task 10 评审）。
     ///
-    /// 群聊出站把 `<at id=ou_x></at>\n`（真 open_id 下约 41B）拼在 L1 收紧**之后**，
-    /// 而 `shrink_to_card_budget` 是**贴着** 29488 收尾的 ⇒ L1 落在
+    /// 群聊出站把 `<at id=ou_x></at>\n`（真 open_id 下原始 33B / **L1 里 34B**）拼在 L1 收紧
+    /// **之后**，而 `shrink_to_card_budget` 是**贴着**预算收尾的 ⇒ L1 落在
     /// `(29488−41, 29488]` 的群聊长回复会让层间不变量 `debug_assert!` 在 debug 构建
     /// 直接 panic（release 有 L2 兜住，所以线上不炸，但不变量被违反、开发期崩）。
     ///
@@ -3326,30 +3349,29 @@ pub(crate) mod tests {
             group_l1 >= solo_l1,
             "群聊卡带了前缀，L1 只会 ≥ 单聊，got group={group_l1} solo={solo_l1}"
         );
-        // 而**正文**（扣掉前缀那 41B）必须真的被少留，否则说明前缀没进预算、
-        // 只是靠 L2 回退兜住——那正是 C-1 的原始缺陷形状。
-        let prefix_bytes = "<at id=ou_sender_real_open_id_0123456789></at>\n".len();
-        let group_body = {
-            let p: Value = serde_json::from_str(&sends[0].2).unwrap();
-            let card: Value = serde_json::from_str(p["content"].as_str().unwrap()).unwrap();
-            card["body"]["elements"][0]["content"]
-                .as_str()
-                .unwrap()
-                .len()
-                - prefix_bytes
-        };
-        let solo_body = {
-            let p: Value = serde_json::from_str(&sends[1].2).unwrap();
+        // **正文必须因为前缀而少留，而且要少够一个前缀成本**。这里刻意不用 `<=`：
+        // 当前实现下两条正文本来就不会反向，`<=` 恒成立、没有牙齿（评审第 2 条点名过）。
+        // 差值下限取前缀的 escaped 成本（34B）：shrink 按 3 字节/中文字符落点，实测群聊
+        // 少留 48B，所以 34 是既咬得住缺陷（0 差值）又不 flaky 的下限。
+        let prefix = "<at id=ou_sender_real_open_id_0123456789></at>\n";
+        let prefix_cost = crate::outbound_budget::at_prefix_l1_cost(prefix);
+        let inner_len = |raw: &str| -> usize {
+            let p: Value = serde_json::from_str(raw).unwrap();
             let card: Value = serde_json::from_str(p["content"].as_str().unwrap()).unwrap();
             card["body"]["elements"][0]["content"]
                 .as_str()
                 .unwrap()
                 .len()
         };
+        // 群聊那条的完整卡片正文里含前缀；按"完整正文 − 前缀成本"折算出纯正文长度，
+        // 与单聊那条的纯正文直接可比。
+        let group_body = inner_len(&sends[0].2) - prefix_cost;
+        let solo_body = inner_len(&sends[1].2);
         assert!(
-            group_body <= solo_body,
-            "前缀必须从 L1 预算里扣：群聊正文 {group_body}B > 单聊正文 {solo_body}B \
-             说明前缀是白得的，贴着预算加上去（C-1 原缺陷）"
+            solo_body >= group_body + prefix_cost,
+            "前缀必须从 L1 预算里扣：单聊正文 {solo_body}B − 群聊正文 {group_body}B = {}\
+             ，不足前缀成本 {prefix_cost}B ⇒ 前缀是贴着预算白加的（C-1 原缺陷形状）",
+            solo_body - group_body
         );
     }
 
@@ -3379,7 +3401,6 @@ pub(crate) mod tests {
             "前置条件：发送后必须是 Card"
         );
 
-        // 另建一个指向必然连不上端口的适配器（127.0.0.1:1 立刻拒连，不会挂到超时）。
         // 另建一个指向必然连不上端口的适配器（127.0.0.1:1 立刻拒连，不会挂到超时）。
         // 登记一条同名卡片，保证测的是**判死逻辑**而不是"登记表里没这条所以走了别的分支"。
         let dead = FeishuPlatformAdapter::for_test_media(

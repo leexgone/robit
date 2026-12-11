@@ -66,11 +66,13 @@ use crate::protocol::{build_card_content, fits_card_budget, CARD_BODY_BYTE_LIMIT
 /// 预算自身不留余量；`truncation_marker_is_counted_in_budget` 的贴近断言钉的就是这点）。
 ///
 /// **这 365B 只覆盖"正文自己的转义增量"，不含两样东西**（Task 10 加进来的，别把它们算进头寸）：
-/// 1. **出站 at 前缀**（群聊 `"<at id=ou_x></at>\n"`，真 open_id 下实测 ≈41B）——
+/// 1. **出站 at 前缀**（群聊 `"<at id=ou_x></at>\n"`：真 open_id 下**原始 33B，L1 里 34B**）——
 ///    **它占的是 L1 预算本身，不是从这 365B 里白拿**（Task 10 评审 C-1）：
-///    [`bounded_card_body`] 先按 `L1_BYTE_BUDGET - at_prefix.len()` 收紧正文，所以
-///    "正文 + 前缀 ≤ 29488"这条不变量真的成立。代价是群聊比单聊少留约 41B 正文，
-///    由 `group_at_prefix_is_counted_in_the_l1_budget` 钉住；
+///    [`bounded_card_body`] 先按 `L1_BYTE_BUDGET - at_prefix_l1_cost(前缀)` 收紧正文，所以
+///    **"正文 + 前缀 ≤ 29488"成立**。扣的必须是 **escaped 成本**而不是 `.len()`：前缀末尾的
+///    `\n` 在 L1 里占 2B，按原始长度扣就少扣 1B，这句话会差一字节为假（评审第 1 条）。
+///    代价是群聊比单聊少留约 34B 正文，由 `group_at_prefix_is_counted_in_the_l1_budget` 与
+///    `at_prefix_cost_is_counted_in_escaped_bytes` 钉住；
 /// 2. **PATCH 编辑信封**与 POST 信封不同（少 `receive_id`/`msg_type`/`uuid`），那条路径
 ///    的 L2 比 POST 的小，不构成额外头寸需求。
 ///
@@ -159,6 +161,13 @@ pub(crate) fn shrink_to_card_budget(
         "prepare_outbound 从不返回零段"
     );
     let mut body = prepared.segments.into_iter().next().unwrap_or_default();
+
+    // **终止性闸门（评审第 6 条）**。预算若小于"空正文 + 一条截断标记"在 L1 里的长度，
+    // `over` 永远回不到 0：那一刻起 `chars` 恒为 0、砍无可砍，而 `MAX_SHRINK_ITERATIONS`
+    // 只改**砍幅**不做 bail ⇒ 循环不终止。夹住下限，`over` 就必然可达 0。
+    // 今天入口 `bounded_card_body` 的前缀 ≤ ~130B，够不到这里；加这一手是为了**不再让
+    // 防挂死保证依赖 `is_safe_at_id` 那个未经批准的 64 上限**。
+    let budget = budget.max(build_card_content(TRUNCATION_MARKER).len());
 
     // 常见路径：第一道的产物已经落进第二道的字节预算，原样返回，不加截断标记。
     if build_card_content(&body).len() <= budget {
@@ -256,6 +265,18 @@ pub(crate) fn card_edit_request_body(content_json: &str) -> String {
     serde_json::json!({ "content": content_json }).to_string()
 }
 
+/// 出站 at 前缀在 **L1 里**占的真实字节数（评审第 1 条）。
+///
+/// **不能用 `at_prefix.len()`**：前缀跟正文一起被 `build_card_content` 做 JSON 字符串转义，
+/// 末尾那个 `\n` 在 L1 里是 `\n` **两个字节**。实测 `"<at id=ou_0123456789abcdef></at>\n"`
+/// 原始 33B → L1 里 **34B**。按原始长度扣就少扣 1B，于是"正文 + 前缀 ≤ 29488"这句话
+/// 差一字节为假。
+///
+/// 用两次作差算、不手写 `+1`：将来若前缀里多出别的可转义字符（引号/反斜杠），这里自动跟上。
+pub(crate) fn at_prefix_l1_cost(at_prefix: &str) -> usize {
+    build_card_content(at_prefix).len() - build_card_content("").len()
+}
+
 /// 卡片出站请求体的**唯一生产者**：L1 收紧 → 拼上出站 at 前缀 → 包成 L2 → 撞终闸就回退重切。
 ///
 /// 返回 `(要逐字节上线的请求体, 最终卡片正文)`。调用方必须把第一个值**原样**当 HTTP body 发。
@@ -267,8 +288,10 @@ pub(crate) fn card_edit_request_body(content_json: &str) -> String {
 /// `{"content":…,"msg_type":…,"receive_id":…,"uuid":…}`）。选 `.body(String)` 的真实
 /// 理由是**发送侧不再解析/重建一遍 JSON**：少一次往返就少一处能改坏行为的地方。
 ///
-/// 第二个返回值是**最终卡片正文**，仅供调用方诊断/断言用：登记表里存的是 `at_prefix` 本身
-/// （`OutboundMsg::at_prefix`），编辑时复用那个前缀串、不回收正文（每轮 edit 重新收紧）。
+/// 第二个返回值是**最终卡片正文**：`platform.rs` 两个生产调用方都丢弃它（`let (body, _)`），
+/// 只有本模块 `bounded_card_body_runs_the_character_gate_not_just_the_byte_gate` 用它量收紧
+/// 结果。登记表存的是 `at_prefix` 本身（`OutboundMsg::at_prefix`），编辑时复用前缀串、
+/// 不回收正文（每轮 edit 重新收紧）。保留而不是删掉：没有别的办法从外部观察收紧结果。
 ///
 /// `wrap` 是信封拼装器：POST 用 [`card_request_body_for`]、PATCH 用 [`card_edit_request_body`]。
 /// 两条路共用同一套字节纪律，这正是 Step 3.5 要防的——出站体一旦由调用方手搓 `json!`，
@@ -277,8 +300,9 @@ pub(crate) fn card_edit_request_body(content_json: &str) -> String {
 /// 出站 at 前缀（群聊 @ 回发送者）**在这里拼、拼在 L1 收紧之后**：`prepare_outbound` 的
 /// Markdown 投影没有 `Event::Html` / `Event::InlineHtml` 臂（兜底 `_ => {}` 丢弃），前缀若在
 /// 投影之前拼进正文会被**静默吃掉**——表现是"机器人回了话但没 @ 人"，而日志一切正常。
-/// 前缀最长约 30B，落在 [`REQUEST_ENVELOPE_ALLOWANCE`] 为**正文转义**留的 365B 净头寸
-/// **之外**（见该常量的适用面说明），所以不占正文预算。
+/// 前缀的成本记在 **L1 预算里**（见下面 `at_prefix_l1_cost` 那一手）：本函数按
+/// `L1_BYTE_BUDGET - escaped(前缀)` 收紧正文，**不是**从
+/// [`REQUEST_ENVELOPE_ALLOWANCE`] 那 365B 转义头寸里白拿（该常量适用面第 1 条）。
 pub(crate) fn bounded_card_body<W: Fn(&str) -> String>(
     caps: &PlatformCaps,
     at_prefix: &str,
@@ -286,13 +310,13 @@ pub(crate) fn bounded_card_body<W: Fn(&str) -> String>(
     wrap: W,
 ) -> (String, String) {
     // **前缀计入 L1 预算**（Task 10 评审 C-1）。`shrink_to_card_budget` 是**贴着**预算
-    // 收尾的，前缀若在收缩之后白加约 41B，L1 就会落在 (29488-41, 29488] 这段格子里越过
+    // 收尾的，前缀若在收缩之后白加这 34B，L1 就会落在 (29488-34, 29488] 这段格子里越过
     // 上界：release 有 L2 回退兜住（线上不炸），但层间不变量被违反，且 debug 构建直接
     // panic —— `group_at_prefix_is_counted_in_the_l1_budget` 钉的就是这个。
     // 前缀为空（单聊、编辑旧卡）时这里就是 `L1_BYTE_BUDGET`，与旧行为逐字节一致、零成本。
     let mut card_text = format!(
         "{at_prefix}{}",
-        shrink_to_card_budget(text, caps, at_prefix.len())
+        shrink_to_card_budget(text, caps, at_prefix_l1_cost(at_prefix))
     );
     // 层间不变量：第二道（L1）的产物必须真的落进 L1 预算。今天由 `shrink_to_card_budget`
     // 保证，但两个函数分处两地，改任何一侧都可能悄悄破掉——断言把它变成可见失败，
@@ -895,6 +919,133 @@ mod tests {
             "字符闸门（prepare_outbound）没跑：正文留了 {kept} 个字符，上限 200"
         );
         assert!(kept < 400, "正文必须被收紧过，got {kept}");
+    }
+
+    /// **评审第 1 条的精确钉子：前缀按 escaped 字节扣，不是按 `.len()` 扣。**
+    ///
+    /// 三段，比较对象都是**函数返回值**，不是"没崩"：
+    ///
+    /// 1. `at_prefix_l1_cost("\n") == 2` —— `.len()` 会漏掉的那一个字节，直接量出来。
+    /// 2. **口径对照**：同一输入分别按 escaped(34) 与原始(33) 扣，拼上前缀后的 L1
+    ///    一个 ≤ 29488、一个 > 29488。这一组就是"差一字节"的可比较数字。
+    /// 3. **扫描不变量**：一串长度上"正文 + 前缀"的 L1 恒 ≤ 29488。
+    #[test]
+    fn at_prefix_cost_is_counted_in_escaped_bytes() {
+        let caps = card_caps(30000);
+        assert_eq!(
+            at_prefix_l1_cost("\n"),
+            2,
+            "换行在 L1 里必须是 2 字节；等于 1 说明成本口径又退回 .len()"
+        );
+
+        let prefix = "<at id=ou_0123456789abcdef></at>\n";
+        let cost = at_prefix_l1_cost(prefix);
+        assert_eq!(
+            (cost, prefix.len()),
+            (34, 33),
+            "escaped 成本必须比原始长度大 1（那 1 字节就是本条钉子要抓的东西）"
+        );
+
+        // 段 2：贴崖输入。早退路径下正文原样返回，所以能精确造出
+        // "L1(正文) 恰好落在两种口径的预算之间"的形状（101 + 29354 = 29455）。
+        let text = "a".repeat(29_354);
+        let good = build_card_content(&format!(
+            "{prefix}{}",
+            shrink_to_card_budget(&text, &caps, cost)
+        ))
+        .len();
+        let naive = build_card_content(&format!(
+            "{prefix}{}",
+            shrink_to_card_budget(&text, &caps, prefix.len())
+        ))
+        .len();
+        assert!(
+            good <= L1_BYTE_BUDGET,
+            "按 escaped 成本扣：正文+前缀的 L1 = {good}，必须 ≤ {L1_BYTE_BUDGET}"
+        );
+        assert!(
+            naive > L1_BYTE_BUDGET,
+            "口径对照探针：按 .len() 扣同一输入应当越界（实测 {naive}）。\
+             若它也不越界，说明这条输入没能区分两种口径，得换长度而不是删断言"
+        );
+
+        // 段 3：不变量扫描（含早退与收紧两条路径）。
+        for n in [10_000usize, 29_340, 29_354, 29_360, 29_400, 40_000] {
+            let t = "a".repeat(n);
+            let l1 = build_card_content(&format!(
+                "{prefix}{}",
+                shrink_to_card_budget(&t, &caps, cost)
+            ))
+            .len();
+            assert!(
+                l1 <= L1_BYTE_BUDGET,
+                "n={n} 时正文+前缀的 L1 = {l1} > 29488"
+            );
+        }
+    }
+
+    /// **评审第 6 条**：预算被夹到"至少放得下一条标记"，所以再离谱的前缀成本也只会得到
+    /// "只剩标记"的正文而**不会把循环挂住**。今天入口 `bounded_card_body` 的前缀 ≤ ~130B
+    /// 够不到这里；这条钉的是"防挂死不再依赖 `is_safe_at_id` 那个未批准的 64 上限"。
+    ///
+    /// 用线程 + `recv_timeout` 而不是 `catch_unwind`：真挂住的话 panic 抓不到，必须从外部判超时。
+    #[test]
+    fn absurd_prefix_cost_still_terminates() {
+        let caps = card_caps(30000);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let a = shrink_to_card_budget(&"中".repeat(5_000), &caps, usize::MAX / 2);
+            let b = shrink_to_card_budget(&"x".repeat(50_000), &caps, usize::MAX);
+            let _ = tx.send((build_card_content(&a).len(), build_card_content(&b).len()));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("极端预算应当返回，不是挂住（预算下限夹失效？）");
+        // 夹住之后 L1 只可能到"标记本身"那个量级，远小于硬限——顺带确认没砍出个巨型正文。
+        for (i, l1) in [got.0, got.1].into_iter().enumerate() {
+            assert!(
+                l1 <= L1_BYTE_BUDGET,
+                "第 {i} 个极端输入的 L1 = {l1} 仍应 ≤ {L1_BYTE_BUDGET}"
+            );
+        }
+    }
+
+    /// **评审第 1 条的接缝钉子**：直接打生产函数 [`bounded_card_body`]，钉"前缀按 escaped
+    /// 成本扣"这件事**真的接在了调用点上**。
+    ///
+    /// 上一版我只测了 `shrink_to_card_budget` 本身，结果 `bounded_card_body` 里换成
+    /// `at_prefix.len()` 也照样全绿——**测了机制没测接线**。
+    ///
+    /// 夹具是算出来的，不是试出来的：ASCII 每字符在 L1 里正好 1 字节，所以
+    /// `l1(body) = 101 + n`。取 `n = 29354` ⇒ `l1(body) = 29455`，于是：
+    /// - 按 escaped 成本(34) 扣：预算 29454，29455 > 29454 ⇒ **收紧**，最终
+    ///   `l1(body) + 34 ≤ 29488` ⇒ 层间不变量成立，不 panic；
+    /// - 按原始长度(33) 扣：预算 29455，29455 ≤ 29455 ⇒ **早退原样返回**，最终
+    ///   `l1 = 29455 + 34 = 29489 > 29488` ⇒ 函数内 `debug_assert!` 直接 panic。
+    ///
+    /// 差的就是那一字节，所以这条断言比较的是"有没有 panic + L1 实际值"，不是"没报错"。
+    #[test]
+    fn at_prefix_escaped_cost_is_wired_into_the_seam() {
+        let caps = card_caps(30000);
+        let prefix = "<at id=ou_0123456789abcdef></at>\n";
+        let text = "a".repeat(29_354);
+
+        let (body, card_text) = bounded_card_body(&caps, prefix, &text, |content| {
+            card_request_body_for("oc_a0deea595d5f4f15c0e3a4d33ac59d2b", content, "u")
+        });
+
+        let l1 = build_card_content(&card_text).len();
+        assert!(
+            l1 <= L1_BYTE_BUDGET,
+            "接缝处的层间不变量：l1(前缀+正文) = {l1} 必须 ≤ {L1_BYTE_BUDGET}"
+        );
+        assert!(
+            !body_over_limit(&body),
+            "L2 也必须过闸，实测 {}B",
+            body.len()
+        );
+        // 前缀确实还在（不是靠丢掉前缀来守不变量的）
+        assert!(card_text.starts_with(prefix), "卡片正文必须以 at 前缀开头");
     }
 
     #[test]
