@@ -65,15 +65,21 @@ mod inbound;
 /// 入站媒体下载（C11/C12，四分拆，行为未变）。
 mod media;
 
+/// 出站面：卡片发送 / PATCH 编辑 / 上传 / per-chat 预算快照（Task 11 Step 0 自
+/// `platform.rs` 纯搬移，行为未变）。`PlatformAdapter` 的 trait impl 仍留在
+/// [`platform`]——同一个 trait 的 impl 块不能跨文件拆，那边按行转发过来。
+mod outbound;
+
 /// [`PlatformAdapter`](robit_chatbot::PlatformAdapter) 的飞书实现。Task 8 落的是
 /// **入站面**（事件映射、去重、事件泵里的媒体下载），Task 9 补上 [`connect`] 接线
 /// （取走并消费两条通道 + 长连接重启 supervisor + C1 单实例告警）与二进制入口；
 /// Task 10 补齐**出站面**：只有卡片的 `send_message` / `send_message_best_effort`、
 /// 绝不回落 send 的 `edit_message`、两个互不共享的节流面、上传与媒体发送，
-/// 以及宿主可读的预算面 [`platform::OutboundState`]。
+/// 以及宿主可读的预算面 [`outbound::OutboundState`]（模块本体在 Task 11 Step 0 拆出）。
 ///
 /// [`connect`]: platform::FeishuPlatformAdapter::connect
 pub mod platform;
 
 pub use config::FeishuConfig;
-pub use platform::{FeishuPlatformAdapter, OutboundState};
+pub use outbound::OutboundState;
+pub use platform::FeishuPlatformAdapter;
