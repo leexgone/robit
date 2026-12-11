@@ -23,7 +23,7 @@
 //!
 //! | Path | Trigger | Must deliver? |
 //! |---|---|---|
-//! | `send_progress_hint` | first tool call of a turn (auto-approve only, once per turn) | no (policy-dependent) |
+//! | `send_progress_hint` | first tool call of a turn (auto-approve only, once per turn; skipped on `edits_in_place` platforms once the turn's content card exists) | no (policy-dependent) |
 //! | `flush_buffer` at `ToolCallRequested` | buffered text before a tool call | yes |
 //! | `flush_buffer` at `TurnComplete` | final answer | yes |
 //! | `flush_buffer` at `Error` | partial answer before an error | yes |
@@ -228,6 +228,19 @@ impl ChatbotFrontend {
         self.set_typing_state(true).await;
     }
 
+    /// 回合结束（TurnComplete / Error / manager 硬中止）时清零**全部**回合级状态。
+    ///
+    /// 收成一处是因为这四个字段是一个整体：漏任何一个都会把上一回合的状态带进下一回合
+    /// （`last_msg_id` 残留 ⇒ 下一回合首帧去 PATCH 旧卡；`turn_text` 残留 ⇒ 旧文本叠进
+    /// 新答案；`edit_broken` 残留 ⇒ 新回合一次编辑都不试；`progress_hint_sent` 残留 ⇒
+    /// 新回合永远没有进度提示——硬中止路径根本不发完成事件，靠的就是这里）。
+    async fn reset_turn_state(&self) {
+        *self.progress_hint_sent.lock().await = false;
+        *self.last_msg_id.lock().await = None;
+        *self.turn_text.lock().await = String::new();
+        *self.edit_broken.lock().await = false;
+    }
+
     /// Force the busy indicator off when a turn ends **without any completion
     /// event** — the manager's hard-abort path (drain stage 3) kills the task
     /// before it can emit `TurnComplete`, so the F2 hook never runs. Without
@@ -236,11 +249,7 @@ impl ChatbotFrontend {
     /// so session bookkeeping stays consistent.
     pub async fn notify_turn_aborted(&self) {
         self.busy.store(false, Ordering::Relaxed);
-        // 回合作废：卡片状态一并清掉，否则下一回合的首帧会 PATCH 这张旧卡，
-        // 并把上一回合没发出去的文本叠进去。
-        *self.last_msg_id.lock().await = None;
-        *self.turn_text.lock().await = String::new();
-        *self.edit_broken.lock().await = false;
+        self.reset_turn_state().await;
         self.set_typing_state(false).await;
     }
 
@@ -543,6 +552,28 @@ impl ChatbotFrontend {
     /// `BestEffort` skips silently when the platform's send budget is
     /// saturated, `Always` is an ordinary (queued) send.
     async fn send_progress_hint(&self, tool_name: &str) {
+        // 整卡替换的平台上，本回合已经有一张内容卡（`ToolCallRequested` 先 flush 后发提示，
+        // 模型在第一个工具调用前吐过文本时就是这种顺序）：这时发提示只有两种坏结果——
+        // 覆盖 `last_msg_id` 让后续 PATCH 打到提示那条（开场文本被印两遍、内容卡冻在旧
+        // 前缀上），或者留一条永远不会被改写的独立提示消息。用户已经看得见正文在流，
+        // 提示的价值没了 ⇒ 直接跳过（§2 反目标：能不发消息就不发）。
+        //
+        // QQ / 微信不受影响：这个 early-return 只在 `edits_in_place` 上判定，而
+        // `PlatformCaps::qq()` / `wechat()` 该位为 false（走 `Default`，见 adapter.rs 的
+        // `qq()` 注释）。QQ 即便走到"提示抢卡"的顺序也无所谓：它的 `edit_message` 忽略
+        // `msg_id`、永远再发一条新消息（`crates/robit-qq/src/platform.rs:397-403`），
+        // 所以消息集合与顺序与 `last_msg_id` 指向谁无关。
+        if self.platform_sender.capabilities().edits_in_place
+            && self.last_msg_id.lock().await.is_some()
+        {
+            tracing::trace!(
+                "[chatbot] progress hint skipped (回合已有内容卡): chat_id='{}', tool='{}'",
+                self.chat_id,
+                tool_name
+            );
+            return;
+        }
+
         if self.hint_policy == HintPolicy::Off {
             tracing::trace!(
                 "[chatbot] progress hint suppressed by policy: chat_id='{}', tool='{}'",
@@ -673,11 +704,7 @@ impl Frontend for ChatbotFrontend {
                 );
                 self.flush_buffer(true).await;
                 self.log_thinking_summary();
-                // Reset per-turn state.
-                *self.progress_hint_sent.lock().await = false;
-                *self.last_msg_id.lock().await = None;
-                *self.turn_text.lock().await = String::new();
-                *self.edit_broken.lock().await = false;
+                self.reset_turn_state().await;
                 self.busy.store(false, Ordering::Relaxed);
                 self.set_typing_state(false).await;
             }
@@ -688,10 +715,8 @@ impl Frontend for ChatbotFrontend {
                 );
                 self.flush_buffer(true).await;
                 self.log_thinking_summary();
-                // Error 同样是回合结束：卡片状态不清，下一回合的首帧会去 PATCH 这张旧卡。
-                *self.last_msg_id.lock().await = None;
-                *self.turn_text.lock().await = String::new();
-                *self.edit_broken.lock().await = false;
+                // Error 同样是回合结束，状态一次清干净（含提示位，见 `reset_turn_state`）。
+                self.reset_turn_state().await;
                 self.busy.store(false, Ordering::Relaxed);
                 self.set_typing_state(false).await;
                 let msg = format!("❌ Error: {}", e);
@@ -1513,27 +1538,106 @@ mod tests {
     async fn edit_failure_emits_exactly_one_final_fallback() {
         let sender = MockSender::new_feishu_edit_failing();
         let fe = make_frontend(sender.clone(), true).await;
-        fe.on_event(tool_call("tc1")).await.unwrap(); // 建卡 send #1
+        fe.on_event(tool_call("tc1")).await.unwrap(); // 建卡 send #1（此时无内容卡 ⇒ 提示可用）
         fe.on_event(AgentEvent::TextDelta("A".into()))
             .await
             .unwrap();
-        fe.on_event(tool_call("tc2")).await.unwrap(); // edit 失败
+        fe.on_event(tool_call("tc2")).await.unwrap(); // edit 失败 ⇒ 本回合判死
         fe.on_event(AgentEvent::TextDelta("B".into()))
             .await
             .unwrap();
+        // 收尾相接用生产事件：Error 触发 final flush，紧随其后的 TurnComplete 再触发一次。
+        fe.on_event(AgentEvent::Error(robit_agent::AgentError::ToolError(
+            "boom".into(),
+        )))
+        .await
+        .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
         let texts = sender.sent_texts();
-        assert_eq!(texts.len(), 2, "回合末最多补一条兜底: {texts:?}");
+        assert_eq!(
+            texts.iter().filter(|t| t.as_str() == "AB").count(),
+            1,
+            "兜底那条最多一次: {texts:?}"
+        );
         assert_eq!(
             texts[1], "AB",
             "兜底那条带的必须是回合全文（一条就把话说完）"
         );
-        // 再来一次回合末 flush（Error 与 TurnComplete 前后相接的真实形状）：不得第二条。
-        fe.flush_buffer(true).await;
+        assert!(
+            texts.last().unwrap().contains("Error"),
+            "错误通知仍照常: {texts:?}"
+        );
+        assert_eq!(texts.len(), 3, "建卡/兜底/错误通知，没有第四条: {texts:?}");
+    }
+
+    #[tokio::test]
+    async fn progress_hint_does_not_steal_the_turn_card() {
+        // 模型在第一个工具调用**之前**就吐了文本：那一帧的 flush 已经建好本回合的卡，
+        // 提示不得把 last_msg_id 抢过去（否则后续 PATCH 打到提示那条 ⇒ 开场文本印两遍，
+        // 内容卡冻在旧前缀上），也得多冒出一条独立消息。
+        let sender = MockSender::new_feishu();
+        let fe = make_frontend(sender.clone(), true).await; // auto_approve ⇒ 会尝试发提示
+        fe.on_event(AgentEvent::TextDelta("A".into()))
+            .await
+            .unwrap();
+        fe.on_event(tool_call("tc1")).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("B".into()))
+            .await
+            .unwrap();
+        fe.on_event(AgentEvent::TurnComplete).await.unwrap();
+
+        let texts = sender.sent_texts();
         assert_eq!(
-            sender.sent_texts().len(),
+            texts,
+            vec!["A".to_string()],
+            "整回合只能有一条消息（内容卡），提示必须让位"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("正在")),
+            "内容卡已存在时不再发提示: {texts:?}"
+        );
+        assert_eq!(
+            sender.edit_texts(),
+            vec!["AB".to_string()],
+            "PATCH 落在内容卡上，带的是回合全文"
+        );
+        assert_eq!(
+            sender.edit_msg_ids(),
+            vec!["msg-1".to_string()],
+            "编辑目标必须是 flush 建的那张卡，不是提示那条"
+        );
+    }
+
+    #[tokio::test]
+    async fn hint_flag_resets_after_error_turn() {
+        // `progress_hint_sent` 是回合级状态：Error / 硬中止不清它，下一回合就永远没有提示
+        // （agent 硬中止路径根本不发完成事件）。
+        let sender = MockSender::new_feishu();
+        let fe = make_frontend(sender.clone(), true).await;
+        fe.on_event(tool_call("tc1")).await.unwrap();
+        assert!(
+            sender.sent_texts().iter().any(|t| t.contains("正在")),
+            "首回合的提示照常发"
+        );
+        assert!(*fe.progress_hint_sent.lock().await);
+        fe.on_event(AgentEvent::Error(robit_agent::AgentError::ToolError(
+            "boom".into(),
+        )))
+        .await
+        .unwrap();
+        assert!(
+            !*fe.progress_hint_sent.lock().await,
+            "Error 即回合结束，提示位必须复位"
+        );
+        fe.on_event(tool_call("tc2")).await.unwrap();
+        assert_eq!(
+            sender
+                .sent_texts()
+                .iter()
+                .filter(|t| t.contains("正在"))
+                .count(),
             2,
-            "兜底一条封顶: {:?}",
+            "下一回合要能再拿到提示: {:?}",
             sender.sent_texts()
         );
     }
@@ -1558,6 +1662,10 @@ mod tests {
         assert!(
             fe.last_msg_id.lock().await.is_none(),
             "下一回合必须新建卡片，不能 PATCH 上一回合那张"
+        );
+        assert!(
+            !*fe.progress_hint_sent.lock().await,
+            "中止的回合不能把提示位带到下一回合"
         );
     }
 

@@ -64,7 +64,8 @@ impl InboundRef {
     }
 }
 
-/// 飞书平台适配器。入站面见 `inbound` / `media` 两个私有模块，出站面在本模块。
+/// 飞书平台适配器。入站面见 `inbound` / `media` 两个私有模块，出站面见
+/// [`crate::outbound`]（trait impl 留在这里，按行转发过去）。
 pub struct FeishuPlatformAdapter {
     pub(crate) config: FeishuConfig,
     pub(crate) http: reqwest::Client,

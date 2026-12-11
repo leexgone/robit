@@ -45,6 +45,11 @@ pub struct PlatformCaps {
     /// 起的新增片段"才是对的；带回合全文会让后一条把前一条重复印一遍。
     /// `ChatbotFrontend::flush_buffer` 用这个位决定编辑载荷取 `turn_text`（全量）还是
     /// 本次 flush 的增量（设计 §6.6）。默认 `false` = 与改动前逐字节一致。
+    ///
+    /// **置位前先看 [`PlatformAdapter::edit_message`] 的默认实现**：它是"发一条新消息并
+    /// 吞掉错误"（本文件末尾的 `let _ = self.send_message(...)`，恒返回 `Ok`）。第三方
+    /// 适配器只把这个位置 true 而**没有覆写** `edit_message`，结果是每帧多出一条新卡片、
+    /// 基座始终以为编辑成功、`edit_broken` 永不触发 —— 想声明整卡替换，必须自己实现编辑。
     pub edits_in_place: bool,
     pub returns_msg_id: bool,
     /// Whether the platform natively renders Markdown. **Descriptive only**:
