@@ -298,19 +298,74 @@ impl FeishuPlatformAdapter {
         Ok((kind, id.to_string()))
     }
 
-    /// 本次发送的幂等 uuid：`send_uuid(回合标签, seq)`。
+    /// 本次发送的幂等 uuid：`send_uuid(回合标签, seq)`，**外加一次失败重试的去重**
+    /// （评审 I-3）。
     ///
     /// 回合标签取**触发本回合的入站 message_id**，拿不到就回落 chat_id。裁定 3 说的
     /// "同一回合首次发送填 uuid"落在这里：每次 `send` 调用只算**一次**，token 重取的
     /// 那次重试复用同一个串——于是"我们以为失败、其实已送达"的重试会被服务端挡掉，
     /// 而同回合的下一条不同消息因 seq 不同不会被误挡。
-    async fn next_send_uuid(&self, chat_id: &str) -> String {
+    ///
+    /// **I-3 补的那一手**：`fetch_add` 是每次调用都前进的，所以基座在"建卡失败后
+    /// 再拿同一个正文试一次"时会拿到**新的** uuid —— 那正是幂等键唯一要挡的场景
+    /// （POST 到了飞书、回包丢在路上），换个 uuid 就等于让服务端再也挡不住第二张卡。
+    /// 于是这里按 chat 记住**上一次失败的** `(正文指纹, uuid)`：同一 chat 再交上同样的
+    /// 正文就复用那个 uuid；换了正文就换新 uuid。
+    ///
+    /// 只在**失败**后保留（[`FeishuPlatformAdapter::note_create_failure`] /
+    /// [`FeishuPlatformAdapter::clear_create_failure`]）：成功了还留着，下一回合
+    /// 同样两个字的消息（比如用户连发两次"在吗"）会被服务端当成重复直接丢弃，
+    /// 用户看到的就是"机器人没回第二句"。
+    async fn next_send_uuid_for(&self, chat_id: &str, fingerprint: Option<u64>) -> String {
+        let remembered = match fingerprint {
+            None => None,
+            Some(fp) => self
+                .failed_creates
+                .lock()
+                .await
+                .get(chat_id)
+                .filter(|(prev, _)| *prev == fp)
+                .map(|(_, uuid)| uuid.clone()),
+        };
+        if let Some(uuid) = remembered {
+            return uuid;
+        }
         let turn_tag = self
             .reply_msg_id(chat_id)
             .await
             .unwrap_or_else(|| chat_id.to_string());
         let seq = self.send_seq.fetch_add(1, Ordering::Relaxed) % SEND_SEQ_MODULUS;
         send_uuid(&turn_tag, seq)
+    }
+
+    /// 正文指纹：**送进闸门的那个正文字符串**的 FNV-1a 64。
+    ///
+    /// 不用整条请求体——请求体里含 uuid 本身，先有鸡还是先有蛋。正文字符串在
+    /// 同一 chat + 同一 `at` 前缀下唯一决定卡片内容，够定位"是不是同一次没送出去的发送"。
+    fn body_fingerprint(text: &str) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in text.bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// 记下一次**失败**的建卡尝试，让同正文的重试复用同一个 uuid（I-3）。
+    async fn note_create_failure(&self, chat_id: &str, fingerprint: u64, uuid: &str) {
+        self.failed_creates
+            .lock()
+            .await
+            .insert(chat_id.to_string(), (fingerprint, uuid.to_string()));
+    }
+
+    /// 建卡成功 ⇒ 清掉那条待重试记录（见 [`Self::next_send_uuid_for`] 的"只在失败后保留"）。
+    async fn clear_create_failure(&self, chat_id: &str) {
+        self.failed_creates.lock().await.remove(chat_id);
+    }
+
+    /// 本次发送的幂等 uuid（无正文上下文时的旧口子：媒体出站用它，不参与 I-3 去重）。
+    async fn next_send_uuid(&self, chat_id: &str) -> String {
+        self.next_send_uuid_for(chat_id, None).await
     }
 
     /// 群聊出站的 @ 前缀（设计 §6.3 群聊形态）。单聊（`user:`）返回空串。
@@ -559,7 +614,8 @@ impl FeishuPlatformAdapter {
         }
 
         let at_prefix = self.group_at_prefix(chat_id).await;
-        let uuid = self.next_send_uuid(chat_id).await;
+        let fingerprint = Self::body_fingerprint(text);
+        let uuid = self.next_send_uuid_for(chat_id, Some(fingerprint)).await;
         // 请求体**必须**由 outbound_budget 产出（裁定 6 / Step 3.5）：L1 收紧、at 前缀、
         // L2 终闸回退重切全在那一个函数里，手搓 json! 会让 147/365 变成假精度。
         let caps = Self::capabilities();
@@ -568,10 +624,20 @@ impl FeishuPlatformAdapter {
                 outbound_budget::card_request_body_for(&receive_id, content, &uuid)
             });
 
-        let msg_id = self
-            .post_card(chat_id, id_type, &body)
-            .await?
-            .unwrap_or_default();
+        let msg_id = match self.post_card(chat_id, id_type, &body).await {
+            Ok(id) => {
+                // 建卡成功 ⇒ 这条 chat 不再有"待复用的失败 uuid"。
+                self.clear_create_failure(chat_id).await;
+                id.unwrap_or_default()
+            }
+            Err(e) => {
+                // 失败 ⇒ 记下正文指纹与这个 uuid，下一次同样正文的重试复用它（I-3）。
+                // 判断不了"POST 到底有没有到飞书"，所以宁可复用（服务端能挡重复），
+                // 不可换新（挡不住，用户会看见两张一模一样的卡）。
+                self.note_create_failure(chat_id, fingerprint, &uuid).await;
+                return Err(e);
+            }
+        };
         if msg_id.is_empty() {
             // `code == 0` 说明消息**已经送达**，只是我们拿不到 id。谎报失败会让
             // `ChatbotFrontend` 回落再发一条（§2 反目标），所以报成功 + 空 id；
@@ -2859,6 +2925,146 @@ mod tests {
             robit_chatbot::outbound::MAX_OUTBOUND_SEGMENTS
         );
         assert!(outbound_budget::CONTINUATION_PREFIX.ends_with('\n'));
+    }
+
+    /// **I-3**：建卡失败之后，同一 chat 再交同样的正文必须复用**同一个 uuid**。
+    ///
+    /// 改前 `next_send_uuid` 每次都 `fetch_add(1)`（`outbound.rs:271-278`），于是
+    /// "POST 到了飞书、回包丢在路上"的那次重试换了新 uuid ⇒ 服务端那一小时幂等根本
+    /// 挡不住，兜底再发一张一模一样的卡。`outbound.rs:267-270` 声称的保证就此落空。
+    ///
+    /// 断言的比较对象是**两次 POST 请求体里的 `uuid` 字段**，不是内部状态。
+    #[tokio::test]
+    async fn failed_create_reuses_the_same_uuid_on_retry() {
+        let server = fake_feishu().await;
+        // 第一条 POST 回 5xx（我们以为失败），第二条回成功。
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(move |_: &wiremock::Request| {
+                let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    ResponseTemplate::new(400).set_body_json(json!({"code": 230002}))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "code": 0, "msg": "success", "data": {"message_id": "om_reused"}
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+        record_trigger(&adapter, "chat:oc_i3", "om_trigger_1", "ou_sender").await;
+
+        let text = "同一句正文";
+        let first = adapter.send_message("chat:oc_i3", text).await;
+        assert!(first.is_err(), "第一次建卡必须真的失败，否则测不到重试");
+        adapter
+            .send_message("chat:oc_i3", text)
+            .await
+            .expect("重试应成功");
+
+        let posts: Vec<String> = outbound_requests(&server, "/im/v1/messages")
+            .await
+            .into_iter()
+            .filter(|r| r.0 == "POST")
+            .map(|(_, _, b)| {
+                serde_json::from_str::<Value>(&b).unwrap()["uuid"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(posts.len(), 2, "两次建卡尝试都要真的打到网络: {posts:?}");
+        assert_eq!(
+            posts[0], posts[1],
+            "同一 chat 的同一正文重试必须复用同一个 uuid，否则服务端挡不住重复发卡"
+        );
+    }
+
+    /// I-3 的另一半：**换了正文就要换新 uuid**——不然上一条没送出去的 uuid 会被
+    /// 拿来发不同内容，服务端反而把这**新**的一条当重复丢掉（用户看见"机器人没回第二句"）。
+    #[tokio::test]
+    async fn a_different_body_after_a_failure_gets_a_fresh_uuid() {
+        let server = fake_feishu().await;
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(move |_: &wiremock::Request| {
+                let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    ResponseTemplate::new(400).set_body_json(json!({"code": 230002}))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "code": 0, "msg": "success", "data": {"message_id": "om_fresh"}
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+        record_trigger(&adapter, "chat:oc_i3b", "om_trigger_1", "ou_sender").await;
+
+        adapter
+            .send_message("chat:oc_i3b", "失败的正文")
+            .await
+            .expect_err("第一次失败");
+        adapter
+            .send_message("chat:oc_i3b", "完全不同的正文")
+            .await
+            .expect("不同正文应当发出去");
+
+        let posts: Vec<String> = outbound_requests(&server, "/im/v1/messages")
+            .await
+            .into_iter()
+            .filter(|r| r.0 == "POST")
+            .map(|(_, _, b)| {
+                serde_json::from_str::<Value>(&b).unwrap()["uuid"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(posts.len(), 2);
+        assert_ne!(
+            posts[0], posts[1],
+            "正文变了还复用旧 uuid ⇒ 新的这一条会被服务端当重复丢弃: {posts:?}"
+        );
+    }
+
+    /// I-3 的第三半边：建卡**成功**之后必须清掉待复用记录，否则下一回合同样两个字
+    /// 的消息（用户连发两遍"在吗"）会被服务端当重复丢掉。
+    #[tokio::test]
+    async fn a_successful_create_clears_the_reuse_slot() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_clear").await;
+        let adapter = outbound_adapter(&server);
+        record_trigger(&adapter, "chat:oc_clear", "om_trigger_1", "ou_sender").await;
+
+        adapter.send_message("chat:oc_clear", "在吗").await.unwrap();
+        adapter.send_message("chat:oc_clear", "在吗").await.unwrap();
+
+        let uuids: Vec<String> = outbound_requests(&server, "/im/v1/messages")
+            .await
+            .iter()
+            .map(|(_, _, b)| {
+                serde_json::from_str::<Value>(b).unwrap()["uuid"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(uuids.len(), 2);
+        assert_ne!(
+            uuids[0], uuids[1],
+            "两次都成功了却复用同一个 uuid ⇒ 第二条被服务端静默丢弃: {uuids:?}"
+        );
+        assert!(
+            adapter.failed_creates.lock().await.is_empty(),
+            "成功之后待发记录必须清空"
+        );
     }
 
     // ------------------------------------------- 评审 I-1 / I-3 / I-4 补的钉子

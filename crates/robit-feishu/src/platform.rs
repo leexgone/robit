@@ -100,6 +100,13 @@ pub struct FeishuPlatformAdapter {
     /// `send_uuid` 的 seq：每次发送调用 +1。与回合标签合起来保证"同一次逻辑发送
     /// （含 token 重取那一次重试）uuid 相同，不同发送必不同"。
     pub(crate) send_seq: AtomicU32,
+    /// chat_id → 上一次**失败**的建卡 `(正文指纹, uuid)`（评审 I-3）。
+    ///
+    /// 只记失败那一次，成功即清（见 `outbound.rs` 的 `note_create_failure` /
+    /// `clear_create_failure`）：飞书"同 uuid 一小时内至多成功一条"正是靠这个复用
+    /// 挡掉"POST 到了平台、回包丢在路上"的重复发卡。
+    /// 每 chat 只有一格，不增长。
+    pub(crate) failed_creates: Mutex<HashMap<String, (u64, String)>>,
     pub(crate) shutdown: CancellationToken,
     /// supervisor / 状态消费者共用的两根信号线（连上后清零退避 + 致命放弃）。
     links: LinkSignals,
@@ -171,6 +178,7 @@ impl FeishuPlatformAdapter {
             outbound_msgs: Mutex::new(HashMap::new()),
             send_limiters: Mutex::new(HashMap::new()),
             send_seq: AtomicU32::new(0),
+            failed_creates: Mutex::new(HashMap::new()),
             shutdown,
             links: LinkSignals::default(),
             media_dir,
