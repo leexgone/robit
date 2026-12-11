@@ -580,22 +580,35 @@ pub fn load_config(workdir: Option<&std::path::Path>) -> Result<RobitConfig, Llm
 
     // Also resolve env vars in channel configs
     if let Some(ref mut channels) = config.channels {
-        if let Some(ref mut qq_bot) = channels.qq_bot {
-            qq_bot.app_id = resolve_env_var(&qq_bot.app_id);
-            qq_bot.app_secret = resolve_env_var(&qq_bot.app_secret);
-        }
-        if let Some(ref mut wechat_bot) = channels.wechat_bot {
-            if let Some(token) = wechat_bot.bot_token.as_mut() {
-                *token = resolve_env_var(token);
-            }
-        }
-        if let Some(ref mut feishu_bot) = channels.feishu_bot {
-            feishu_bot.app_id = resolve_env_var(&feishu_bot.app_id);
-            feishu_bot.app_secret = resolve_env_var(&feishu_bot.app_secret);
-        }
+        resolve_channel_env_vars(channels);
     }
 
     Ok(config)
+}
+
+/// `[channels.*]` 里的 `${ENV_VAR}` 替换。从 `load_config` 里抽出来是为了可测——
+/// 之前 `feishu_bot.domain` 就是在这里漏接的（评审 M-5），而漏接的失败点远在 TLS 层。
+fn resolve_channel_env_vars(channels: &mut ChannelsConfig) {
+    if let Some(ref mut qq_bot) = channels.qq_bot {
+        qq_bot.app_id = resolve_env_var(&qq_bot.app_id);
+        qq_bot.app_secret = resolve_env_var(&qq_bot.app_secret);
+    }
+    if let Some(ref mut wechat_bot) = channels.wechat_bot {
+        if let Some(token) = wechat_bot.bot_token.as_mut() {
+            *token = resolve_env_var(token);
+        }
+    }
+    if let Some(ref mut feishu_bot) = channels.feishu_bot {
+        feishu_bot.app_id = resolve_env_var(&feishu_bot.app_id);
+        feishu_bot.app_secret = resolve_env_var(&feishu_bot.app_secret);
+        // `domain` 以前漏接：配了 `domain = "${FEISHU_DOMAIN}"` 会被**原样**当成主机名，
+        // 失败点于是跑到 TLS/URL 解析里，报的是 `invalid peer certificate` 一类完全
+        // 看不出"是没解析的占位符"的错。平台层另外会把残留占位符直接报错
+        // （`robit-feishu::config::from_config`）。
+        if let Some(domain) = feishu_bot.domain.as_mut() {
+            *domain = resolve_env_var(domain);
+        }
+    }
 }
 
 /// Load .env files in order: workdir first (higher priority), then global (lower priority).
@@ -1545,6 +1558,68 @@ mod tests {
         assert!(
             err.to_string().contains("app_secret"),
             "报错应点名字段: {err}"
+        );
+    }
+
+    /// **M-5**：`${ENV_VAR}` 必须对 `feishu_bot.domain` 也生效。
+    ///
+    /// 改前只有 `app_id` / `app_secret` 接了替换，`domain` 漏接：配
+    /// `domain = "${FEISHU_DOMAIN}"` 会被原样当成主机名，失败点跑到 TLS/URL 解析里
+    /// （`invalid peer certificate` 一类），完全看不出根因是配置没填。
+    ///
+    /// 断言的比较对象是 `resolve_channel_env_vars` 之后的 `domain` 字段值本身。
+    #[test]
+    fn test_feishu_bot_domain_resolves_env_var() {
+        std::env::set_var("ROBIT_FEISHU_DOMAIN_TEST", "https://open.larksuite.com");
+        let mut config: RobitConfig = toml::from_str(
+            r#"
+            [providers]
+
+            [channels.feishu_bot]
+            app_id = "cli_x"
+            app_secret = "s"
+            domain = "${ROBIT_FEISHU_DOMAIN_TEST}"
+            "#,
+        )
+        .unwrap();
+        let mut channels = config.channels.take().expect("channels 段应在");
+        resolve_channel_env_vars(&mut channels);
+        let feishu = channels
+            .feishu_bot
+            .as_ref()
+            .expect("feishu_bot config missing");
+        assert_eq!(
+            feishu.domain.as_deref(),
+            Some("https://open.larksuite.com"),
+            "domain 必须与 app_id/app_secret 同一口径做环境变量替换"
+        );
+        std::env::remove_var("ROBIT_FEISHU_DOMAIN_TEST");
+    }
+
+    /// 环境变量没设时替换函数原样返回占位符——拦住它的是平台层
+    /// （`robit-feishu::config` 的 `from_config_rejects_unresolved_domain_placeholder`），
+    /// 这里钉的是"两半各管一半"的分工没走偏。
+    #[test]
+    fn test_feishu_bot_domain_keeps_placeholder_when_env_missing() {
+        std::env::remove_var("ROBIT_FEISHU_DOMAIN_ABSENT");
+        let mut config: RobitConfig = toml::from_str(
+            r#"
+            [providers]
+
+            [channels.feishu_bot]
+            app_id = "cli_x"
+            app_secret = "s"
+            domain = "${ROBIT_FEISHU_DOMAIN_ABSENT}"
+            "#,
+        )
+        .unwrap();
+        let mut channels = config.channels.take().expect("channels 段应在");
+        resolve_channel_env_vars(&mut channels);
+        let feishu = channels.feishu_bot.as_ref().unwrap();
+        assert_eq!(
+            feishu.domain.as_deref(),
+            Some("${ROBIT_FEISHU_DOMAIN_ABSENT}"),
+            "未命中的占位符由平台层报错拦住，不在这里悄悄改成空串"
         );
     }
 

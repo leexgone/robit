@@ -34,6 +34,14 @@ const FEISHU_MAX_WAIT: Duration = Duration::from_millis(5_000);
 /// 同一条卡片两次编辑的最小间隔：对齐 C8「单卡片更新 5 QPS」。
 const FEISHU_EDIT_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
+/// `edit_min_interval_ms` 的**下限**（评审 M-4）。
+///
+/// 不设下限时 `Some(0)` 会一路走到 `Duration::ZERO`，节拍器等于关掉：一次回合每帧
+/// flush 都会立刻打一发 PATCH，直接把 C8 的「单卡片更新 5 QPS」撞穿，然后被平台按
+/// 频控拒绝——而拒绝在编辑侧是不回落 send 的（裁定 5），用户看到的就是卡片冻住。
+/// 0 与 1ms 之间没有可用档位，所以直接给一个真实的最小节拍。
+const FEISHU_EDIT_MIN_INTERVAL_FLOOR: Duration = Duration::from_millis(50);
+
 /// 飞书自己的缺省出站预算（**不是** `ThrottleConfig::default()` 的微信 iLink 形状）。
 fn feishu_default_rate_limit() -> RateLimitSection {
     RateLimitSection {
@@ -120,27 +128,60 @@ impl FeishuConfig {
         check_credential("app_id", &section.app_id)?;
         check_credential("app_secret", &section.app_secret)?;
 
-        let domain = section
+        let raw_domain = section
             .domain
             .as_deref()
             .map(str::trim)
-            .filter(|d| !d.is_empty())
+            .filter(|d| !d.is_empty());
+        // 未解析的 `${ENV}` 占位符当域名用，失败点会跑到 TLS 里（报 `invalid peer
+        // certificate` 一类，完全看不出是配置没填），所以在这里就说清（评审 M-5）。
+        // 只检查域名本身，不回显取值（占位符里可能夹着内网主机名）。
+        if let Some(d) = raw_domain {
+            if d.starts_with("${") && d.ends_with('}') {
+                return Err(
+                    "Feishu Bot config `channels.feishu_bot.domain` is still an unresolved \
+                     ${ENV_VAR} placeholder — set the environment variable or remove the key \
+                     to use the default domain"
+                        .to_string(),
+                );
+            }
+        }
+        let domain = raw_domain
             .unwrap_or(FEISHU_DOMAIN)
             .trim_end_matches('/')
             .to_string();
+
+        let edit_min_interval = clamp_edit_min_interval(
+            section
+                .edit_min_interval_ms
+                .unwrap_or(ms(FEISHU_EDIT_MIN_INTERVAL)),
+        );
 
         Ok(Self {
             app_id: section.app_id.trim().to_string(),
             app_secret: section.app_secret.trim().to_string(),
             throttle: ThrottleConfig::from_section(&with_feishu_defaults(&section.rate_limit)),
-            edit_min_interval: Duration::from_millis(
-                section
-                    .edit_min_interval_ms
-                    .unwrap_or(ms(FEISHU_EDIT_MIN_INTERVAL)),
-            ),
+            edit_min_interval,
             domain,
         })
     }
+}
+
+/// `edit_min_interval_ms` 的下限钳制（评审 M-4）。
+///
+/// 与 `throttle.rs:134-164` 同一处置形状：钳住 + `warn!` 点名键名与实际生效值，
+/// 不让操作者以为自己配的 0/1ms 真的生效了。上界不设——想放慢节拍是合法诉求。
+fn clamp_edit_min_interval(raw_ms: u64) -> Duration {
+    let floor_ms = FEISHU_EDIT_MIN_INTERVAL_FLOOR.as_millis() as u64;
+    if raw_ms < floor_ms {
+        tracing::warn!(
+            "channels.feishu_bot.edit_min_interval_ms = {raw_ms} 小于下限 {floor_ms}，\
+             按 {floor_ms}ms 生效（0 = 关掉节拍器，每帧 flush 都打一发 PATCH，\
+             会直接撞穿 C8 的「单卡片更新 5 QPS」）"
+        );
+        return FEISHU_EDIT_MIN_INTERVAL_FLOOR;
+    }
+    Duration::from_millis(raw_ms)
 }
 
 /// 凭据缺省校验：空白、或 `load_config` 之后仍是未解析 `${ENV_VAR}` 占位符，都算没配。
@@ -259,6 +300,91 @@ mod tests {
     }
 
     /// 只给凭据时，domain / 出站预算 / 编辑间隔全部落在飞书自己的缺省上。
+    /// **M-4**：`edit_min_interval_ms` 没有下限会让 `Some(0)` 一路走到
+    /// `Duration::ZERO`，节拍器等于关掉，每帧 flush 立刻打一发 PATCH 撞穿 C8 的
+    /// 单卡片 5 QPS（编辑侧又不回落 send，症状是卡片冻在半途）。钳到下限并 WARN。
+    ///
+    /// 断言的比较对象是 `FeishuConfig::edit_min_interval` 这个 Duration 本身。
+    #[test]
+    fn from_config_clamps_edit_min_interval_floor() {
+        let with = |ms: Option<u64>| {
+            let line = match ms {
+                Some(v) => format!("edit_min_interval_ms = {v}\n"),
+                None => String::new(),
+            };
+            FeishuConfig::from_config(&parse(&format!(
+                r#"
+            [providers]
+
+            [channels.feishu_bot]
+            app_id = "cli_x"
+            app_secret = "s"
+            {line}"#
+            )))
+            .expect("配置合法")
+            .edit_min_interval
+        };
+        assert_eq!(
+            with(Some(0)),
+            Duration::from_millis(50),
+            "Some(0) 必须被钳到 50ms 下限，而不是原样变成 Duration::ZERO"
+        );
+        assert_eq!(
+            with(Some(1)),
+            Duration::from_millis(50),
+            "0 与下限之间没有可用档位，一并钳住"
+        );
+        assert_eq!(
+            with(Some(1_000)),
+            Duration::from_secs(1),
+            "合法值原样通过，不得被抬高或压低"
+        );
+        assert_eq!(
+            with(None),
+            Duration::from_millis(250),
+            "缺省仍是 250ms，本次改动不得动缺省"
+        );
+    }
+
+    /// **M-5**：`domain` 里留着一个没解析的 `${ENV}` 占位符时，必须在配置层报错，
+    /// 不能让它跑到 TLS 里去报一个看不出根因的错。
+    ///
+    /// 断言的比较对象是错误串：点名 `domain` 与"placeholder"，且不含占位符原值。
+    #[test]
+    fn from_config_rejects_unresolved_domain_placeholder() {
+        let cfg = parse(
+            r#"
+            [providers]
+
+            [channels.feishu_bot]
+            app_id = "cli_x"
+            app_secret = "s"
+            domain = "${FEISHU_DOMAIN}"
+            "#,
+        );
+        let err = FeishuConfig::from_config(&cfg).expect_err("未解析的域名占位符必须报错");
+        assert!(err.contains("domain"), "错误应点名 domain: {err}");
+        assert!(err.contains("placeholder"), "应说明是没解析的占位符: {err}");
+        assert!(!err.contains("FEISHU_DOMAIN"), "不得回显占位符内容: {err}");
+    }
+
+    /// 环境变量解析后的 domain（robit-ai 侧 M-5 的另一半）要真的落到 `FeishuConfig.domain`。
+    #[test]
+    fn from_config_uses_resolved_domain_value() {
+        let cfg = parse(
+            r#"
+            [providers]
+
+            [channels.feishu_bot]
+            app_id = "cli_x"
+            app_secret = "s"
+            domain = "https://open.larksuite.com/"
+            "#,
+        );
+        let out = FeishuConfig::from_config(&cfg).expect("合法域名应通过");
+        assert_eq!(out.domain, "https://open.larksuite.com");
+    }
+
     #[test]
     fn from_config_applies_defaults() {
         let cfg = minimal();
