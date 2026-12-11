@@ -89,6 +89,12 @@ impl OutboundMsg {
 /// 参数。全是计数与时长，凭据材料不可达。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutboundState {
+    /// `[channels.feishu_bot.rate_limit].enabled`。`false` = 操作者把节流关掉了：
+    /// `SendLimiter::reserve` 直接放行（`throttle.rs:315-317`）且**不订窗口**，
+    /// 但 `note_throttled` 仍会写冷却原子值（`throttle.rs:377-387`）⇒ 下面的
+    /// `cooling_down` / `window_*` 只是**记账与参考**，不代表发送真的被挡。
+    /// 与 `robit-wechat::OutboundState::enabled` 同一口径。
+    pub enabled: bool,
     /// 该 chat 的令牌桶是否在冷却（真突发被判频控后起的）。
     pub cooling_down: bool,
     /// 冷却剩余毫秒；`0` = 没在冷却。
@@ -829,6 +835,7 @@ impl FeishuPlatformAdapter {
     pub async fn outbound_state(&self, chat_id: &str) -> OutboundState {
         let cfg = &self.config.throttle;
         let base = OutboundState {
+            enabled: cfg.enabled,
             cooling_down: false,
             cooldown_remaining_ms: 0,
             window_used: 0,
@@ -840,6 +847,7 @@ impl FeishuPlatformAdapter {
             None => return base,
         };
         OutboundState {
+            enabled: cfg.enabled,
             cooling_down: limiter.is_cooling_down(),
             cooldown_remaining_ms: limiter
                 .cooldown_remaining()
@@ -1930,6 +1938,66 @@ mod tests {
         assert!(state.cooling_down, "被判频控后必须可见冷却");
         assert!(state.cooldown_remaining_ms > 0, "{state:?}");
         assert_eq!(state.window_capacity, 1);
+    }
+
+    /// **Task 11 Step 6**：`throttle.enabled = false` 时 `SendLimiter::reserve` 直接放行，
+    /// 但 `note_throttled` 照样写 `cooldown_until_ms` 原子值 ⇒ 宿主读到
+    /// `cooling_down = true` 而发送其实不受阻。补 `enabled` 字段让宿主能分辨（照
+    /// `robit-wechat` 的 `OutboundState::enabled`：节流关掉时窗口/冷却数字仅供参考）。
+    ///
+    /// 断言的比较对象：`enabled` 取自配置、`cooling_down` 仍然为真（记账没停）、
+    /// 且**线上请求数照增**（没被本地闸门挡住）。
+    #[tokio::test]
+    async fn outbound_state_reports_disabled_throttle() {
+        let server = fake_feishu().await;
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .set_body_json(json!({"code": 230020, "msg": "frequency limit"}))
+                    .insert_header("x-ogw-ratelimit-reset", "5"),
+            )
+            .mount(&server)
+            .await;
+        let cfg = FeishuConfig {
+            throttle: ThrottleConfig {
+                enabled: false,
+                ..ThrottleConfig::default()
+            },
+            ..feishu_config(&server.uri())
+        };
+        let adapter = FeishuPlatformAdapter::for_test_media(
+            cfg,
+            std::env::temp_dir().join("robit-feishu-t11-off"),
+            1 << 20,
+        );
+
+        adapter
+            .send_message("chat:oc_off", "关了节流也会被平台拒")
+            .await
+            .expect_err("429 仍要报 RateLimited");
+        let state = adapter.outbound_state("chat:oc_off").await;
+        assert!(!state.enabled, "宿主必须看得见节流被关掉了: {state:?}");
+        assert!(
+            state.cooling_down,
+            "记账照旧发生（这正是 `enabled` 存在的理由）: {state:?}"
+        );
+        assert!(state.cooldown_remaining_ms > 0, "{state:?}");
+        assert_eq!(
+            state.window_used, 0,
+            "enabled=false 时 reserve 不订窗口，window_used 恒 0 ⇒ 数字仅供参考"
+        );
+
+        // 冷却中≠发不出去：第二次发送照样打到 HTTP 层（本地闸门没有挡）。
+        adapter
+            .send_message("chat:oc_off", "第二次照样出去")
+            .await
+            .expect_err("平台仍会拒");
+        assert_eq!(
+            outbound_requests(&server, "/im/v1/messages").await.len(),
+            2,
+            "节流关掉后不得因为 cooling_down 而本地拦掉请求"
+        );
     }
 
     /// 非频控族的编辑失败要把这条判死，后续 edit **零请求**拒掉。
