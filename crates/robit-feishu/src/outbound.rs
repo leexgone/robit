@@ -69,6 +69,26 @@ pub(crate) struct OutboundMsg {
     /// 反复 flush 必须复用同一批续卡（PATCH 而不是再 POST），否则一次回合会堆出一
     /// 长列新消息，正踩 §2 反目标。
     pub(crate) continuations: Vec<String>,
+    /// 上次**真正发出**的 PATCH 请求体的指纹（评审 M-1），`None` = 还没编辑过。
+    ///
+    /// 基座在回合收尾时会拿同一份 `turn_text` 再刷一次（`frontend.rs` 的
+    /// `flush_buffer(true)`），内容与上一次成功的那帧逐字相同 ⇒ 这一次 PATCH 对
+    /// 用户毫无意义，却白烧一格"单卡 5 QPS"的编辑额度（C7）。适配器是**唯一知道自己
+    /// 往线上写了什么**的一方，所以去重落在适配器而不是基座。
+    ///
+    /// 存的是 `(字节长度, FNV-1a 64)` 而不是整条请求体：卡片正文可达 30KB，
+    /// 而这个表是按 `msg_id` 常驻的。长度 + 64 位哈希对"同一回合内相邻两帧"这种
+    /// 比较面足够，且假阳性只会少发一次**内容本来就相同**的 PATCH。
+    pub(crate) last_wire: Option<(usize, u64)>,
+}
+
+/// 一条请求体的廉价指纹：`(字节长度, FNV-1a 64)`。
+pub(crate) fn wire_fingerprint(body: &str) -> (usize, u64) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in body.bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (body.len(), h)
 }
 
 impl OutboundMsg {
@@ -78,6 +98,7 @@ impl OutboundMsg {
             at_prefix,
             last_edit_ms: 0,
             continuations: Vec::new(),
+            last_wire: None,
         }
     }
 
@@ -624,6 +645,7 @@ impl FeishuPlatformAdapter {
                 outbound_budget::card_request_body_for(&receive_id, content, &uuid)
             });
 
+        let sent = wire_fingerprint(&body);
         let msg_id = match self.post_card(chat_id, id_type, &body).await {
             Ok(id) => {
                 // 建卡成功 ⇒ 这条 chat 不再有"待复用的失败 uuid"。
@@ -655,7 +677,15 @@ impl FeishuPlatformAdapter {
         }
         self.outbound_msgs.lock().await.insert(
             msg_id.clone(),
-            OutboundMsg::new(OutboundKind::Card, at_prefix.clone()),
+            OutboundMsg {
+                kind: OutboundKind::Card,
+                at_prefix: at_prefix.clone(),
+                last_edit_ms: 0,
+                continuations: Vec::new(),
+                // 建卡那一次上线的就是这个体，记下来。（POST 信封与 PATCH 信封不同串，
+                // 所以这条只在"同一张卡后续又 POST 同体"时命中，去重的主要战场还是 PATCH。）
+                last_wire: Some(sent),
+            },
         );
         self.deliver_overflow(chat_id, &msg_id, &at_prefix, &card_text, text)
             .await;
@@ -701,12 +731,23 @@ impl FeishuPlatformAdapter {
     /// 同样是从 [`Self::send_card`] / [`Self::edit_card`] 抽出来复用的下半段。
     async fn patch_card(&self, chat_id: &str, msg_id: &str, body: &str) -> Result<()> {
         let now = now_ms();
-        let prev = self
-            .outbound_msgs
-            .lock()
-            .await
-            .get(msg_id)
-            .map_or(0, |m| m.last_edit_ms);
+        let (prev, already) = {
+            let registry = self.outbound_msgs.lock().await;
+            let msg = registry.get(msg_id);
+            (
+                msg.map_or(0, |m| m.last_edit_ms),
+                // 评审 M-1：与上一次**成功发出**的请求体逐字节相同 ⇒ 这次 PATCH 没有
+                // 任何可见效果，直接跳过（零请求）。判定在适配器，因为只有它知道自己
+                // 往线上写了什么；基座侧的"回合收尾再刷一次全文"是无辜的。
+                msg.and_then(|m| m.last_wire) == Some(wire_fingerprint(body)),
+            )
+        };
+        if already {
+            debug!(
+                "feishu: PATCH 内容与上一次成功的那帧逐字节相同，跳过（零请求）: msg_id={msg_id}"
+            );
+            return Ok(());
+        }
         let slot = reserve_edit_slot(prev, now, self.config.edit_min_interval);
         if let Some(backlog) = edit_backlog(prev, now, self.config.edit_min_interval) {
             if sleep_or_shutdown(backlog, &self.shutdown).await {
@@ -742,7 +783,15 @@ impl FeishuPlatformAdapter {
             )
             .await;
         match result {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                let fp = wire_fingerprint(body);
+                self.outbound_msgs
+                    .lock()
+                    .await
+                    .entry(msg_id.to_string())
+                    .and_modify(|m| m.last_wire = Some(fp));
+                Ok(())
+            }
             Err(boxed) => {
                 let (err, family) = *boxed;
                 if matches!(
@@ -3064,6 +3113,81 @@ mod tests {
         assert!(
             adapter.failed_creates.lock().await.is_empty(),
             "成功之后待发记录必须清空"
+        );
+    }
+
+    /// **M-1**：同一回合收尾时基座会用同一份 `turn_text` 再刷一次，内容与上一次
+    /// 成功上线的那帧逐字节相同 —— 这次 PATCH 对用户零可见变化，却白烧一格
+    /// "单卡 5 QPS" 的编辑额度（C7）。去重必须在适配器做，因为只有它知道自己
+    /// 往线上写了什么。
+    ///
+    /// 断言的比较对象：PATCH 请求条数（2 次相同内容 ⇒ 只发 1 次），以及内容**变了**
+    /// 之后确实再发一次（否则去重会把真正的更新也吃掉）。
+    #[tokio::test]
+    async fn identical_patch_payload_is_sent_only_once() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_dedup").await;
+        mock_patch_ok_any(&server).await;
+        let adapter = outbound_adapter(&server);
+        record_trigger(&adapter, "chat:oc_dd", "om_trigger_1", "ou_sender").await;
+
+        adapter
+            .send_message("chat:oc_dd", "同一段")
+            .await
+            .expect("建卡成功");
+        adapter
+            .edit_message("chat:oc_dd", "om_dedup", "同一段")
+            .await
+            .expect("第一次编辑应成功");
+        adapter
+            .edit_message("chat:oc_dd", "om_dedup", "同一段")
+            .await
+            .expect("重复编辑不算失败");
+        assert_eq!(
+            outbound_requests(&server, "/messages/om_dedup").await.len(),
+            1,
+            "与上一次成功上线的请求体完全相同时必须零请求跳过，实际发了 {} 次 PATCH",
+            outbound_requests(&server, "/messages/om_dedup").await.len()
+        );
+
+        adapter
+            .edit_message("chat:oc_dd", "om_dedup", "同一段，但有新增")
+            .await
+            .expect("内容变了就该真的发");
+        assert_eq!(
+            outbound_requests(&server, "/messages/om_dedup").await.len(),
+            2,
+            "内容一变就必须照发，去重不得吃掉真正的更新"
+        );
+    }
+
+    /// **M-1 的边界**：上一次 PATCH **失败**时不得把它记成"已上线"，否则下一次
+    /// 同样内容的重试会被误判为重复而跳过，用户永远看不到那段内容。
+    #[tokio::test]
+    async fn a_failed_patch_is_not_treated_as_already_sent() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_fp").await;
+        let adapter = outbound_adapter(&server);
+        record_trigger(&adapter, "chat:oc_fp", "om_trigger_1", "ou_sender").await;
+
+        adapter.send_message("chat:oc_fp", "甲").await.unwrap();
+        // 第一次 PATCH 回 500 ⇒ 失败
+        Mock::given(method("PATCH"))
+            .and(path("/open-apis/im/v1/messages/om_fp"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!({"code": 230004})))
+            .mount(&server)
+            .await;
+        let first = adapter.edit_message("chat:oc_fp", "om_fp", "乙").await;
+        assert!(first.is_err(), "第一次编辑应失败");
+        // 同一内容再试一次：因为上一次没成功，指纹没登记，必须真的再打一发。
+        adapter
+            .edit_message("chat:oc_fp", "om_fp", "乙")
+            .await
+            .expect_err("平台仍回 500，这次也该失败");
+        assert_eq!(
+            outbound_requests(&server, "/messages/om_fp").await.len(),
+            2,
+            "失败的那次不能算已上线，重试必须真的发出去"
         );
     }
 
