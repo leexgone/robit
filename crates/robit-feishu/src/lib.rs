@@ -32,7 +32,6 @@ mod fake_feishu;
 /// single flight). Used by the outbound layer (`platform.rs`, Task 10) — hence
 /// the `dead_code` allowance until that lands.
 /// Task 9 没动它：入站媒体下载已在用 `bearer()`，只剩 `invalidate()` 无人调（Task 10）。
-#[allow(dead_code)] // wired up by Task 10 (design: docs/robit-rfc-feishu-bot-design.md §6.4)
 mod token;
 
 /// Feishu `im/v1` protocol layer: endpoint URLs, outbound message `content`
@@ -43,14 +42,12 @@ mod token;
 /// Task 9 没动它：入站只引用 `classify_reject` / `message_resource_url` / `Reject`，
 /// 其余（四个 URL 构造器、`receive_id_type_for`、三个 content 构造器、`send_uuid`、
 /// `fits_card_budget`、`fnv1a64`）仍归 Task 10。
-#[allow(dead_code)] // wired up by Tasks 6/10 (design: docs/robit-rfc-feishu-bot-design.md §6.3)
 mod protocol;
 
 /// 长度双闸门：`prepare_outbound` 之后的卡片字节复核（`shrink_to_card_budget`，量 L1）
 /// 与发前的请求体闸门（`body_over_limit`，量 L2）。
 /// 设计：docs/robit-rfc-feishu-bot-design.md §6.3（含 7400 的算术）、§3 C6/C10。
 /// Task 9 没引用它：整个模块是出站面，无人调（`connect()` 只接 ingress）。
-#[allow(dead_code)] // wired up by Task 10 (design: docs/robit-rfc-feishu-bot-design.md §6.3)
 mod outbound_budget;
 
 /// `[channels.feishu_bot]` → 运行期 [`FeishuConfig`]（含飞书自己的出站预算缺省）。
@@ -78,4 +75,4 @@ mod media;
 pub mod platform;
 
 pub use config::FeishuConfig;
-pub use platform::FeishuPlatformAdapter;
+pub use platform::{FeishuPlatformAdapter, OutboundState};

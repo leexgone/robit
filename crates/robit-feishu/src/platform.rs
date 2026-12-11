@@ -21,42 +21,119 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use robit_agent::error::{AgentError, Result};
-use robit_chatbot::adapter::{PlatformAdapter, PlatformCaps, PlatformEvent, SendResult};
-use robit_chatbot::throttle::SendLimiter;
+use robit_chatbot::adapter::{
+    ChatMessage, PlatformAdapter, PlatformCaps, PlatformEvent, SendResult, UploadResult,
+};
+use robit_chatbot::throttle::{SendLimiter, ThrottleError, WaitMode};
+use serde_json::Value;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use crate::config::FeishuConfig;
-use crate::dedup::{SeenEvents, DEDUP_CAP, DEDUP_WINDOW};
+use crate::dedup::{now_ms, SeenEvents, DEDUP_CAP, DEDUP_WINDOW};
 use crate::feishu_ws::{Client, Config as WsConfig, Error as WsError, State};
 use crate::inbound::{InboundBridge, InboundFrame};
+use crate::outbound_budget;
+use crate::protocol::{
+    build_file_content, build_image_content, classify_reject, files_url, images_url, message_url,
+    messages_url, receive_id_type_for, send_uuid, Reject,
+};
 use crate::token::TokenCache;
+use crate::token::{body_preview, read_capped_to, OUTBOUND_BODY_READ_CAP};
 
-/// Task 10 落地前出站的统一回绝文案（含 "Task 10"，日志里一眼可辨是没接线的桩）。
-const OUTBOUND_STUB: &str = "feishu outbound is not implemented in this build: \
-                             send_message / edit_message are implemented in Task 10 \
-                             (docs/robit-rfc-feishu-bot-design.md §6.3)";
-
-/// 出站一条消息的形态：Task 10 的 `edit_message` 据此选 `PATCH`（卡片）还是 `PUT`
-/// （文本/富文本，受 20 次上限，C7）。本任务只建类型与登记表。
+/// 出站一条消息的形态：`edit_message` 据此决定肯不肯 PATCH（C7 的卡片更新接口只对
+/// 卡片合法），并据此**拒绝编辑自己没发过的 id**。
+///
+/// Task 10 裁定 2 定义（计划里写"Task 8 的"是错的，Task 8 只做了入站）。
+/// 只有 `Card` 可编辑：本期出站没有 text/post 形态（裁定 3"没有 text 兜底"），
+/// 媒体消息（`image` / `file`）飞书没有原地更新接口，一律拒绝编辑。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // constructed by Task 10
 pub(crate) enum OutboundKind {
-    /// `msg_type = interactive` 卡片。
+    /// `msg_type = interactive` 卡片：`PATCH /im/v1/messages/{id}` 整卡替换（C7）。
     Card,
-    /// `msg_type = text` / `post`。
-    Text,
+    /// `msg_type = image` / `file`：飞书没有媒体消息的原地更新接口，编辑一律拒绝。
+    Media,
+    /// 曾经是可编辑卡片，但 PATCH 已被**非频控族**判死（不可写 / 我们的 bug）。
+    /// 后续 edit 零请求直接拒，宿主因此自然不再对同一条刷 PATCH（裁定 5）。
+    Unusable,
 }
 
-/// 飞书平台适配器（本任务只装入站面）。
+/// `msg_id` → 这条出站消息的登记项（裁定 2：形态 + 上次编辑时刻）。
+///
+/// 为什么不塞进 `SendResult`：那是 `robit-chatbot` 的公共类型，本分支不许动它
+/// （设计 §6.3 明说"适配器记住每条出站 msg 的 msg_type"）。
+#[derive(Debug, Clone)]
+pub(crate) struct OutboundMsg {
+    pub(crate) kind: OutboundKind,
+    /// 发送时定下来的群聊 @ 前缀，编辑时**逐字复用**。
+    ///
+    /// 必须存下来而不是在 edit 时重查 `last_inbound_msg`：PATCH 是**整卡替换**，
+    /// edit 不带前缀会把已发出的 @ 抹掉；而重查那张表又会在"期间同会话又来了新消息"
+    /// 时 @ 错人。
+    pub(crate) at_prefix: String,
+    /// 上次真正发出 PATCH 的 unix-ms；`0` = 从未编辑过（节拍器据此补差）。
+    pub(crate) last_edit_ms: u64,
+}
+
+impl OutboundMsg {
+    fn new(kind: OutboundKind, at_prefix: String) -> Self {
+        Self {
+            kind,
+            at_prefix,
+            last_edit_ms: 0,
+        }
+    }
+}
+
+/// chat_id → 最近一条触发消息的定位信息（泵登记、出站读取）。
+///
+/// 两个用途共用一张表：`message_id` 是 **uuid 的回合标签**（同一回合首发送填 uuid，
+/// 设计 §6.4）兼排障锚点；`sender_open_id` 是**群聊 @ 回发送者**的目标（§6.3 群聊形态）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InboundRef {
+    pub(crate) message_id: Option<String>,
+    pub(crate) sender_open_id: Option<String>,
+}
+
+impl InboundRef {
+    pub(crate) fn new(message_id: Option<&str>, sender_open_id: Option<&str>) -> Self {
+        Self {
+            message_id: message_id.map(str::to_string),
+            sender_open_id: sender_open_id.map(str::to_string),
+        }
+    }
+}
+
+/// 宿主可读的出站预算快照。约定见 `robit-chatbot/src/adapter.rs` 的 trait 文档：
+/// 强制发送预算的适配器必须把它暴露成 inherent async method（不做成 trait 默认方法，
+/// 否则装饰器漏转发就是"静默报告没有预算"）。
+///
+/// 语义对齐 `robit-wechat::outbound_state()`，但**字段自持一份、不跨 crate 引类型**：
+/// 微信按"每进程一份预算"建模，飞书按 **每 chat 一份令牌桶**建模，所以这里带 `chat_id`
+/// 参数。全是计数与时长，凭据材料不可达。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboundState {
+    /// 该 chat 的令牌桶是否在冷却（真突发被判频控后起的）。
+    pub cooling_down: bool,
+    /// 冷却剩余毫秒；`0` = 没在冷却。
+    pub cooldown_remaining_ms: u64,
+    /// 当前滑动窗口内已占的条数（陈旧条目不计）。
+    pub window_used: usize,
+    /// 窗口容量（配置值）。
+    pub window_capacity: u32,
+    /// 窗口长度（毫秒，配置值）。
+    pub window_len_ms: u64,
+}
+
+/// 飞书平台适配器。入站面见 [`crate::inbound`] / [`crate::media`]，出站面在本模块。
 pub struct FeishuPlatformAdapter {
     pub(crate) config: FeishuConfig,
     pub(crate) http: reqwest::Client,
@@ -71,14 +148,19 @@ pub struct FeishuPlatformAdapter {
     bridge: Arc<InboundBridge>,
     #[allow(dead_code)] // 与桥共享同一张去重表，留句柄便于诊断
     seen: Arc<StdMutex<SeenEvents>>,
-    /// chat_id → 最近一条触发消息的 message_id（Task 10 的 reply 引用与排障用）。
-    last_inbound_msg: Mutex<HashMap<String, String>>,
-    #[allow(dead_code)] // Task 10：per-message 卡片编辑节拍（C7/C8 单卡片 5 QPS）
-    edit_beat: Mutex<HashMap<String, u64>>,
-    #[allow(dead_code)] // Task 10：per-chat 出站令牌桶（C8 同一用户/群组 5 QPS）
-    send_limiters: Mutex<HashMap<String, Arc<SendLimiter>>>,
-    #[allow(dead_code)] // Task 10：msg_id → 形态，决定 PATCH / PUT
-    msg_kind: Mutex<HashMap<String, OutboundKind>>,
+    /// chat_id → 最近一条触发消息（uuid 回合标签 + 群聊 @ 目标 + 排障锚点）。
+    pub(crate) last_inbound_msg: Mutex<HashMap<String, InboundRef>>,
+    /// **节流面 2**（per-message 250ms 节拍，C7/C8 单卡片 5 QPS）：`msg_id` → 登记项，
+    /// 其中 `last_edit_ms` 就是节拍读数。裁定 2 把"形态"与"上次编辑时刻"合成一条记录，
+    /// 所以不再有独立的第二张节拍表——同一份状态一次加锁读写，不会出现两表各自演化。
+    pub(crate) msg_kind: Mutex<HashMap<String, OutboundMsg>>,
+    /// **节流面 1**（per-chat 令牌桶，C8 同一用户/群组 5 QPS）：chat_id → limiter。
+    /// `SendLimiter` 不是 `Clone`，所以存 `Arc`；按 chat 懒建。
+    /// **与 edit 节拍互不共享**：edit 从不 `reserve`，send 从不看 `last_edit_ms`。
+    pub(crate) send_limiters: Mutex<HashMap<String, Arc<SendLimiter>>>,
+    /// `send_uuid` 的 seq：每次发送调用 +1。与回合标签合起来保证"同一次逻辑发送
+    /// （含 token 重取那一次重试）uuid 相同，不同发送必不同"。
+    send_seq: AtomicU32,
     shutdown: CancellationToken,
     /// supervisor / 状态消费者共用的两根信号线（连上后清零退避 + 致命放弃）。
     links: LinkSignals,
@@ -147,9 +229,9 @@ impl FeishuPlatformAdapter {
             bridge,
             seen,
             last_inbound_msg: Mutex::new(HashMap::new()),
-            edit_beat: Mutex::new(HashMap::new()),
-            send_limiters: Mutex::new(HashMap::new()),
             msg_kind: Mutex::new(HashMap::new()),
+            send_limiters: Mutex::new(HashMap::new()),
+            send_seq: AtomicU32::new(0),
             shutdown,
             links: LinkSignals::default(),
             media_dir,
@@ -194,8 +276,7 @@ impl FeishuPlatformAdapter {
             };
             let event = match event {
                 PlatformEvent::Message(mut message) => {
-                    self.record_inbound(&message.sender.chat_id, message_id.as_deref())
-                        .await;
+                    self.record_inbound(&message, message_id.as_deref()).await;
                     self.attach_media(&mut message, message_id.as_deref()).await;
                     PlatformEvent::Message(message)
                 }
@@ -207,23 +288,32 @@ impl FeishuPlatformAdapter {
         }
     }
 
-    /// 登记 chat_id → 最近一条触发消息的 message_id（Task 10 的 reply 引用与排障用）。
-    /// 媒体下载不用它——`message_id` 与事件同帧投递（见 [`InboundFrame`]），
+    /// 登记 chat_id → 最近一条触发消息：`message_id` 给出站的 uuid 当回合标签，
+    /// `sender_open_id` 给群聊出站当 @ 目标（设计 §6.3 群聊形态）。
+    ///
+    /// 媒体下载不读这张表——`message_id` 与事件同帧投递（见 [`InboundFrame`]），
     /// 所以同会话连着两条带媒体消息也各自配对自己的 id。
-    async fn record_inbound(&self, chat_id: &str, message_id: Option<&str>) {
-        let Some(message_id) = message_id else {
-            return;
+    ///
+    /// 两个字段都拿不到时不登记：登记进去只会让出站拿一个陈旧标签去填 uuid。
+    async fn record_inbound(&self, message: &ChatMessage, message_id: Option<&str>) {
+        // `sender.user_id` 在缺 open_id 时是映射层填的字面量 "unknown"，不是可 @ 的 id。
+        let open = match message.sender.user_id.as_str() {
+            "" | "unknown" => None,
+            other => Some(other),
         };
-        self.last_inbound_msg
-            .lock()
-            .await
-            .insert(chat_id.to_string(), message_id.to_string());
+        if message_id.is_none() && open.is_none() {
+            return;
+        }
+        self.last_inbound_msg.lock().await.insert(
+            message.sender.chat_id.clone(),
+            InboundRef::new(message_id, open),
+        );
     }
-    /// 最近一条触发消息的 message_id（Task 10 的 reply 目标）。
-    #[allow(dead_code)] // read by Task 10
+
+    /// 最近一条触发消息的 message_id（出站 uuid 的回合标签 + 排障锚点）。
     pub(crate) async fn reply_msg_id(&self, chat_id: &str) -> Option<String> {
         let ids = self.last_inbound_msg.lock().await;
-        ids.get(chat_id).cloned()
+        ids.get(chat_id).and_then(|r| r.message_id.clone())
     }
 }
 
@@ -560,6 +650,481 @@ pub(crate) fn internal(text: String) -> AgentError {
     AgentError::InternalError(text)
 }
 
+/// 出站 `uuid` 幂等键 seq 的取模上限。
+///
+/// 飞书口径是"同 uuid 1 小时内至多成功发送一条"（设计 §6.4）。回合标签取**触发消息
+/// 的 id**（全局唯一、跨重启稳定），seq 只负责区分同一回合里的多条发送，所以不需要
+/// 无界计数器：一回合发不满 1<<20 条，取模不会与同回合更早那条撞。
+const SEND_SEQ_MODULUS: u32 = 1 << 20;
+
+/// `x-ogw-ratelimit-reset` 的响应头名（C8：频控时给出恢复周期）。
+const RATELIMIT_RESET_HEADER: &str = "x-ogw-ratelimit-reset";
+
+/// 出站 body 的 `Content-Type`。
+///
+/// **必须显式带**：我们把已经量过的**字符串**当 body 发（不用 `.json(&Value)`），好让
+/// 线上真正上线的字节与 `outbound_budget` 算过的那串**逐字节相同**——`.json()` 会让
+/// serde 重新序列化并排位键序，`outer = 147` 的实测就失去意义。`.body(String)` 不会
+/// 自己带类型头，所以这里补。
+const JSON_CONTENT_TYPE: &str = "application/json";
+
+/// 群聊 open_id 的字符集守卫。
+///
+/// open_id 来自入站事件（远端可控），直接插值进**我们主动发出**的卡片就是把未审阅的
+/// 远端文本回显出去。飞书实际形态是 `ou_` + hex；不合规格就**不加前缀**——宁可不 @，
+/// 也不能让远端往卡片里塞任意标签。
+fn is_safe_at_id(open_id: &str) -> bool {
+    !open_id.is_empty()
+        && open_id.len() <= 64
+        && open_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// 纯函数：**这次编辑还要补睡多久**（裁定 4 的节拍判定，r14 订正后的形态）。
+///
+/// `prev` = 上次**预约**的编辑 unix-ms（`0` = 从未编辑），`now` = 当前 unix-ms。
+/// - `None` = 立刻可发（首次，或间隔已满）；
+/// - `Some(d)` = 还要等 `d`。
+///
+/// 为什么抽成纯函数：节拍表按裁定存 unix-ms，来自 `SystemTime`；而 `tokio::time::pause()`
+/// 只推进**虚拟时钟**、`SystemTime` 不动，用 `advance` 断言会空转甚至挂死。所以"该等多久"
+/// 这一档用本函数精确钉死（零时钟依赖），真实小间隔的集成用例只证"它确实生效了"。
+fn edit_backlog(prev: u64, now: u64, min_interval: Duration) -> Option<Duration> {
+    if prev == 0 {
+        return None;
+    }
+    let due = prev.saturating_add(min_interval.as_millis() as u64);
+    (due > now).then(|| Duration::from_millis(due - now))
+}
+
+/// 预约下一次编辑的时刻：`now.max(prev + min)`。
+///
+/// 落表的是**预约值**而不是"实际发出时刻"，并发的多次编辑才会依次排队（间隔稳定），
+/// 而不是全都看见同一个 `prev` 然后一起冲出去。
+fn reserve_edit_slot(prev: u64, now: u64, min_interval: Duration) -> u64 {
+    if prev == 0 {
+        return now;
+    }
+    now.max(prev.saturating_add(min_interval.as_millis() as u64))
+}
+
+/// `ThrottleError` → 宿主可据以决策的 `AgentError`。
+///
+/// 冷却与窗口饱和都是"等就好"⇒ `RateLimited`（`is_rate_limited()` = true）；
+/// 关停是我们要退出 ⇒ `InternalError`，**不得**标成可重试，否则宿主会对着一个正在
+/// 下线的进程反复排投。
+fn throttle_to_agent_error(err: ThrottleError, chat_id: &str) -> AgentError {
+    match err {
+        ThrottleError::Cancelled => internal(format!(
+            "feishu: send to {chat_id} cancelled by shutdown（进程在下线，不是平台限流）"
+        )),
+        other => AgentError::RateLimited {
+            // 本进程的节流建议，不是服务端恢复时刻（CLAUDE.md 的出站分族纪律）。
+            retry_after_secs: Some(other.retry_after().unwrap_or(Duration::ZERO).as_secs()),
+            message: format!("feishu send to {chat_id} throttled: {other}"),
+        },
+    }
+}
+
+/// 一次出站 HTTP 的归因上下文。**只放标签与 id**：响应体绝不进这里（走
+/// `body_preview`），凭据材料按类型就不可达。
+#[derive(Debug, Clone, Copy)]
+struct RejectCtx<'a> {
+    /// 打到哪个端点，做日志归因用（`send` / `edit` / `upload-image` / `upload-file`）。
+    what: &'static str,
+    chat_id: &'a str,
+    /// 这次拒绝**可不可以**去动 per-chat 令牌桶的冷却。
+    ///
+    /// 只有走那个桶的路径（send / 媒体）才可以。`PATCH` 回 429 说的是"这张卡片
+    /// 5 QPS 超了"（C8 的第三个配额域），跟"能不能再往这个会话发新消息"无关；
+    /// 拿它去冷却发送端就把两个互不共享的节流面**焊在一起**了——一次密集的
+    /// 原地编辑会让后续答案集体排队 `RateLimited`（Task 10 变异测试 M1 抓到的正是这个）。
+    arms_send_bucket: bool,
+}
+
+/// 出站统一执行器的单次结果。
+enum Attempt {
+    /// 成功，带响应里的 `data`（可能为 `Value::Null`）。
+    Done(Value),
+    /// token 失效族。调用方据此 `invalidate()` 后**只重取重试一次**（裁定 9）。
+    TokenInvalid,
+    /// 其余四族：已翻成宿主可用的错误，并起冷却 + 落日志，直接返回。
+    Rejected(AgentError),
+}
+
+impl FeishuPlatformAdapter {
+    /// **节流面 1**：取该 chat 的令牌桶，没有就按 `config.throttle` 懒建。
+    ///
+    /// `SendLimiter` 不是 `Clone` ⇒ 存 `Arc`。一 chat 一配额域，对齐 C8"同一用户 /
+    /// 同一群组 5 QPS"。接口级的 1000 次/分是全应用共享的，本地不建模（真撞到走
+    /// `x-ogw-ratelimit-reset` 起冷却）。
+    ///
+    /// `shortcut:` 这张表按 chat 无界增长，每条是一个 `Arc<SendLimiter>`，量级是
+    /// "机器人进过的会话数"。真要收口，升级办法是照 `dedup::SeenEvents` 上窗口 + 容量，
+    /// 不是在这里塞 LRU（设计 §6.2 对去重表同一口径）。
+    async fn send_limiter(&self, chat_id: &str) -> Arc<SendLimiter> {
+        let mut map = self.send_limiters.lock().await;
+        if let Some(existing) = map.get(chat_id) {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(SendLimiter::new(self.config.throttle.clone()));
+        map.insert(chat_id.to_string(), Arc::clone(&created));
+        created
+    }
+
+    /// 剥前缀 + 定 `receive_id_type`：`chat:x` → `("chat_id", "x")`，
+    /// `user:x` → `("open_id", "x")`。不合规格由 `receive_id_type_for` 报
+    /// `InternalError`（它只报长度，不回显 id 值）。
+    fn receive_target(chat_id: &str) -> Result<(&'static str, String)> {
+        let kind = receive_id_type_for(chat_id)?;
+        let id = chat_id.split_once(':').map_or(chat_id, |(_, rest)| rest);
+        Ok((kind, id.to_string()))
+    }
+
+    /// 本次发送的幂等 uuid：`send_uuid(回合标签, seq)`。
+    ///
+    /// 回合标签取**触发本回合的入站 message_id**，拿不到就回落 chat_id。裁定 3 说的
+    /// "同一回合首次发送填 uuid"落在这里：每次 `send` 调用只算**一次**，token 重取的
+    /// 那次重试复用同一个串——于是"我们以为失败、其实已送达"的重试会被服务端挡掉，
+    /// 而同回合的下一条不同消息因 seq 不同不会被误挡。
+    async fn next_send_uuid(&self, chat_id: &str) -> String {
+        let turn_tag = self
+            .reply_msg_id(chat_id)
+            .await
+            .unwrap_or_else(|| chat_id.to_string());
+        let seq = self.send_seq.fetch_add(1, Ordering::Relaxed) % SEND_SEQ_MODULUS;
+        send_uuid(&turn_tag, seq)
+    }
+
+    /// 群聊出站的 @ 前缀（设计 §6.3 群聊形态）。单聊（`user:`）返回空串。
+    ///
+    /// **只在发送时调用一次**，结果存进该 msg_id 的登记项，编辑时逐字复用：PATCH 是
+    /// 整卡替换，edit 不拼前缀会把已发出的 @ 抹掉；而 edit 时重查 `last_inbound_msg`
+    /// 又会在"期间同会话又来了新消息"时 @ 错人。
+    async fn group_at_prefix(&self, chat_id: &str) -> String {
+        if !chat_id.starts_with("chat:") {
+            return String::new();
+        }
+        let open = self
+            .last_inbound_msg
+            .lock()
+            .await
+            .get(chat_id)
+            .and_then(|r| r.sender_open_id.clone());
+        match open {
+            Some(open) if is_safe_at_id(&open) => format!("<at id={open}></at>\n"),
+            // 没登记到发送者（宿主主动推送、事件缺 open_id、或映射填的 "unknown"）：
+            // 正常路径，不 @。
+            Some(_) | None => String::new(),
+        }
+    }
+
+    /// 带 token 发一次请求并把响应**分族**返回（token 重取不在这里做）。
+    ///
+    /// `build` 拿到裸 token、返回装好头的 `RequestBuilder`：重取时必须能**重新构造**
+    /// 一次请求（`RequestBuilder` 是一次性消费的），所以这里收闭包而不是收建好的请求。
+    async fn fire_once<F>(&self, build: &F, ctx: &RejectCtx<'_>) -> Attempt
+    where
+        F: Fn(&str) -> reqwest::RequestBuilder,
+    {
+        let token = match self.tokens.bearer().await {
+            Ok(token) => token,
+            // token 端点自己失败：Task 4 已把它报成 InternalError（带 code + 掩蔽摘要）。
+            Err(err) => return Attempt::Rejected(err),
+        };
+        let response = match build(&token).send().await {
+            Ok(response) => response,
+            Err(e) => {
+                return Attempt::Rejected(internal(format!(
+                    "feishu {} request failed: chat_id={} {}",
+                    ctx.what, ctx.chat_id, e
+                )));
+            }
+        };
+        let status = response.status();
+        // 头必须在 body 被消费之前读：`x-ogw-ratelimit-reset` 决定冷却时长（裁定 9）。
+        let reset = response
+            .headers()
+            .get(RATELIMIT_RESET_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        // 出站响应体里 `data.body.content` 会**回显整张卡片**（可达 30KB），所以用出站
+        // 档而不是 512：截断会让 JSON 解析失败、`data.message_id` 拿不到，而那条消息其实
+        // 已经送达 —— 判成失败会让宿主回落**再发一条**（§2 反目标）。
+        let mut response = response;
+        let raw = read_capped_to(&mut response, OUTBOUND_BODY_READ_CAP).await;
+        let parsed = serde_json::from_str::<Value>(&raw).ok();
+        let code = parsed
+            .as_ref()
+            .and_then(|v| v.get("code"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+
+        if status.is_success() && code == 0 {
+            return Attempt::Done(
+                parsed
+                    .as_ref()
+                    .and_then(|v| v.get("data"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+        }
+
+        let reject = classify_reject(code, status.as_u16(), reset);
+        if reject == Reject::TokenInvalid {
+            return Attempt::TokenInvalid;
+        }
+        Attempt::Rejected(
+            self.reject_to_agent_error(reject, code, status.as_u16(), &raw, ctx)
+                .await,
+        )
+    }
+
+    /// 发一次；`TokenInvalid` 时 `invalidate()` 后**只重取重试一次**（裁定 9）。
+    ///
+    /// 重试复用**同一个 body 字符串**，因此 uuid 不变 —— 服务端那一小时幂等正好挡掉
+    /// "第一次其实已送达"的重复。请求总数可点：最多 2 次 bearer + 2 次业务请求。
+    async fn send_with_token_retry<F>(&self, build: F, ctx: &RejectCtx<'_>) -> Result<Value>
+    where
+        F: Fn(&str) -> reqwest::RequestBuilder,
+    {
+        match self.fire_once(&build, ctx).await {
+            Attempt::Done(data) => Ok(data),
+            Attempt::Rejected(err) => Err(err),
+            Attempt::TokenInvalid => {
+                self.tokens.invalidate();
+                match self.fire_once(&build, ctx).await {
+                    Attempt::Done(data) => Ok(data),
+                    Attempt::Rejected(err) => Err(err),
+                    // 重取后仍被判 token 失效 ⇒ 不是过期，是 token 类型/权限问题
+                    // （设计 §6.4："重取后仍报 → 判为 token 类型/权限问题"）。
+                    Attempt::TokenInvalid => Err(internal(format!(
+                        "feishu {} refused: chat_id={} token still invalid after ONE refetch\
+                         （凭据类型或权限问题，继续重取不会好）",
+                        ctx.what, ctx.chat_id
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// 拒绝族 → `AgentError`，外加冷却与日志。**处置互斥**（设计 §6.4）：
+    ///
+    /// - `RateLimited` → 起冷却（`x-ogw-ratelimit-reset` 优先，没给用配置 cooldown），
+    ///   返回 `RateLimited`；
+    /// - `Unknown` → 按频控上报**但明说是猜**，同样起冷却；
+    /// - `NotWritable` → **非** `RateLimited`（`is_rate_limited()` 必须为 false）：
+    ///   等、重启、原样重发同样无效；
+    /// - `Permanent` → 我们的拼装/凭据 bug ⇒ `InternalError`，**不重取 token**；
+    /// - `TokenInvalid` 走到这里 = 已重取一次仍失败 ⇒ 判 token 类型/权限问题。
+    async fn reject_to_agent_error(
+        &self,
+        reject: Reject,
+        code: i64,
+        http: u16,
+        raw: &str,
+        ctx: &RejectCtx<'_>,
+    ) -> AgentError {
+        // 诊断串只带标签 / id / code / 状态 / 掩蔽摘要；`body_preview` 是唯一入口。
+        let diag = format!(
+            "feishu {} refused: chat_id={} code {code} HTTP {http} body {}",
+            ctx.what,
+            ctx.chat_id,
+            body_preview(raw)
+        );
+        match reject {
+            Reject::RateLimited { retry_after } => {
+                let cooldown = retry_after.unwrap_or(self.config.throttle.cooldown);
+                self.arm_cooldown(ctx, cooldown, false).await;
+                AgentError::RateLimited {
+                    retry_after_secs: Some(cooldown.as_secs()),
+                    message: diag,
+                }
+            }
+            Reject::Unknown => {
+                let cooldown = self.config.throttle.cooldown;
+                self.arm_cooldown(ctx, cooldown, true).await;
+                AgentError::RateLimited {
+                    retry_after_secs: Some(cooldown.as_secs()),
+                    message: format!("{diag}（未识别 code，按频控处理是猜的）"),
+                }
+            }
+            Reject::NotWritable(reason) => {
+                warn!("{diag}; not-writable: {reason}");
+                AgentError::InternalError(format!("{diag}; not-writable: {reason}"))
+            }
+            Reject::Permanent(reason) => {
+                error!("{diag}; our-bug: {reason}");
+                AgentError::InternalError(format!("{diag}; our-bug: {reason}"))
+            }
+            Reject::TokenInvalid => {
+                warn!("{diag}; token-invalid-after-refetch");
+                AgentError::InternalError(format!("{diag}; token still invalid"))
+            }
+        }
+    }
+
+    /// 起冷却，并且**只在起了一条新冷却时** warn 一次。
+    async fn arm_cooldown(&self, ctx: &RejectCtx<'_>, cooldown: Duration, guessed: bool) {
+        if !ctx.arms_send_bucket {
+            // 这条拒绝来自不共享配额域的路径（目前只有 PATCH 编辑）。冷却那个桶会让
+            // 一次密集的卡片刷新顺带禁掉后续答案的发送——正是裁定 4 要避免的串面。
+            return;
+        }
+        let limiter = self.send_limiters.lock().await.get(ctx.chat_id).cloned();
+        let Some(limiter) = limiter else {
+            // 桶还没建（例如还没 reserve 就被拒）：没有本地配额域可冷却。下一次真发送
+            // 再撞 429 时会建桶并起冷却，服务端该告诉我们的时刻我们已经读过了。
+            return;
+        };
+        if !limiter.note_throttled(cooldown) {
+            return;
+        }
+        warn!(
+            "feishu: {}被限频，起本进程冷却 {}s（本地节流建议，不是服务端恢复时刻）{}: chat_id={}",
+            ctx.what,
+            cooldown.as_secs(),
+            if guessed {
+                "（code 未识别，判定是猜的）"
+            } else {
+                ""
+            },
+            ctx.chat_id,
+        );
+    }
+
+    /// 出站卡片的共同路径：节流 → 组请求体（两道字节闸门）→ 发送（token 失效重取一次）。
+    ///
+    /// `mode` 决定必达（`Final`，排队到 `max_wait` 后 `RateLimited`）还是可丢
+    /// （`BestEffort`，拿不到额度立刻 `Ok(None)` 且**零请求**，裁定 3/4）。
+    async fn send_card(
+        &self,
+        chat_id: &str,
+        text: &str,
+        mode: WaitMode,
+    ) -> Result<Option<SendResult>> {
+        let (id_type, receive_id) = Self::receive_target(chat_id)?;
+        let limiter = self.send_limiter(chat_id).await;
+        if let Err(err) = limiter.reserve(mode, &self.shutdown).await {
+            return match mode {
+                WaitMode::Final => Err(throttle_to_agent_error(err, chat_id)),
+                WaitMode::BestEffort => {
+                    debug!("feishu: 可丢出站被节流跳过 chat_id={chat_id}: {err}");
+                    Ok(None)
+                }
+            };
+        }
+
+        let at_prefix = self.group_at_prefix(chat_id).await;
+        let uuid = self.next_send_uuid(chat_id).await;
+        // 请求体**必须**由 outbound_budget 产出（裁定 6 / Step 3.5）：L1 收紧、at 前缀、
+        // L2 终闸回退重切全在那一个函数里，手搓 json! 会让 147/365 变成假精度。
+        let caps = Self::capabilities();
+        let (body, _) = outbound_budget::bounded_card_body(&caps, &at_prefix, text, |content| {
+            outbound_budget::card_request_body_for(&receive_id, content, &uuid)
+        });
+
+        let url = format!(
+            "{}?receive_id_type={id_type}",
+            messages_url(&self.config.domain)
+        );
+        let ctx = RejectCtx {
+            what: "send",
+            chat_id,
+            arms_send_bucket: true,
+        };
+        let data = self
+            .send_with_token_retry(
+                |token| {
+                    self.http
+                        .post(&url)
+                        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
+                        .body(body.clone())
+                },
+                &ctx,
+            )
+            .await?;
+
+        let msg_id = data
+            .get("message_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if msg_id.is_empty() {
+            // `code == 0` 说明消息**已经送达**，只是我们拿不到 id。谎报失败会让
+            // `ChatbotFrontend` 回落再发一条（§2 反目标），所以报成功 + 空 id；
+            // 不登记 ⇒ 后续 edit 命中"未知 id"分支，零请求拒掉。
+            warn!("feishu: 发送成功但响应没有 data.message_id，本条无法原地更新");
+            return Ok(Some(SendResult { msg_id }));
+        }
+        self.msg_kind.lock().await.insert(
+            msg_id.clone(),
+            OutboundMsg::new(OutboundKind::Card, at_prefix),
+        );
+        Ok(Some(SendResult { msg_id }))
+    }
+
+    /// 媒体出站（image / file）的发送体。正文只是一个资源 key（几十字节），
+    /// 撞不到 30000，所以不进字节预算，但**照样走 per-chat 令牌桶**——它和卡片
+    /// 共用同一个"向同一会话发消息"的配额域（C8）。
+    async fn send_content(
+        &self,
+        chat_id: &str,
+        msg_type: &str,
+        content_json: &str,
+    ) -> Result<SendResult> {
+        let (id_type, receive_id) = Self::receive_target(chat_id)?;
+        let limiter = self.send_limiter(chat_id).await;
+        limiter
+            .reserve(WaitMode::Final, &self.shutdown)
+            .await
+            .map_err(|e| throttle_to_agent_error(e, chat_id))?;
+
+        let uuid = self.next_send_uuid(chat_id).await;
+        let body =
+            outbound_budget::media_request_body_for(&receive_id, msg_type, content_json, &uuid);
+        let url = format!(
+            "{}?receive_id_type={id_type}",
+            messages_url(&self.config.domain)
+        );
+        let ctx = RejectCtx {
+            what: "send",
+            chat_id,
+            arms_send_bucket: true,
+        };
+        let data = self
+            .send_with_token_retry(
+                |token| {
+                    self.http
+                        .post(&url)
+                        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
+                        .body(body.clone())
+                },
+                &ctx,
+            )
+            .await?;
+
+        let msg_id = data
+            .get("message_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if msg_id.is_empty() {
+            warn!("feishu: 媒体消息已送达但响应没有 data.message_id");
+            return Ok(SendResult { msg_id });
+        }
+        // 登记成非卡片：飞书没有媒体消息的原地更新接口，edit 会零请求拒掉。
+        self.msg_kind.lock().await.insert(
+            msg_id.clone(),
+            OutboundMsg::new(OutboundKind::Media, String::new()),
+        );
+        Ok(SendResult { msg_id })
+    }
+}
+
 #[async_trait]
 impl PlatformAdapter for FeishuPlatformAdapter {
     fn capabilities() -> PlatformCaps {
@@ -571,15 +1136,201 @@ impl PlatformAdapter for FeishuPlatformAdapter {
         "feishu"
     }
 
-    /// Task 10 的占位：返回错误而不是 `todo!()`/`unimplemented!()`——误调用要看得见
-    /// 错误，不能把宿主进程打崩。
-    async fn send_message(&self, _chat_id: &str, _text: &str) -> Result<SendResult> {
-        Err(internal(OUTBOUND_STUB.to_string()))
+    /// 必达出站：**只发卡片**（裁定 3），走**节流面 1**（per-chat 令牌桶）。
+    async fn send_message(&self, chat_id: &str, text: &str) -> Result<SendResult> {
+        self.send_card(chat_id, text, WaitMode::Final)
+            .await?
+            .ok_or_else(|| internal("feishu: Final 发送不可能返回 None".to_string()))
     }
 
-    /// 同上。必须覆写：trait 的默认实现会把 edit 退化成 send（凭空多一条消息）。
-    async fn edit_message(&self, _chat_id: &str, _msg_id: &str, _text: &str) -> Result<()> {
-        Err(internal(OUTBOUND_STUB.to_string()))
+    /// 可丢出站（进度提示，`HintPolicy::BestEffort`）：预算被占 ⇒ `Ok(None)` 且
+    /// **零请求**，不占额也不排队。
+    async fn send_message_best_effort(
+        &self,
+        chat_id: &str,
+        text: &str,
+    ) -> Result<Option<SendResult>> {
+        self.send_card(chat_id, text, WaitMode::BestEffort).await
+    }
+
+    /// 原地编辑卡片。**绝不回落成 send**（§2 反目标），走**节流面 2**
+    /// （per-message 节拍），**从不碰 per-chat 令牌桶**（裁定 4/5）。
+    async fn edit_message(&self, chat_id: &str, msg_id: &str, text: &str) -> Result<()> {
+        let (at_prefix, prev) = {
+            let registry = self.msg_kind.lock().await;
+            match registry.get(msg_id) {
+                // 未知 id：我们没发过它。不猜形态、不打 PATCH（会撞 230071），
+                // 也**绝不**因此发一条新消息。
+                None => {
+                    return Err(internal(format!(
+                        "feishu: edit refused: chat_id={chat_id} 的 msg_id 不是本适配器发出的\
+                         （未知 id 一律拒绝编辑）"
+                    )));
+                }
+                Some(msg) if msg.kind != OutboundKind::Card => {
+                    return Err(internal(format!(
+                        "feishu: edit refused: chat_id={chat_id} msg_id={msg_id} 编辑已被判死\
+                         （不可写/永久族），本条不再发 PATCH"
+                    )));
+                }
+                Some(msg) => (msg.at_prefix.clone(), msg.last_edit_ms),
+            }
+        };
+
+        // 节流面 2：补差 sleep，等待 select! 上 shutdown。这里**没有任何**
+        // send_limiter / reserve 调用——两条节流面互不共享（裁定 4）。
+        let now = now_ms();
+        let slot = reserve_edit_slot(prev, now, self.config.edit_min_interval);
+        if let Some(backlog) = edit_backlog(prev, now, self.config.edit_min_interval) {
+            if sleep_or_shutdown(backlog, &self.shutdown).await {
+                return Err(internal(
+                    "feishu: edit wait cancelled by shutdown（进程在下线，不是平台限流）"
+                        .to_string(),
+                ));
+            }
+        }
+        self.msg_kind
+            .lock()
+            .await
+            .entry(msg_id.to_string())
+            .and_modify(|m| m.last_edit_ms = slot);
+
+        // 编辑信封（只有 content 一个键）复用同一个 bounded 生产者：C7 说编辑的体积上限
+        // 与发送一致，所以 L1/L2 两道闸门一步都不能省。at 前缀逐字复用上次的值。
+        let caps = Self::capabilities();
+        let (body, _) = outbound_budget::bounded_card_body(&caps, &at_prefix, text, |content| {
+            outbound_budget::card_edit_request_body(content)
+        });
+
+        let url = message_url(&self.config.domain, msg_id);
+        let ctx = RejectCtx {
+            what: "edit",
+            chat_id,
+            arms_send_bucket: false,
+        };
+        let result = self
+            .send_with_token_retry(
+                |token| {
+                    self.http
+                        .patch(&url)
+                        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
+                        .body(body.clone())
+                },
+                &ctx,
+            )
+            .await;
+
+        // 失败处置（裁定 5）：**不回落 send**。非频控族一律把这条判成不可编辑，
+        // 后续 edit 命中上面的分支、零请求直接拒；`ChatbotFrontend` 因此自然不再对
+        // 同一条刷 PATCH。频控是瞬态，不改判（下一次 flush 再试）。
+        if let Err(err) = result {
+            if !err.is_rate_limited() {
+                self.msg_kind
+                    .lock()
+                    .await
+                    .entry(msg_id.to_string())
+                    .and_modify(|m| m.kind = OutboundKind::Unusable);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 上传媒体换资源 key（C12）。图片走 `/im/v1/images`（`image_type` + `image`），
+    /// 文件走 `/im/v1/files`（`file_type=stream` + **`file_name` 必发** + `file`）。
+    async fn upload_file(
+        &self,
+        chat_id: &str,
+        file_path: &str,
+        media_type: &str,
+    ) -> Result<UploadResult> {
+        let is_image = media_type == "image";
+        let (endpoint, key_field) = if is_image {
+            (images_url(&self.config.domain), "image_key")
+        } else {
+            (files_url(&self.config.domain), "file_key")
+        };
+
+        // `Form::file` 在 reqwest 里挂在 `stream` feature 上，本 workspace 没开；
+        // 所以自己读字节再用 `Part::bytes`（顺带让"重取 token 后重建 multipart"成为可能，
+        // Form 是一次性消费的）。
+        let bytes = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| internal(format!("feishu: 读上传文件失败: {e}")))?;
+        let name = std::path::Path::new(file_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let name = crate::media::sanitize_filename(&name);
+        let field = if is_image { "image" } else { "file" };
+
+        let ctx = RejectCtx {
+            what: if is_image {
+                "upload-image"
+            } else {
+                "upload-file"
+            },
+            chat_id,
+            arms_send_bucket: true,
+        };
+        let data = self
+            .send_with_token_retry(
+                |token| {
+                    let mut form = reqwest::multipart::Form::new().part(
+                        field,
+                        reqwest::multipart::Part::bytes(bytes.clone()).file_name(name.clone()),
+                    );
+                    form = if is_image {
+                        form.text("image_type", "message".to_string())
+                    } else {
+                        // C12：`file_name` 是必填字段，缺了平台直接拒。
+                        form.text("file_type", "stream".to_string())
+                            .text("file_name", name.clone())
+                    };
+                    self.http
+                        .post(&endpoint)
+                        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+                        .multipart(form)
+                },
+                &ctx,
+            )
+            .await?;
+
+        let key = data
+            .get(key_field)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if key.is_empty() {
+            return Err(internal(format!(
+                "feishu: 上传成功但响应没有 {key_field}（chat_id={chat_id}）"
+            )));
+        }
+        debug!("feishu: 上传完成 type={media_type} key={key}");
+        // 设计 §6.3：`url` 也放 key —— `send_file` 工具会把 `upload_result.url` 当
+        // `file_url` 传回 `send_media_message`，而那边要的是资源 key 不是可访问地址。
+        Ok(UploadResult {
+            file_id: key.to_string(),
+            url: key.to_string(),
+        })
+    }
+
+    /// 发媒体消息。`file_url` 装的是 [`Self::upload_file`] 返回的 key（同 QQ 的
+    /// `file_info` 口径）；非本 bot 上传的 key 会撞 `230017`（C12）。
+    async fn send_media_message(
+        &self,
+        chat_id: &str,
+        file_url: &str,
+        _file_name: &str,
+        media_type: &str,
+    ) -> Result<SendResult> {
+        let (msg_type, content) = if media_type == "image" {
+            ("image", build_image_content(file_url))
+        } else {
+            ("file", build_file_content(file_url))
+        };
+        self.send_content(chat_id, msg_type, &content).await
     }
 
     async fn recv_event(&self) -> Result<PlatformEvent> {
@@ -587,6 +1338,39 @@ impl PlatformAdapter for FeishuPlatformAdapter {
         rx.recv().await.ok_or_else(|| {
             internal("feishu inbound channel closed（事件泵与 manager 都已退出）".to_string())
         })
+    }
+}
+
+impl FeishuPlatformAdapter {
+    /// **出站预算可见性**（约定见 `robit-chatbot/src/adapter.rs` trait 文档：强制发送
+    /// 预算的适配器必须把它做成 inherent async method，而不是带默认实现的 trait 方法——
+    /// 默认实现会让装饰器漏转发变成"静默报告没有预算"）。
+    ///
+    /// 回答的是宿主的"这个会话现在能推吗、还要等多久"。**只读不建**：没有该 chat 的桶
+    /// 就说明还没发过消息，返回配置面 + 零占用，而不是顺手往表里塞一条。
+    pub async fn outbound_state(&self, chat_id: &str) -> OutboundState {
+        let cfg = &self.config.throttle;
+        let base = OutboundState {
+            cooling_down: false,
+            cooldown_remaining_ms: 0,
+            window_used: 0,
+            window_capacity: cfg.window_sends,
+            window_len_ms: cfg.window_len.as_millis() as u64,
+        };
+        let limiter = match self.send_limiters.lock().await.get(chat_id) {
+            Some(limiter) => Arc::clone(limiter),
+            None => return base,
+        };
+        OutboundState {
+            cooling_down: limiter.is_cooling_down(),
+            cooldown_remaining_ms: limiter
+                .cooldown_remaining()
+                .unwrap_or(Duration::ZERO)
+                .as_millis() as u64,
+            window_used: limiter.window_usage().await,
+            window_capacity: cfg.window_sends,
+            window_len_ms: cfg.window_len.as_millis() as u64,
+        }
     }
 }
 
@@ -675,25 +1459,27 @@ pub(crate) mod tests {
 
     // ------------------------------------------------------------- 适配器入站面
 
-    /// 出站是 Task 10：stub 必须返回 Err，绝不能 panic（`todo!()` 会把误调用变崩溃）。
+    /// 出站已实现后保留这条的**精神**：域名解析不了时必须是 `Err`，不能 panic
+    /// （原来的桩测试钉的是"stub 返回 Err 而不是 `todo!()`"，现在钉真路径）。
     #[tokio::test]
-    async fn outbound_stubs_return_err_not_panic() {
+    async fn send_message_against_unreachable_host_errors_without_panic() {
         let adapter = FeishuPlatformAdapter::for_test(feishu_config("https://example.invalid"));
-        let send = adapter.send_message("chat:oc_chat", "hi").await;
+        let send = tokio::time::timeout(
+            Duration::from_secs(30),
+            adapter.send_message("chat:oc_chat", "hi"),
+        )
+        .await
+        .expect("不得挂死");
+        assert!(send.is_err(), "解析不了域名必须报错: {send:?}");
+        let err = send.unwrap_err();
         assert!(
-            send.is_err(),
-            "Task 10 之前 send_message 不能假装成功: {send:?}"
-        );
-        assert!(
-            send.unwrap_err().to_string().contains("Task 10"),
-            "错误文案要指明未实现的落点"
+            !err.is_rate_limited(),
+            "网络失败不该报成可重试的限流: {err}"
         );
 
-        let edit = adapter
-            .edit_message("chat:oc_chat", "om_x", "hi")
-            .await
-            .unwrap_err();
-        assert!(edit.to_string().contains("Task 10"), "{edit}");
+        // 未知 msg_id 的编辑同样是 Err，且不得因为"编辑失败"就发出一条新消息。
+        let edit = adapter.edit_message("chat:oc_chat", "om_never", "hi").await;
+        assert!(edit.is_err());
     }
 
     /// 平台标识与 caps（裁定 5；caps 取值留给 Task 11）。
@@ -1351,5 +2137,1080 @@ pub(crate) mod tests {
                 "main.rs 里出现了 {forbidden}，会把 app_secret 打进日志"
             );
         }
+    }
+
+    // ===================================================== Task 10: 出站 send / edit
+
+    /// 把 `feishu_config` 调成"只留节拍、别把用例拖慢"的出站预算：
+    /// `min_interval = 0` + 大窗口 ⇒ `reserve` 一律立刻通过，节流相关的断言
+    /// 交给专门的用例（它们自带小间隔配置）。
+    fn unthrottled_config(domain: &str) -> FeishuConfig {
+        FeishuConfig {
+            throttle: ThrottleConfig {
+                enabled: true,
+                min_interval: Duration::ZERO,
+                window_sends: 1_000,
+                window_len: Duration::from_secs(3_600),
+                cooldown: Duration::from_secs(15),
+                max_wait: Duration::from_millis(50),
+            },
+            ..feishu_config(domain)
+        }
+    }
+
+    /// 出站发送用的适配器：`domain` 指向假飞书，媒体目录指向临时目录。
+    fn outbound_adapter(server: &MockServer) -> Arc<FeishuPlatformAdapter> {
+        FeishuPlatformAdapter::for_test_media(
+            unthrottled_config(&server.uri()),
+            std::env::temp_dir().join("robit-feishu-t10-unused"),
+            1 << 20,
+        )
+    }
+
+    /// 假飞书回一条成功的新消息 id。
+    async fn mock_send_ok(server: &MockServer, msg_id: &str) {
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 0, "msg": "success", "data": { "message_id": msg_id }
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// 抓出站 HTTP 请求（token 端点那条不算）。
+    async fn outbound_requests(
+        server: &MockServer,
+        path_part: &str,
+    ) -> Vec<(String, String, String)> {
+        server
+            .received_requests()
+            .await
+            .expect("有请求记录")
+            .iter()
+            .filter(|r| !r.url.path().contains("tenant_access_token"))
+            .filter(|r| r.url.path().contains(path_part))
+            .map(|r| {
+                (
+                    r.method.to_string(),
+                    r.url.to_string(),
+                    String::from_utf8_lossy(&r.body).into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// 登记一条入站触发消息，让出站路径拿得到"这条 chat 的最近触发者"。
+    async fn record_trigger(
+        adapter: &FeishuPlatformAdapter,
+        chat_id: &str,
+        msg_id: &str,
+        open: &str,
+    ) {
+        adapter.last_inbound_msg.lock().await.insert(
+            chat_id.to_string(),
+            InboundRef::new(Some(msg_id), Some(open)),
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_creates_card_and_returns_msg_id() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_card_1").await;
+        let adapter = outbound_adapter(&server);
+
+        let res = adapter
+            .send_message("chat:oc_chat", "你好 **世界**")
+            .await
+            .expect("发送应成功");
+        assert_eq!(
+            res.msg_id, "om_card_1",
+            "返回体 data.message_id 要进 SendResult"
+        );
+
+        let reqs = outbound_requests(&server, "/im/v1/messages").await;
+        assert_eq!(reqs.len(), 1);
+        let (method, url, body) = &reqs[0];
+        assert_eq!(method, "POST");
+        assert!(
+            url.contains("receive_id_type=chat_id"),
+            "群聊寻址必须 chat_id: {url}"
+        );
+        assert!(url.contains("/open-apis/im/v1/messages"), "{url}");
+        let parsed: Value = serde_json::from_str(body).expect("请求体是 JSON");
+        assert_eq!(
+            parsed["msg_type"], "interactive",
+            "出站只有卡片一种形态（裁定 3）"
+        );
+        assert_eq!(parsed["receive_id"], "oc_chat", "前缀必须剥掉: {parsed}");
+        // msg_kind 登记表：这条 id 是卡片，edit_message 据此才肯 PATCH。
+        assert_eq!(
+            adapter
+                .msg_kind
+                .lock()
+                .await
+                .get("om_card_1")
+                .map(|m| m.kind),
+            Some(OutboundKind::Card),
+            "发送成功必须登记 msg_id 的形态"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_sets_idempotency_uuid_on_first_send() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_uuid").await;
+        let adapter = outbound_adapter(&server);
+        record_trigger(&adapter, "chat:oc_chat", "om_trigger_1", "ou_sender").await;
+
+        adapter
+            .send_message("chat:oc_chat", "第一句话")
+            .await
+            .expect("发送应成功");
+
+        let body: Value =
+            serde_json::from_str(&outbound_requests(&server, "/im/v1/messages").await[0].2)
+                .unwrap();
+        let uuid = body["uuid"].as_str().unwrap_or_default();
+        // 断言的比较对象：uuid 的**回合分量**（`send_uuid` 里 tag 哈希那一段）必须
+        // 等于"本回合触发消息的 id"哈希出来的值——即 uuid 是按回合定位的，不是随机串。
+        let probe = send_uuid("om_trigger_1", 99_999);
+        let expected_prefix = probe.rsplit_once('-').expect("fixture uuid").0;
+        let actual_prefix = uuid.rsplit_once('-').unwrap_or(("", "")).0;
+        assert_eq!(
+            actual_prefix, expected_prefix,
+            "uuid 的回合分量必须由触发消息 id 推出: got {uuid}, want {expected_prefix}-N"
+        );
+        assert!(uuid.starts_with("robit-fs-"), "{uuid}");
+        assert!(
+            uuid.len() <= 50,
+            "飞书 uuid 上限 50 字符，实测 {}",
+            uuid.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_uses_patch_and_card_body() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_edit").await;
+        Mock::given(method("PATCH"))
+            .and(path("/open-apis/im/v1/messages/om_edit"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"code": 0, "msg": "success"})),
+            )
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+
+        adapter.send_message("chat:oc_chat", "初稿").await.unwrap();
+        adapter
+            .edit_message("chat:oc_chat", "om_edit", "改后的**全文**")
+            .await
+            .expect("编辑应成功");
+
+        let patches = outbound_requests(&server, "/messages/om_edit").await;
+        assert_eq!(patches.len(), 1, "编辑必须走 PATCH 且只发一次");
+        assert_eq!(patches[0].0, "PATCH", "卡片编辑是 PATCH，不是 PUT");
+        let parsed: Value = serde_json::from_str(&patches[0].2).unwrap();
+        let keys: Vec<&str> = parsed
+            .as_object()
+            .expect("对象")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["content"], "PATCH 体只含 content，实测 {keys:?}");
+        let card: Value = serde_json::from_str(parsed["content"].as_str().unwrap()).unwrap();
+        assert_eq!(card["config"]["update_multi"], true, "C7 硬要求");
+        assert_eq!(
+            card["body"]["elements"][0]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .trim(),
+            "改后的**全文**",
+            "编辑必须是整卡替换成新的全文（不是追加）"
+        );
+    }
+
+    /// §2 反目标 + 裁定 5 的核心：edit 失败**绝不**回落成 send。
+    /// 断言的比较对象是"打到 messages 端点的 POST 次数"——回落 send 就是这里多一条。
+    #[tokio::test]
+    async fn edit_never_falls_back_to_send() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_nofb").await;
+        Mock::given(method("PATCH"))
+            .and(path("/open-apis/im/v1/messages/om_nofb"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .set_body_json(json!({"code": 99991400, "msg": "frequency limit"})),
+            )
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+
+        adapter.send_message("chat:oc_chat", "初稿").await.unwrap();
+        let err = adapter
+            .edit_message("chat:oc_chat", "om_nofb", "第二稿")
+            .await
+            .expect_err("PATCH 被拒必须报错");
+
+        let posts = outbound_requests(&server, "/im/v1/messages")
+            .await
+            .into_iter()
+            .filter(|(_, _, _)| true)
+            .filter(|r| r.0 == "POST")
+            .count();
+        assert_eq!(
+            posts, 1,
+            "除首条外不得再 POST 新消息（回落 send 会让一个快工具回合炸出十几条）；err={err}"
+        );
+        assert!(
+            err.is_rate_limited(),
+            "频控族应当仍可重试（不判死这条消息），got {err}"
+        );
+        // 频控是瞬态：不得把这条标成"编辑不可用"，否则下一次 flush 也救不回来。
+        assert_eq!(
+            adapter.msg_kind.lock().await.get("om_nofb").map(|m| m.kind),
+            Some(OutboundKind::Card),
+            "RateLimited 不得改判形态"
+        );
+    }
+
+    /// 裁定 2/5：未知 msg_id 与媒体消息都拒绝编辑，且**零请求**（不浪费配额也不误发）。
+    #[tokio::test]
+    async fn edit_refuses_unknown_msg_id_without_any_http() {
+        let server = fake_feishu().await;
+        Mock::given(method("PATCH"))
+            .and(path("/open-apis/im/v1/messages/om_never_sent"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"code": 0})))
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+
+        let err = adapter
+            .edit_message("chat:oc_chat", "om_never_sent", "文本")
+            .await
+            .expect_err("没发过的 id 不许编辑");
+        assert!(!err.is_rate_limited(), "{err}");
+        let hits = outbound_requests(&server, "/messages/om_never_sent").await;
+        assert!(hits.is_empty(), "拒绝编辑必须是零请求，实发 {hits:?}");
+    }
+
+    // ------------------------------------------------ 两个节流面（裁定 4 的核心）
+
+    /// 把配置调成"节流面 1 一占满就立刻拒绝、节流面 2 用真实小间隔"的形态。
+    ///
+    /// `window_sends = 1` ⇒ 第一条出站占掉唯一额度，之后的 `BestEffort` 立刻被拒。
+    /// `edit_min_interval` 取 40ms：够大到让"第二次编辑更早完成"这种回归变红，又不至于
+    /// 拖慢套件。**r14 订正**：`now_ms()`/`SendLimiter` 都走 `SystemTime`，`start_paused`
+    /// 只推进 tokio 的虚拟时钟，所以这里**不用** pause/advance——精确数值由纯函数用例
+    /// `edit_beat_math_is_exact` 钉，真实时间只证"节拍确实生效了"。
+    fn tight_budget_config(domain: &str) -> FeishuConfig {
+        FeishuConfig {
+            app_id: "cli_test".into(),
+            app_secret: "secret_test".into(),
+            domain: domain.into(),
+            throttle: ThrottleConfig {
+                enabled: true,
+                min_interval: Duration::ZERO,
+                window_sends: 1,
+                window_len: Duration::from_secs(600),
+                cooldown: Duration::from_secs(15),
+                max_wait: Duration::from_millis(60),
+            },
+            edit_min_interval: Duration::from_millis(40),
+        }
+    }
+
+    fn tight_adapter(server: &MockServer) -> Arc<FeishuPlatformAdapter> {
+        FeishuPlatformAdapter::for_test_media(
+            tight_budget_config(&server.uri()),
+            std::env::temp_dir().join("robit-feishu-t10b-unused"),
+            1 << 20,
+        )
+    }
+
+    /// **这条是"两个节流面互不干扰"的正面证据**。三处独立断言：
+    /// 1. 连发 3 次 edit 前后 `outbound_state(A).window_used` **都还是 1**（只算那条
+    ///    send）⇒ edit 从不占 per-chat 令牌桶；
+    /// 2. 3 次 PATCH 全部落地 ⇒ edit 也没被那个已满的桶挡住；
+    /// 3. 同一时刻另一个 chat 的 `BestEffort` send 照样成功 ⇒ 桶按 chat 分域。
+    #[tokio::test]
+    async fn send_uses_per_chat_budget_and_edit_uses_per_message_beat() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_beat").await;
+        Mock::given(method("PATCH"))
+            .and(path("/open-apis/im/v1/messages/om_beat"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"code": 0})))
+            .mount(&server)
+            .await;
+        let adapter = tight_adapter(&server);
+
+        adapter
+            .send_message("chat:ocA", "第一条")
+            .await
+            .expect("首条必达");
+        let before = adapter.outbound_state("chat:ocA").await;
+        assert_eq!(before.window_used, 1, "send 应当占一格");
+        assert_eq!(before.window_capacity, 1);
+
+        let started = std::time::Instant::now();
+        for i in 0..3 {
+            adapter
+                .edit_message("chat:ocA", "om_beat", &format!("第{i}次编辑"))
+                .await
+                .unwrap_or_else(|e| panic!("第 {i} 次编辑不该被满窗口挡住: {e}"));
+        }
+        let elapsed = started.elapsed();
+
+        let after = adapter.outbound_state("chat:ocA").await;
+        assert_eq!(
+            after.window_used, 1,
+            "edit 绝不占用 chat 令牌桶：三次编辑后窗口占用必须仍是 send 那一格"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(70),
+            "edit_min_interval=40ms，三次串行编辑至少要跨 2 个间隔，实测 {elapsed:?}"
+        );
+        let patches = outbound_requests(&server, "/messages/om_beat").await;
+        assert_eq!(patches.len(), 3, "三次 PATCH 都要真的发出去");
+
+        // 另一个 chat 的桶独立新建，不受 ocA 满窗口影响。
+        let other = adapter
+            .send_message_best_effort("chat:ocB", "别的会话")
+            .await
+            .expect("另一个 chat 不该被 ocA 的窗口挡住")
+            .expect("新桶有额度，应当发出去");
+        assert_eq!(other.msg_id, "om_beat");
+        assert_eq!(adapter.outbound_state("chat:ocB").await.window_used, 1);
+    }
+
+    /// 节拍判定的纯函数面：250ms 缺省值在这里精确钉死（零时钟依赖）。
+    /// 断言的比较对象是 `edit_backlog` / `reserve_edit_slot` 的返回值。
+    #[test]
+    fn edit_beat_math_is_exact() {
+        let min = Duration::from_millis(250);
+        // 从未编辑过 ⇒ 不排队（否则首条编辑要白等 250ms）。
+        assert_eq!(edit_backlog(0, 1_000_000, min), None, "首次编辑不得排队");
+        // 刚编辑过 ⇒ 等满一个间隔。
+        assert_eq!(
+            edit_backlog(1_000_000, 1_000_000, min),
+            Some(Duration::from_millis(250))
+        );
+        // 间隔已过 ⇒ 不等待。
+        assert_eq!(edit_backlog(1_000_000, 1_000_300, min), None);
+        // 差一点到点 ⇒ 只补差，不是重新等满 250ms。
+        assert_eq!(
+            edit_backlog(1_000_000, 1_000_200, min),
+            Some(Duration::from_millis(50))
+        );
+
+        // 预约值决定串行排队：第二次必须排在第一次 +250ms 之后，
+        // 否则连续编辑会挤在同一时刻冲出去（节拍形同不存在）。
+        assert_eq!(reserve_edit_slot(0, 1_000_000, min), 1_000_000);
+        assert_eq!(reserve_edit_slot(1_000_000, 1_000_000, min), 1_000_250);
+        assert_eq!(reserve_edit_slot(1_000_250, 1_000_000, min), 1_000_500);
+        // 落后很多时不补历史债，从 now 起算。
+        assert_eq!(reserve_edit_slot(1_000_000, 1_010_000, min), 1_010_000);
+    }
+
+    #[tokio::test]
+    async fn best_effort_returns_none_when_budget_saturated() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_be").await;
+        let adapter = tight_adapter(&server);
+
+        adapter
+            .send_message("chat:oc_be", "必达那条")
+            .await
+            .expect("第一条占额度");
+        let before = outbound_requests(&server, "/im/v1/messages").await;
+
+        let got = adapter
+            .send_message_best_effort("chat:oc_be", "进度提示")
+            .await
+            .expect("预算被占不是错误");
+        assert!(
+            got.is_none(),
+            "BestEffort 额度占满时必须返回 None，got {got:?}"
+        );
+
+        let after = outbound_requests(&server, "/im/v1/messages").await;
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "返回 None 的那条必须**零请求**（既不排队也不打网络）"
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limited_response_sets_cooldown_from_reset_header() {
+        let server = fake_feishu().await;
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .set_body_json(
+                        json!({"code": 99991400, "msg": "request trigger frequency limit"}),
+                    )
+                    .insert_header("x-ogw-ratelimit-reset", "7"),
+            )
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+
+        let err = adapter
+            .send_message("chat:oc_rl", "撞限流")
+            .await
+            .expect_err("429 必须报错");
+        assert!(err.is_rate_limited(), "频控族要报成可重试, got {err}");
+
+        let state = adapter.outbound_state("chat:oc_rl").await;
+        assert!(state.cooling_down, "读到 reset 头就必须起冷却");
+        assert!(
+            state.cooldown_remaining_ms > 0 && state.cooldown_remaining_ms <= 7_000,
+            "冷却时长取自 x-ogw-ratelimit-reset=7s，实测 {}ms",
+            state.cooldown_remaining_ms
+        );
+
+        // 冷却期内再发：必须被**本地桶**拒掉且不再打网络（这是冷却真的生效的证据）。
+        let posts_before = outbound_requests(&server, "/im/v1/messages").await.len();
+        let second = adapter
+            .send_message_best_effort("chat:oc_rl", "冷却期内这条")
+            .await
+            .expect("BestEffort 被冷却挡住不是错误");
+        assert!(second.is_none(), "冷却中应当直接跳过");
+        assert_eq!(
+            outbound_requests(&server, "/im/v1/messages").await.len(),
+            posts_before,
+            "冷却期内不得再打 messages 端点"
+        );
+    }
+
+    #[tokio::test]
+    async fn not_writable_error_is_not_rate_limited() {
+        let server = fake_feishu().await;
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "code": 230002,
+                "msg": "Bot should be in the chat"
+            })))
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+
+        let err = adapter
+            .send_message("chat:oc_nowrite", "机器人不在群里")
+            .await
+            .expect_err("230002 必须报错");
+        // 裁定 5 的硬点：不可写族**不是**限流，宿主不能拿"等一会儿再试"处置它。
+        assert!(!err.is_rate_limited(), "230002 绝不能报成可重试: {err}");
+        assert!(matches!(err, AgentError::InternalError(_)), "got {err:?}");
+        let text = err.to_string();
+        assert!(text.contains("230002"), "诊断要带平台 code: {text}");
+        assert!(text.contains("chat:oc_nowrite"), "诊断要带 chat_id: {text}");
+        assert!(text.contains("not-writable"), "要点明是哪一族: {text}");
+        assert!(
+            !text.contains("t_canary_token_value"),
+            "不得回显 token: {text}"
+        );
+        assert!(!text.contains("secret_test"), "不得回显 app_secret: {text}");
+    }
+
+    // -------------------------------------------------------- Step 3.5 / 3.6 断言
+
+    /// Step 3.5 的硬要求：**实际收到的 HTTP body 必须逐字节等于 `card_request_body_for`'s
+    /// 输出**。有人改回 `.json(&Value)` 或手搓 `json!` 时这条立刻红——那时 147/365 的
+    /// 实测就变成"描述一条没人发送的请求体"。比较对象是线上收到的原始字节。
+    #[tokio::test]
+    async fn send_wire_body_is_exactly_what_outbound_budget_produced() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_wire").await;
+        let adapter = outbound_adapter(&server);
+        // 带引号/反斜杠/换行：转义密集才能暴露"重新序列化"造成的字节差。
+        let text = "看这个 `\"quoted\"` 与 \\ 反斜杠\n以及第二行";
+
+        adapter
+            .send_message("chat:oc_wire", text)
+            .await
+            .expect("发送应成功");
+
+        let (method, url, received) = &outbound_requests(&server, "/im/v1/messages").await[0];
+        assert_eq!(method, "POST");
+        // 线上 body 自己解析出 content 与 uuid，再用**同一个生产函数**重算一遍。
+        let parsed: Value = serde_json::from_str(received).expect("线上 body 是合法 JSON");
+        let rebuilt = crate::outbound_budget::card_request_body_for(
+            parsed["receive_id"].as_str().unwrap(),
+            parsed["content"].as_str().unwrap(),
+            parsed["uuid"].as_str().unwrap(),
+        );
+        assert_eq!(
+            received.as_str(),
+            rebuilt,
+            "实际收到的请求体必须与 outbound_budget 的输出逐字节相同"
+        );
+        assert!(url.contains("receive_id_type=chat_id"), "{url}");
+    }
+
+    /// Step 3.6：`body_over_limit` 为真时的回退重切要**真做**。Task 6 实测 14000 个
+    /// 引号能过 L1=28101 却让请求体到 56244B，这里正是那条路径。
+    #[tokio::test]
+    async fn escape_dense_answer_is_recut_below_the_wire_limit() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_recut").await;
+        let adapter = outbound_adapter(&server);
+        let text = "\"".repeat(14_000);
+
+        adapter
+            .send_message("chat:oc_recut", &text)
+            .await
+            .expect("发送应成功");
+
+        let received = &outbound_requests(&server, "/im/v1/messages").await[0].2;
+        let parsed: Value = serde_json::from_str(received).unwrap();
+        let content = parsed["content"].as_str().unwrap();
+        assert!(
+            !crate::outbound_budget::body_over_limit(received),
+            "回退重切必须把请求体压进 30000B，实测 {}B",
+            received.len()
+        );
+        assert!(
+            received.len() > 20_000,
+            "夹具得真的贴近上限，否则这条在测\"随便砍砍就过了\": {}",
+            received.len()
+        );
+        assert!(
+            content.chars().count() > 1_000,
+            "回退把正文砍到没意义了: content={}B",
+            content.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_answer_is_byte_bounded_before_send() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_big").await;
+        let adapter = outbound_adapter(&server);
+        let text = "中".repeat(20_000); // 60_000 字节，远超卡片预算
+
+        adapter
+            .send_message("chat:oc_big", &text)
+            .await
+            .expect("超长正文也要发出去，不能报错");
+
+        let received = &outbound_requests(&server, "/im/v1/messages").await[0].2;
+        let parsed: Value = serde_json::from_str(received).unwrap();
+        let content = parsed["content"].as_str().unwrap();
+        assert!(
+            content.len() < crate::protocol::CARD_BODY_BYTE_LIMIT,
+            "content 字段必须被压到 30000 字节以内，实测 {}B",
+            content.len()
+        );
+        assert!(
+            received.len() <= crate::protocol::CARD_BODY_BYTE_LIMIT,
+            "整个请求体 {}B",
+            received.len()
+        );
+        assert!(
+            content.contains("已截断"),
+            "收紧必须留下可见标记，不能静默吞掉用户的长回复"
+        );
+    }
+
+    // ---------------------------------------------------------------- 群聊 @ 形态
+
+    #[tokio::test]
+    async fn group_send_prefixes_at_mention() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_at").await;
+        let adapter = outbound_adapter(&server);
+        record_trigger(&adapter, "chat:oc_chat", "om_trigger_1", "ou_sender").await;
+
+        adapter
+            .send_message("chat:oc_chat", "答案在这里")
+            .await
+            .expect("发送应成功");
+
+        let received = &outbound_requests(&server, "/im/v1/messages").await[0].2;
+        let parsed: Value = serde_json::from_str(received).unwrap();
+        let card: Value = serde_json::from_str(parsed["content"].as_str().unwrap()).unwrap();
+        let body = card["body"]["elements"][0]["content"].as_str().unwrap();
+        assert!(
+            body.starts_with("<at id=ou_sender></at>"),
+            "群聊出站必须 @ 回发送者，实测正文开头: {body:?}"
+        );
+        assert!(body.contains("答案在这里"), "正文不能被前缀挤掉: {body}");
+    }
+
+    /// 单聊不加前缀（裁定 8）。断言的比较对象是卡片正文本身。
+    #[tokio::test]
+    async fn private_send_does_not_prefix_at_mention() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_p2p").await;
+        let adapter = outbound_adapter(&server);
+        record_trigger(&adapter, "user:ou_sender", "om_trigger_1", "ou_sender").await;
+
+        adapter
+            .send_message("user:ou_sender", "单聊回复")
+            .await
+            .expect("发送应成功");
+
+        let received = &outbound_requests(&server, "/im/v1/messages").await[0].2;
+        let parsed: Value = serde_json::from_str(received).unwrap();
+        assert_eq!(parsed["msg_type"], "interactive");
+        assert!(
+            !parsed["content"].as_str().unwrap().contains("<at "),
+            "单聊不该出现 @ 标签: {}",
+            parsed["content"]
+        );
+        let card: Value = serde_json::from_str(parsed["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            card["body"]["elements"][0]["content"]
+                .as_str()
+                .unwrap()
+                .trim(),
+            "单聊回复"
+        );
+    }
+
+    /// 评审补的边界：PATCH 是**整卡替换**，编辑时若不带同一个前缀，第一次刷新就会把
+    /// 已发出的 @ 抹掉。这里同时钉"前缀从登记表复用、不是重查 last_inbound_msg"。
+    #[tokio::test]
+    async fn edit_preserves_the_at_prefix() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_atedit").await;
+        Mock::given(method("PATCH"))
+            .and(path("/open-apis/im/v1/messages/om_atedit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"code": 0})))
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+        record_trigger(&adapter, "chat:oc_chat", "om_trigger_1", "ou_sender").await;
+
+        adapter
+            .send_message("chat:oc_chat", "初稿")
+            .await
+            .expect("发送应成功");
+        // 期间同会话又来了别人的消息：edit 若去重查表就会 @ 错人。
+        record_trigger(&adapter, "chat:oc_chat", "om_later", "ou_someone_else").await;
+
+        adapter
+            .edit_message("chat:oc_chat", "om_atedit", "改后的稿子")
+            .await
+            .expect("编辑应成功");
+
+        let patch = &outbound_requests(&server, "/messages/om_atedit").await[0].2;
+        let parsed: Value = serde_json::from_str(patch).unwrap();
+        let card: Value = serde_json::from_str(parsed["content"].as_str().unwrap()).unwrap();
+        let body = card["body"]["elements"][0]["content"].as_str().unwrap();
+        assert!(
+            body.starts_with("<at id=ou_sender></at>"),
+            "编辑必须复用发送时的 @ 前缀（整卡替换会抹掉它）: {body:?}"
+        );
+        assert!(
+            !body.contains("ou_someone_else"),
+            "edit 不得重查 last_inbound_msg，否则会 @ 到后来的人: {body:?}"
+        );
+    }
+
+    // ------------------------------------------------------------------ token 语义
+
+    /// token 端点按请求轮换 t-1/t-2 的假飞书。
+    async fn rotating_token_server() -> (MockServer, Arc<std::sync::atomic::AtomicUsize>) {
+        let server = MockServer::start().await;
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        Mock::given(method("POST"))
+            .and(path("/open-apis/auth/v3/tenant_access_token/internal"))
+            .respond_with(move |_: &wiremock::Request| {
+                let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "code": 0, "msg": "ok",
+                    "tenant_access_token": format!("t-{n}"), "expire": 7200,
+                }))
+            })
+            .mount(&server)
+            .await;
+        (server, hits)
+    }
+
+    /// 过期 token：invalidate → 重取 → 重试一次即成功。请求总数可点数：
+    /// token 端点 2 次 + messages 端点 2 次 = **4 次**。
+    ///
+    /// **brief Step 1 写的"总请求数 = 3"算漏了一次**：第一次被拒与第二次成功是两条
+    /// 独立请求（1 bearer + 1 messages 被拒 + 1 bearer + 1 messages 成功）。这里按
+    /// 真实可点数的 4 断言，并在报告里标注该订正。
+    #[tokio::test]
+    async fn token_expiry_code_refetches_once() {
+        let (server, token_hits) = rotating_token_server().await;
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&sends);
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(move |_: &wiremock::Request| {
+                let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    ResponseTemplate::new(400)
+                        .set_body_json(json!({"code": 99991663, "msg": "invalid access token"}))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "code": 0, "msg": "success", "data": {"message_id": "om_retry_ok"}
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+
+        let res = adapter
+            .send_message("chat:oc_tk", "过期 token 这条")
+            .await
+            .expect("重取一次之后应当成功");
+        assert_eq!(res.msg_id, "om_retry_ok");
+        assert_eq!(
+            token_hits.load(Ordering::SeqCst),
+            2,
+            "TokenInvalid 只能触发**一次**重取（3 次说明变成了重取循环）"
+        );
+        let posts = outbound_requests(&server, "/im/v1/messages").await;
+        assert_eq!(posts.len(), 2, "第一次被拒 + 重试一次成功");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            4,
+            "总请求数 = 2 次 bearer + 2 次 messages"
+        );
+        // 幂等红利：重试必须复用同一个 uuid，否则服务端挡不住"其实已送达"的重复。
+        let uuids: Vec<String> = posts
+            .iter()
+            .map(|(_, _, b)| {
+                serde_json::from_str::<Value>(b).unwrap()["uuid"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            uuids[0], uuids[1],
+            "token 重取那次重试要复用同一个 uuid: {uuids:?}"
+        );
+    }
+
+    /// 99991661 = "我们没带 token"，属我们的拼装 bug ⇒ `InternalError` 且**不重取**。
+    /// 断言的比较对象是 token 端点命中次数（重取了就会是 2）。
+    #[tokio::test]
+    async fn need_a_token_code_is_our_bug_not_retry() {
+        let (server, token_hits) = rotating_token_server().await;
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "code": 99991661, "msg": "Need a token"
+            })))
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+
+        let err = adapter
+            .send_message("chat:oc_bug", "没带 token")
+            .await
+            .expect_err("我们的 bug 必须报错");
+        assert!(matches!(err, AgentError::InternalError(_)), "got {err:?}");
+        assert!(!err.is_rate_limited(), "99991661 不是限流: {err}");
+        assert_eq!(
+            token_hits.load(Ordering::SeqCst),
+            1,
+            "重取 token 修不了\"没带 token\"，不得重取"
+        );
+        assert_eq!(outbound_requests(&server, "/im/v1/messages").await.len(), 1);
+        assert!(err.to_string().contains("99991661"), "{err}");
+    }
+
+    // ---------------------------------------------------------------------- 媒体
+
+    /// 图片走 `/im/v1/images`（字段 `image_type` + `image`），文件走 `/im/v1/files`
+    /// （字段 `file_type=stream` + **`file_name` 必发** + `file`），返回 key 进
+    /// `UploadResult.file_id`。断言的比较对象是 multipart 原始字节里的字段名。
+    #[tokio::test]
+    async fn upload_image_multipart_and_file_name_required() {
+        let server = fake_feishu().await;
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/images"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 0, "msg": "success", "data": {"image_key": "img_v2_uploaded"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 0, "msg": "success", "data": {"file_key": "file_v2_uploaded"}
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new("upload");
+        let png = dir.path().join("pic.png");
+        std::fs::write(&png, b"\x89PNG fake bytes").expect("写测试图片");
+        let doc = dir.path().join("说明 v2.txt");
+        std::fs::write(&doc, b"payload").expect("写测试文件");
+
+        let adapter = outbound_adapter(&server);
+        let img = adapter
+            .upload_file("chat:oc_chat", png.to_str().unwrap(), "image")
+            .await
+            .expect("图片上传应成功");
+        assert_eq!(img.file_id, "img_v2_uploaded", "file_id 必须是 image_key");
+        assert_eq!(
+            img.url, "img_v2_uploaded",
+            "url 同值（send_file 工具会把它当 file_url 传回 send_media_message）"
+        );
+
+        let file = adapter
+            .upload_file("chat:oc_chat", doc.to_str().unwrap(), "file")
+            .await
+            .expect("文件上传应成功");
+        assert_eq!(file.file_id, "file_v2_uploaded", "file_id 必须是 file_key");
+
+        let images = outbound_requests(&server, "/im/v1/images").await;
+        assert_eq!(images.len(), 1);
+        let body = &images[0].2;
+        assert!(body.contains("image_type"), "缺 image_type: {body}");
+        assert!(body.contains("message"), "image_type 取值 message: {body}");
+        assert!(
+            body.contains(r#"name="image""#),
+            "文件部分字段名要是 image: {body}"
+        );
+        assert!(body.contains("PNG fake bytes"), "文件内容要真的带上");
+
+        let files = outbound_requests(&server, "/im/v1/files").await;
+        assert_eq!(files.len(), 1);
+        let body = &files[0].2;
+        assert!(body.contains("file_type"), "{body}");
+        assert!(body.contains("stream"), "file_type 用 stream: {body}");
+        // C12：file_name 必填。缺了平台直接拒，所以这是硬断言。
+        assert!(
+            body.contains(r#"name="file_name""#),
+            "file_name 是 C12 必填字段，必须发出去: {body}"
+        );
+        assert!(body.contains("说明 v2.txt"), "文件名要带上: {body}");
+        assert!(
+            body.contains(r#"name="file""#),
+            "文件部分字段名要是 file: {body}"
+        );
+
+        // 秘密卫生：multipart 里不得出现 app_secret。
+        assert!(!body.contains("secret_test"), "上传体不得带密钥: {body}");
+    }
+
+    #[tokio::test]
+    async fn send_media_message_uses_image_or_file_content() {
+        let server = fake_feishu().await;
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 0, "msg": "success", "data": {"message_id": "om_media"}
+            })))
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+
+        let img = adapter
+            .send_media_message("chat:oc_media", "img_v2_key", "pic.png", "image")
+            .await
+            .expect("图片消息应发出");
+        assert_eq!(img.msg_id, "om_media");
+
+        let file = adapter
+            .send_media_message("chat:oc_media", "file_v2_key", "doc.pdf", "file")
+            .await
+            .expect("文件消息应发出");
+        assert_eq!(file.msg_id, "om_media");
+
+        let sends = outbound_requests(&server, "/im/v1/messages").await;
+        assert_eq!(sends.len(), 2);
+        let first: Value = serde_json::from_str(&sends[0].2).unwrap();
+        assert_eq!(first["msg_type"], "image", "图片消息的 msg_type");
+        assert_eq!(first["content"], r#"{"image_key":"img_v2_key"}"#, "{first}");
+        assert_eq!(first["receive_id"], "oc_media");
+        let second: Value = serde_json::from_str(&sends[1].2).unwrap();
+        assert_eq!(second["msg_type"], "file");
+        assert_eq!(
+            second["content"], r#"{"file_key":"file_v2_key"}"#,
+            "{second}"
+        );
+    }
+
+    /// 媒体消息登记成非卡片 ⇒ edit 零请求拒掉（飞书没有媒体消息的原地更新接口）。
+    #[tokio::test]
+    async fn edit_refuses_a_media_message_without_http() {
+        let server = fake_feishu().await;
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 0, "msg": "success", "data": {"message_id": "om_media2"}
+            })))
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+
+        adapter
+            .send_media_message("chat:oc_m", "img_v2_k", "p.png", "image")
+            .await
+            .expect("媒体消息应发出");
+        let err = adapter
+            .edit_message("chat:oc_m", "om_media2", "想改一下")
+            .await
+            .expect_err("媒体消息不可编辑");
+
+        let patches = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PATCH)
+            .count();
+        assert_eq!(patches, 0, "不可编辑必须零请求: {err}");
+        assert!(!err.is_rate_limited(), "{err}");
+    }
+
+    // ------------------------------------------------------------ 预算可见性（Step 6）
+
+    #[tokio::test]
+    async fn outbound_state_reports_the_per_chat_budget() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_state").await;
+        let adapter = tight_adapter(&server);
+
+        // 还没发过：不建桶，报配置面 + 零占用（读操作不得往表里塞条目）。
+        let idle = adapter.outbound_state("chat:oc_state").await;
+        assert!(!idle.cooling_down);
+        assert_eq!(idle.cooldown_remaining_ms, 0);
+        assert_eq!(idle.window_used, 0);
+        assert_eq!(idle.window_capacity, 1);
+        assert_eq!(idle.window_len_ms, 600_000);
+        assert!(
+            adapter.send_limiters.lock().await.is_empty(),
+            "outbound_state 是只读，不得懒建桶"
+        );
+
+        adapter
+            .send_message("chat:oc_state", "占额度")
+            .await
+            .unwrap();
+        let used = adapter.outbound_state("chat:oc_state").await;
+        assert_eq!(used.window_used, 1, "发一条应当占一格");
+        assert!(!used.cooling_down, "只占额度不该看起来像冷却");
+
+        // 另一个 chat 独立：这张快照是按 chat 报的，不是全局。
+        assert_eq!(adapter.outbound_state("chat:oc_other").await.window_used, 0);
+    }
+
+    /// 预算满 + 冷却同时可见（Step 6 要求的"预算满时 cooldown_remaining 有值"）。
+    #[tokio::test]
+    async fn outbound_state_reports_cooldown_when_window_saturated_and_throttled() {
+        let server = fake_feishu().await;
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .set_body_json(json!({"code": 230020, "msg": "frequency limit"}))
+                    .insert_header("x-ogw-ratelimit-reset", "5"),
+            )
+            .mount(&server)
+            .await;
+        let adapter = tight_adapter(&server);
+
+        let err = adapter
+            .send_message("chat:oc_sat", "第一条就被拒")
+            .await
+            .expect_err("429 必须报错");
+        assert!(err.is_rate_limited(), "{err}");
+
+        let state = adapter.outbound_state("chat:oc_sat").await;
+        assert!(state.cooling_down, "被判频控后必须可见冷却");
+        assert!(state.cooldown_remaining_ms > 0, "{state:?}");
+        assert_eq!(state.window_capacity, 1);
+    }
+
+    /// 非频控族的编辑失败要把这条判死，后续 edit **零请求**拒掉。
+    /// 断言的比较对象是 PATCH 请求数（判死生效就只发过一次）。
+    #[tokio::test]
+    async fn edit_failure_marks_the_message_unusable_and_stops_patching() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_dead").await;
+        Mock::given(method("PATCH"))
+            .and(path("/open-apis/im/v1/messages/om_dead"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "code": 230031, "msg": "card is older than 14 days"
+            })))
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+        adapter.send_message("chat:oc_d", "初稿").await.unwrap();
+
+        let first = adapter
+            .edit_message("chat:oc_d", "om_dead", "第二稿")
+            .await
+            .expect_err("230031 必须报错");
+        assert!(!first.is_rate_limited(), "超时限不是限流: {first}");
+
+        let second = adapter
+            .edit_message("chat:oc_d", "om_dead", "第三稿")
+            .await
+            .expect_err("已判死，后续直接拒");
+        assert!(!second.is_rate_limited(), "{second}");
+
+        let patches = outbound_requests(&server, "/messages/om_dead").await;
+        assert_eq!(
+            patches.len(),
+            1,
+            "判死后不得再打 PATCH（否则每帧都白撞一次 230031）"
+        );
+    }
+
+    /// **两个节流面隔离的直接钉子**（Task 10 变异测试 M1 抓到的真 bug）。
+    ///
+    /// PATCH 回 429 说的是"这张卡片刷得太快"（C8 单卡片 5 QPS），与"能不能再往这个
+    /// 会话发新消息"无关。若 edit 的频控处置去碰 per-chat 令牌桶，一次密集的原地编辑
+    /// 就会让后续答案集体 `RateLimited` —— 两个配额域被焊死。
+    ///
+    /// 断言的比较对象是 **edit 失败之后** `outbound_state(chat).cooling_down` 与一条
+    /// 真实出站是否还能发出去，不是"某个标志有没有被写"。
+    #[tokio::test]
+    async fn edit_rate_limit_does_not_cool_the_send_bucket() {
+        let server = fake_feishu().await;
+        mock_send_ok(&server, "om_iso").await;
+        Mock::given(method("PATCH"))
+            .and(path("/open-apis/im/v1/messages/om_iso"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .set_body_json(json!({"code": 99991400, "msg": "card update frequency limit"}))
+                    .insert_header("x-ogw-ratelimit-reset", "9"),
+            )
+            .mount(&server)
+            .await;
+        let adapter = outbound_adapter(&server);
+
+        adapter
+            .send_message("chat:oc_iso", "原始卡片")
+            .await
+            .unwrap();
+        adapter
+            .edit_message("chat:oc_iso", "om_iso", "刷太快了")
+            .await
+            .expect_err("PATCH 429 必须报错");
+
+        let state = adapter.outbound_state("chat:oc_iso").await;
+        assert!(
+            !state.cooling_down,
+            "编辑被频控不得冷却发送桶，否则两个节流面就共享状态了: {state:?}"
+        );
+        assert_eq!(state.cooldown_remaining_ms, 0, "{state:?}");
+
+        // 而且发送路径确实还能走（不是"看起来没冷却但其实被挡"）。
+        let again = adapter
+            .send_message("chat:oc_iso", "编辑失败之后的新答案")
+            .await
+            .expect("编辑被限流不得影响后续发送");
+        assert_eq!(again.msg_id, "om_iso");
     }
 }

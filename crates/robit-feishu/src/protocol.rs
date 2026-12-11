@@ -126,6 +126,14 @@ pub(crate) fn build_card_content(text: &str) -> String {
 
 /// `msg_type = "text"`. Kept for the media/error paths only — text does not
 /// render Markdown (C5), which is why it is not the reply shape.
+///
+/// **Task 10 起无人调用**（裁定 3：出站只有卡片，没有 `card_mode`、没有 text 兜底）。
+/// 留窄口 `allow` 而不是直接删：它是本模块"四种 msg_type content 构造器"完整表的成员，
+/// 与 [`build_image_content`] / [`build_file_content`] 同族，且
+/// `build_text_image_file_content_are_single_key_json` 有用例钉它的形状。真要永久
+/// 放弃 text 形态，正确收口是**连该族用例一起**删（Task 11/12 决定），而不是让出站
+/// 哪天悄悄长出第二种形态。
+#[allow(dead_code)] // 裁定 3 砍掉 text 兜底；删除须与同族用例一起收口
 pub(crate) fn build_text_content(text: &str) -> String {
     serde_json::json!({ "text": text }).to_string()
 }

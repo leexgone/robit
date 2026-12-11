@@ -9,6 +9,12 @@
 //! [`crate::platform`] 串行驱动，同一会话的回合顺序因此不变。
 //!
 //! 设计：`docs/robit-rfc-feishu-bot-design.md` §6.2（媒体下载段）、§3 C11/C12。
+//!
+//! **测试时钟警告**：本 crate 的 `reqwest` client 带真实 `connect_timeout`/`read_timeout`，
+//! 而 `now_ms()` 与 `SendLimiter` 都走 `SystemTime`。`#[tokio::test(start_paused = true)]` 只
+//! 推进 tokio 的虚拟时钟 ⇒ **凡走网络路径的用例禁用 `start_paused`**，否则请求会被瞬间超时
+//! 打回、断言拿到 `0 次请求` 这种假信号（Task 10 实测踩过）。虚拟时钟只用于纯 `TokenCache
+//! + wiremock` 且自己不带超时的用例。
 
 use robit_agent::error::Result;
 use robit_chatbot::adapter::{ChatMessage, MediaAttachment};
@@ -223,7 +229,7 @@ impl FeishuPlatformAdapter {
 /// 把远端文件名/资源 key 收成单个安全的路径分量：丢控制字符、分隔符（`/ \ :`）换
 /// 下划线、去掉前导非字母数字（`..\evil` → `evil`）、清掉尾部点号（Windows 不允许）、
 /// 空结果兜底 `unnamed`。本地实现，不跨 crate 引私有函数。
-fn sanitize_filename(name: &str) -> String {
+pub(crate) fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .filter(|c| !c.is_control())

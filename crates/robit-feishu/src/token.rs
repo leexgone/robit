@@ -85,12 +85,25 @@ const BODY_READ_CAP: usize = 512;
 /// 里 `0 if matches!(http, 401 | 403)` 那条兜底臂存在的理由——网关用 HTTP 状态表达
 /// token 过期而 body 又被我们截断时，仍然要判成 `TokenInvalid` 而不是 `Unknown`。
 pub(crate) async fn read_capped(response: &mut reqwest::Response) -> String {
-    let mut bytes: Vec<u8> = Vec::with_capacity(BODY_READ_CAP);
-    while bytes.len() < BODY_READ_CAP {
+    read_capped_to(response, BODY_READ_CAP).await
+}
+
+/// 出站响应体的读取上限。
+///
+/// **出站不能用 512**：飞书 `POST /im/v1/messages` 的成功响应里 `data.body.content`
+/// 会**原样回显整张卡片**（卡片本身上限 30000 字节），512 截断会让 JSON 解析失败、
+/// `data.message_id` 拿不到——那条消息其实发出去了，却被我们判成失败，随后
+/// `ChatbotFrontend` 的回落逻辑会**再发一条**。64 KiB 是"信封 + 一张满额卡片"的上界。
+pub(crate) const OUTBOUND_BODY_READ_CAP: usize = 64 * 1024;
+
+/// [`read_capped`] 的可调上限版本：**先定额度，再切块**，额度之外一个字节都不吃。
+pub(crate) async fn read_capped_to(response: &mut reqwest::Response, cap: usize) -> String {
+    let mut bytes: Vec<u8> = Vec::with_capacity(cap);
+    while bytes.len() < cap {
         match response.chunk().await {
             Ok(Some(chunk)) => {
                 // 先按剩余额度切块，再落 buffer：这一步就是"分配前上限"。
-                let take = (BODY_READ_CAP - bytes.len()).min(chunk.len());
+                let take = (cap - bytes.len()).min(chunk.len());
                 bytes.extend_from_slice(&chunk[..take]);
             }
             _ => break,
