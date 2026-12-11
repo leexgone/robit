@@ -276,7 +276,7 @@ app_secret = "${FEISHU_APP_SECRET}"      # 支持 ${ENV_VAR} 替换（robit-ai �
 
 **CI 可跑**：
 1. **vendored 自带测试全部保留并跑通**：6 个单测 + `fake_feishu.rs` 2 个端到端（引导、分片重组、ACK 内容、重连状态序列、拒绝型 app 不重试）——落在 §6.1 的 `src/fake_feishu.rs` + `lib.rs` 的 `#[cfg(test)] mod fake_feishu;`。
-   `shortcut:` 该测试要 `bind` 本地 TCP 端口；本仓库已知"沙箱禁 bind"会失败（见 `docs/robit-rfc-outbound-error-families-design.md:100` 同类记录），且 `.github/workflows` 目前只有 `release.yml`——所以 §10 的"`cargo test --workspace` 全绿"实际是**本地门禁**，CI 里跑不到。
+   `shortcut:` 该测试要 `bind` 本地 TCP 端口。**r22 订正：原记的"沙箱禁 bind 会失败"在本机已被证否**——Task 13 的 `cargo test --workspace` 里两条 `fake_feishu` 端到端同轮通过（`docs/robit-plan-feishu-smoke-checklist.md` 前置 P 节亦按"可 bind"写）。所以这条 caveat 只在**受限沙箱**（如 DSH 未授权写/网络时的 confined 模式）成立，不是仓库常态；但结论不变：`.github/workflows` 目前只有 `release.yml`，**不跑任何测试/clippy/fmt**，所以 §10 的"`cargo test --workspace` 全绿"实际是**本地门禁**，CI 里跑不到。
 2. `platform.rs`：`chat_id` 约定；六种 `msg_type` 内容与附件映射（含 `post` 走 `content_v2` 的 `md` 原文）；@ 占位剥离；非 `im.message.receive_v1` 帧被忽略；**同一 `event_id` 重复投递只出一个 `PlatformEvent::Message`**（G5 回归 pin）。
 3. `protocol.rs`：卡片 JSON 2.0 黄金例（含顶层 `config.update_multi`）；`receive_id_type` 选择；`domain` 覆盖；**超长中文 + emoji + 换行混合文本经投影与字节复核后 `body.len() < 30000`**（钉住 C6/C10）。
 4. `token.rs`（wiremock）：首取、缓存命中、`expire-300s` 触发刷新、`99991663` 清缓存重试一次、`99991661` **不重取**直接报错、并发单飞只发一次。
