@@ -284,4 +284,45 @@ pub(crate) mod tests {
             );
         }
     }
+
+    /// C2 的传递闭包：`on_event` 回 ACK 之前还会走进 `dedup.rs` 与 `inbound_map.rs`，
+    /// 那两片的**生产区**同样不许出现 `await` / `unwrap()` / `expect(` / `panic!`——
+    /// 在同步 `Handler` 里一次 panic 就等于没回 ACK，整条长连接被打死。
+    ///
+    /// 分界取第一个顶层 `#[cfg(test)]`：测试区里的 `unwrap` 是断言工具，不归这条纪律管。
+    /// 只有分界还不够——它一旦被前移到 ACK 入口之前，被扫描的生产区就缩成空段，
+    /// 那条扫描随之变成永真的空转。所以同时断言**被扫描的那段确实装着 ACK 路径的入口**
+    /// （`event_key` / `seen` 判重，`event_type_of` / `build_chat_message` 映射）。
+    #[test]
+    fn ack_window_covers_inbound_dependencies_too() {
+        for (name, source, entries) in [
+            (
+                "dedup.rs",
+                include_str!("dedup.rs"),
+                ["fn event_key", "fn seen("],
+            ),
+            (
+                "inbound_map.rs",
+                include_str!("inbound_map.rs"),
+                ["fn event_type_of", "fn build_chat_message"],
+            ),
+        ] {
+            let cut = source
+                .find("\n#[cfg(test)]")
+                .unwrap_or_else(|| panic!("{name} 应有顶层 #[cfg(test)] 测试区"));
+            let prod = &source[..cut];
+            for entry in entries {
+                assert!(
+                    prod.contains(entry),
+                    "{name} 被扫描的生产区里找不到 ACK 路径入口 {entry} ⇒ 分界被切错了，这条断言在空转"
+                );
+            }
+            for forbidden in [".await", "block_on", ".unwrap()", "expect(", "panic!"] {
+                assert!(
+                    !prod.contains(forbidden),
+                    "{name} 的生产区里出现了 {forbidden}，会吃掉 C2 的 3 秒 ACK 窗口或打死连接"
+                );
+            }
+        }
+    }
 }
