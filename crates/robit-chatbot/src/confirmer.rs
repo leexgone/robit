@@ -119,12 +119,8 @@ impl Confirmer {
         let key = format!("{}:{}", chat_id, info.id);
 
         // Build and send the confirmation prompt.
-        let prompt = format_confirmation_prompt(
-            &info.name,
-            &info.arguments,
-            self.timeout,
-            &self.keywords,
-        );
+        let prompt =
+            format_confirmation_prompt(&info.name, &info.arguments, self.timeout, &self.keywords);
         if let Err(e) = self.platform_sender.send(chat_id, &prompt).await {
             tracing::warn!("Failed to send confirmation prompt: {}", e);
         }
@@ -166,7 +162,11 @@ impl Confirmer {
         // Cleanup (the responder may have already removed it).
         self.remove_pending(&key);
 
-        let notice = if decision { "✅ 已确认" } else { "❌ 已取消" };
+        let notice = if decision {
+            "✅ 已确认"
+        } else {
+            "❌ 已取消"
+        };
         let _ = self.platform_sender.send(chat_id, notice).await;
         Ok(decision)
     }
@@ -222,8 +222,16 @@ fn format_confirmation_prompt(
     keywords: &ConfirmKeywords,
 ) -> String {
     let secs = timeout.as_secs();
-    let approve_hint = keywords.approve.first().cloned().unwrap_or_else(|| "确认".into());
-    let reject_hint = keywords.reject.first().cloned().unwrap_or_else(|| "取消".into());
+    let approve_hint = keywords
+        .approve
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "确认".into());
+    let reject_hint = keywords
+        .reject
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "取消".into());
     // Pretty-print the arguments JSON if possible.
     let pretty_args = serde_json::from_str::<serde_json::Value>(arguments)
         .ok()
@@ -292,7 +300,12 @@ mod tests {
         async fn edit(&self, _chat_id: &str, _msg_id: &str, _text: &str) -> Result<()> {
             Ok(())
         }
-        async fn upload_file(&self, _chat_id: &str, _file_path: &str, _media_type: &str) -> Result<UploadResult> {
+        async fn upload_file(
+            &self,
+            _chat_id: &str,
+            _file_path: &str,
+            _media_type: &str,
+        ) -> Result<UploadResult> {
             Ok(UploadResult {
                 file_id: "mock-file-id".into(),
                 url: "/mock/upload.png".into(),
@@ -340,9 +353,8 @@ mod tests {
         let info = tool_info("tc2", "write");
 
         let confirmer_clone = confirmer.clone();
-        let handle = tokio::spawn(async move {
-            confirmer_clone.request("group:1", &info, false).await
-        });
+        let handle =
+            tokio::spawn(async move { confirmer_clone.request("group:1", &info, false).await });
 
         // Give the request a moment to register.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -366,9 +378,8 @@ mod tests {
         let info = tool_info("tc3", "bash");
 
         let confirmer_clone = confirmer.clone();
-        let handle = tokio::spawn(async move {
-            confirmer_clone.request("group:2", &info, false).await
-        });
+        let handle =
+            tokio::spawn(async move { confirmer_clone.request("group:2", &info, false).await });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         let result = confirmer.check_confirmation_response("group:2", "取消");
@@ -394,10 +405,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // A normal chat message is not a confirmation reply.
-        assert_eq!(confirmer.check_confirmation_response("group:3", "hello world"), None);
+        assert_eq!(
+            confirmer.check_confirmation_response("group:3", "hello world"),
+            None
+        );
 
         // Resolve so the spawned task exits cleanly.
-        assert_eq!(confirmer.check_confirmation_response("group:3", "yes"), Some(true));
+        assert_eq!(
+            confirmer.check_confirmation_response("group:3", "yes"),
+            Some(true)
+        );
         let _ = handle.await.unwrap();
     }
 
@@ -406,7 +423,10 @@ mod tests {
         let sender = MockSender::new();
         let confirmer = Confirmer::new(sender, Duration::from_secs(5));
         // No pending confirmation → keyword is treated as a normal message.
-        assert_eq!(confirmer.check_confirmation_response("group:9", "确认"), None);
+        assert_eq!(
+            confirmer.check_confirmation_response("group:9", "确认"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -418,10 +438,7 @@ mod tests {
         let approved = confirmer.request("group:4", &info, false).await.unwrap();
         assert!(!approved);
         // A timeout notice was sent.
-        assert!(sender
-            .messages()
-            .iter()
-            .any(|(_, t)| t.contains("超时")));
+        assert!(sender.messages().iter().any(|(_, t)| t.contains("超时")));
     }
 
     #[tokio::test]
@@ -442,8 +459,12 @@ mod tests {
         // HashMap iteration order is non-deterministic, so we don't assume
         // which tool_call_id is resolved first — only that both get resolved
         // and the decisions match the keywords sent.
-        assert!(confirmer.check_confirmation_response("group:5", "确认").is_some());
-        assert!(confirmer.check_confirmation_response("group:5", "取消").is_some());
+        assert!(confirmer
+            .check_confirmation_response("group:5", "确认")
+            .is_some());
+        assert!(confirmer
+            .check_confirmation_response("group:5", "取消")
+            .is_some());
 
         let r1 = h1.await.unwrap().unwrap();
         let r2 = h2.await.unwrap().unwrap();

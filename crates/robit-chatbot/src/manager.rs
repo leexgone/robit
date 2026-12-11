@@ -31,10 +31,12 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::adapter::{ChatMessage, PlatformAdapter, PlatformCaps, PlatformEvent, SendResult, UploadResult};
+use crate::adapter::{
+    ChatMessage, PlatformAdapter, PlatformCaps, PlatformEvent, SendResult, UploadResult,
+};
 use crate::confirmer::{ConfirmKeywords, Confirmer};
 use crate::extensions::PlatformExtWrapper;
-use crate::frontend::{ChatbotFrontend, PlatformSender, PlatformExt};
+use crate::frontend::{ChatbotFrontend, PlatformExt, PlatformSender};
 
 /// How often the cleanup loop scans for idle sessions.
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(300); // 5 minutes
@@ -97,7 +99,12 @@ impl<T: PlatformAdapter> PlatformSender for PlatformSenderBridge<T> {
     async fn set_typing(&self, chat_id: &str, active: bool) -> robit_agent::error::Result<()> {
         self.platform.set_typing(chat_id, active).await
     }
-    async fn edit(&self, chat_id: &str, msg_id: &str, text: &str) -> robit_agent::error::Result<()> {
+    async fn edit(
+        &self,
+        chat_id: &str,
+        msg_id: &str,
+        text: &str,
+    ) -> robit_agent::error::Result<()> {
         self.platform.edit_message(chat_id, msg_id, text).await
     }
     async fn upload_file(
@@ -106,7 +113,9 @@ impl<T: PlatformAdapter> PlatformSender for PlatformSenderBridge<T> {
         file_path: &str,
         media_type: &str,
     ) -> robit_agent::error::Result<UploadResult> {
-        self.platform.upload_file(chat_id, file_path, media_type).await
+        self.platform
+            .upload_file(chat_id, file_path, media_type)
+            .await
     }
     async fn send_media_message(
         &self,
@@ -197,12 +206,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             .as_ref()
             .and_then(|a| a.auto_approve)
             .unwrap_or(false);
-        let confirm_timeout = Duration::from_secs(
-            bot.and_then(|b| b.confirm_timeout_secs).unwrap_or(60),
-        );
-        let session_timeout = Duration::from_secs(
-            bot.and_then(|b| b.session_timeout_minutes).unwrap_or(30) * 60,
-        );
+        let confirm_timeout =
+            Duration::from_secs(bot.and_then(|b| b.confirm_timeout_secs).unwrap_or(60));
+        let session_timeout =
+            Duration::from_secs(bot.and_then(|b| b.session_timeout_minutes).unwrap_or(30) * 60);
         let global_storage = config
             .app
             .as_ref()
@@ -211,9 +218,7 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         let context_window = llm_client.resolved().context_window;
         let custom_prompt = resolve_custom_prompt(bot, &working_dir);
         let media_retention = bot.and_then(|b| b.media.clone()).unwrap_or_default();
-        let namespace = bot
-            .and_then(|b| b.instance_id.clone())
-            .unwrap_or_default();
+        let namespace = bot.and_then(|b| b.instance_id.clone()).unwrap_or_default();
 
         // Build the confirmer (optionally with custom keywords).
         let confirmer = match bot.and_then(|b| b.confirm_keywords.as_ref()) {
@@ -291,10 +296,7 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
     /// Returns when the platform disconnects, an error occurs, or `shutdown`
     /// is cancelled (Ctrl+C in the main binary). Before returning, in-flight
     /// Agent turns get up to [`SHUTDOWN_GRACE`] to finish their current reply.
-    pub async fn run(
-        &self,
-        shutdown: CancellationToken,
-    ) -> Result<(), AgentError> {
+    pub async fn run(&self, shutdown: CancellationToken) -> Result<(), AgentError> {
         // Spawn the idle-session cleanup loop (checks shutdown).
         let cleanup_agents = Arc::clone(&self.agents);
         let session_timeout = self.session_timeout;
@@ -410,7 +412,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         sched_shutdown.cancel();
         if let Some((handle, linker)) = sched_handle {
             linker.abort();
-            if tokio::time::timeout(Duration::from_secs(2), handle).await.is_err() {
+            if tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .is_err()
+            {
                 tracing::warn!("Scheduler did not stop within 2s; abandoning");
             }
         }
@@ -458,10 +463,7 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         if trimmed_text.eq_ignore_ascii_case("/cancel")
             || trimmed_text.to_lowercase().starts_with("/cancel ")
         {
-            let arg = trimmed_text
-                .strip_prefix("/cancel")
-                .unwrap_or("")
-                .trim();
+            let arg = trimmed_text.strip_prefix("/cancel").unwrap_or("").trim();
             self.handle_cancel_command(&chat_id, arg).await;
             return;
         }
@@ -474,7 +476,8 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             return;
         }
         if trimmed_text.to_lowercase().starts_with("/switch ") {
-            self.handle_switch_command(&chat_id, &trimmed_text["/switch ".len()..]).await;
+            self.handle_switch_command(&chat_id, &trimmed_text["/switch ".len()..])
+                .await;
             return;
         }
         if trimmed_text.eq_ignore_ascii_case("/schedule")
@@ -540,7 +543,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         // Normal message → route to (or create) the chat's Agent session.
         // The archive row is written only AFTER the agent accepted the input,
         // so a dead handle can never leave "archived but never seen" messages.
-        match self.route_user_input(&chat_id, &archive_text, msg.text, attachments).await {
+        match self
+            .route_user_input(&chat_id, &archive_text, msg.text, attachments)
+            .await
+        {
             Ok(()) => {}
             Err(e) => {
                 tracing::error!("Failed to get/create session for {}: {}", chat_id, e);
@@ -660,7 +666,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             }
             Err(e) => {
                 tracing::error!("Failed to get session for /clear: {}", e);
-                let _ = self.platform_sender.send(chat_id, &format!("❌ 无法执行清空：{}", e)).await;
+                let _ = self
+                    .platform_sender
+                    .send(chat_id, &format!("❌ 无法执行清空：{}", e))
+                    .await;
             }
         }
     }
@@ -677,7 +686,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             // ① 中止正在进行的 LLM 回合：停流式、不再进下一步、不再跑下一批工具
             let had_turn = handle.turn_cancel.cancel();
             // ② 顺带取消 async 后台任务（生图那类），保留既有语义
-            if let Err(e) = handle.message_tx.send(robit_agent::event::FrontendMessage::Cancel).await
+            if let Err(e) = handle
+                .message_tx
+                .send(robit_agent::event::FrontendMessage::Cancel)
+                .await
             {
                 tracing::warn!("Failed to send Cancel to agent: {}", e);
                 let _ = self.platform_sender.send(chat_id, "❌ 停止失败").await;
@@ -691,7 +703,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             };
             let _ = self.platform_sender.send(chat_id, msg).await;
         } else {
-            let _ = self.platform_sender.send(chat_id, "ℹ️ 当前没有活动的会话").await;
+            let _ = self
+                .platform_sender
+                .send(chat_id, "ℹ️ 当前没有活动的会话")
+                .await;
         }
     }
 
@@ -737,7 +752,11 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         // 超出平台限制时由既有出站长度守卫分段处理。
         let rendered = report.render(mode);
         if let Err(e) = self.platform_sender.send(chat_id, &rendered).await {
-            tracing::warn!("Failed to send context report: chat_id='{}', error={}", chat_id, e);
+            tracing::warn!(
+                "Failed to send context report: chat_id='{}', error={}",
+                chat_id,
+                e
+            );
         }
     }
 
@@ -765,7 +784,8 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             };
             let _ = self.platform_sender.send(chat_id, &msg).await;
         } else {
-            let _ = self.platform_sender
+            let _ = self
+                .platform_sender
                 .send(chat_id, "ℹ️ 当前没有活动的会话")
                 .await;
         }
@@ -800,7 +820,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             }
             Err(e) => {
                 tracing::error!("Failed to create new session: {}", e);
-                let _ = self.platform_sender.send(chat_id, &format!("❌ 创建新会话失败：{}", e)).await;
+                let _ = self
+                    .platform_sender
+                    .send(chat_id, &format!("❌ 创建新会话失败：{}", e))
+                    .await;
             }
         }
     }
@@ -808,7 +831,12 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
     /// Handle /list command: list all sessions for this chat.
     async fn handle_list_command(&self, chat_id: &str) {
         let db = self.db.lock().await;
-        match robit_agent::storage::list_all_sessions_by_chat_id(&db, chat_id, self.source, &self.namespace) {
+        match robit_agent::storage::list_all_sessions_by_chat_id(
+            &db,
+            chat_id,
+            self.source,
+            &self.namespace,
+        ) {
             Ok(sessions) if sessions.is_empty() => {
                 let _ = self.platform_sender.send(chat_id, "ℹ️ 暂无历史会话").await;
             }
@@ -826,8 +854,7 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
                     ));
                     list_text.push_str(&format!(
                         "   ID: {} | 创建: {}\n\n",
-                        session.id,
-                        session.created_at
+                        session.id, session.created_at
                     ));
                 }
                 list_text.push_str("💡 使用 /switch <序号> 切换到对应会话");
@@ -835,7 +862,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             }
             Err(e) => {
                 tracing::error!("Failed to list sessions: {}", e);
-                let _ = self.platform_sender.send(chat_id, &format!("❌ 获取会话列表失败：{}", e)).await;
+                let _ = self
+                    .platform_sender
+                    .send(chat_id, &format!("❌ 获取会话列表失败：{}", e))
+                    .await;
             }
         }
     }
@@ -848,18 +878,29 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         let session_index = match trimmed_arg.parse::<usize>() {
             Ok(n) if n > 0 => n - 1, // 转换为0-based索引
             _ => {
-                let _ = self.platform_sender.send(chat_id, "❌ 请输入有效的会话序号，如 /switch 1").await;
+                let _ = self
+                    .platform_sender
+                    .send(chat_id, "❌ 请输入有效的会话序号，如 /switch 1")
+                    .await;
                 return;
             }
         };
 
         // 获取会话列表
         let db = self.db.lock().await;
-        let sessions = match robit_agent::storage::list_all_sessions_by_chat_id(&db, chat_id, self.source, &self.namespace) {
+        let sessions = match robit_agent::storage::list_all_sessions_by_chat_id(
+            &db,
+            chat_id,
+            self.source,
+            &self.namespace,
+        ) {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!("Failed to list sessions: {}", e);
-                let _ = self.platform_sender.send(chat_id, &format!("❌ 获取会话列表失败：{}", e)).await;
+                let _ = self
+                    .platform_sender
+                    .send(chat_id, &format!("❌ 获取会话列表失败：{}", e))
+                    .await;
                 return;
             }
         };
@@ -867,10 +908,13 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
 
         // 检查序号是否有效
         if session_index >= sessions.len() {
-            let _ = self.platform_sender.send(
-                chat_id,
-                &format!("❌ 会话序号无效，共有 {} 个会话", sessions.len())
-            ).await;
+            let _ = self
+                .platform_sender
+                .send(
+                    chat_id,
+                    &format!("❌ 会话序号无效，共有 {} 个会话", sessions.len()),
+                )
+                .await;
             return;
         }
 
@@ -882,7 +926,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             let agents = self.agents.lock().await;
             if let Some(current) = agents.get(chat_id) {
                 if current.session_id == target_id {
-                    let _ = self.platform_sender.send(chat_id, "ℹ️ 已经是当前会话").await;
+                    let _ = self
+                        .platform_sender
+                        .send(chat_id, "ℹ️ 已经是当前会话")
+                        .await;
                     return;
                 }
             }
@@ -890,9 +937,18 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
 
         // 在数据库中激活目标会话，停用其他会话
         let db = self.db.lock().await;
-        if let Err(e) = robit_agent::storage::activate_session(&db, &target_id, chat_id, self.source, &self.namespace) {
+        if let Err(e) = robit_agent::storage::activate_session(
+            &db,
+            &target_id,
+            chat_id,
+            self.source,
+            &self.namespace,
+        ) {
             tracing::error!("Failed to activate session: {}", e);
-            let _ = self.platform_sender.send(chat_id, &format!("❌ 切换失败：{}", e)).await;
+            let _ = self
+                .platform_sender
+                .send(chat_id, &format!("❌ 切换失败：{}", e))
+                .await;
             return;
         }
         drop(db);
@@ -906,14 +962,20 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         // 创建新的 Agent
         match self.get_or_create_session(chat_id, "切换会话").await {
             Ok((_, _frontend)) => {
-                let _ = self.platform_sender.send(
-                    chat_id,
-                    &format!("✅ 已切换到会话：{}", target_session.title)
-                ).await;
+                let _ = self
+                    .platform_sender
+                    .send(
+                        chat_id,
+                        &format!("✅ 已切换到会话：{}", target_session.title),
+                    )
+                    .await;
             }
             Err(e) => {
                 tracing::error!("Failed to create agent after switch: {}", e);
-                let _ = self.platform_sender.send(chat_id, &format!("❌ 会话加载失败：{}", e)).await;
+                let _ = self
+                    .platform_sender
+                    .send(chat_id, &format!("❌ 会话加载失败：{}", e))
+                    .await;
             }
         }
     }
@@ -945,7 +1007,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         let Some(shared) = &self.schedule else {
             let _ = self
                 .platform_sender
-                .send(chat_id, "计划任务未启用（需配置 [app.schedule] enabled = true）。")
+                .send(
+                    chat_id,
+                    "计划任务未启用（需配置 [app.schedule] enabled = true）。",
+                )
                 .await;
             return;
         };
@@ -1079,7 +1144,11 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         let mut agents = self.agents.lock().await;
         if let Some(handle) = agents.get_mut(chat_id) {
             handle.last_active_at = Instant::now();
-            tracing::debug!("get_or_create_session: found active agent in memory for chat_id={}, session_id={}", chat_id, handle.session_id);
+            tracing::debug!(
+                "get_or_create_session: found active agent in memory for chat_id={}, session_id={}",
+                chat_id,
+                handle.session_id
+            );
             return Ok((handle.message_tx.clone(), handle.frontend.clone()));
         }
         drop(agents);
@@ -1104,10 +1173,16 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
                         .clone()
                         .unwrap_or_else(|| self.llm_client.model().to_string());
                     tracing::info!("get_or_create_session: creating new session in DB for chat_id={}, session_id={}, title={}", chat_id, id, title);
-                    storage::insert_session(&db, &id, Some(chat_id), &title, &model, self.source, &self.namespace)
-                        .map_err(|e| {
-                            AgentError::InternalError(format!("DB insert failed: {}", e))
-                        })?;
+                    storage::insert_session(
+                        &db,
+                        &id,
+                        Some(chat_id),
+                        &title,
+                        &model,
+                        self.source,
+                        &self.namespace,
+                    )
+                    .map_err(|e| AgentError::InternalError(format!("DB insert failed: {}", e)))?;
                     id
                 }
             }
@@ -1151,7 +1226,11 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         ),
         AgentError,
     > {
-        tracing::info!("spawn_session_agent: chat_id={}, session_id={}", chat_id, session_id);
+        tracing::info!(
+            "spawn_session_agent: chat_id={}, session_id={}",
+            chat_id,
+            session_id
+        );
 
         let frontend = Arc::new(
             ChatbotFrontend::new(
@@ -1171,11 +1250,14 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         // Load historical messages from database
         tracing::debug!("spawn_session_agent: loading history messages from DB...");
         let db = self.db.lock().await;
-        let history_messages = robit_agent::storage::load_chat_messages(&db, session_id)
-            .unwrap_or_default();
+        let history_messages =
+            robit_agent::storage::load_chat_messages(&db, session_id).unwrap_or_default();
         drop(db);
 
-        tracing::info!("spawn_session_agent: loaded {} history messages", history_messages.len());
+        tracing::info!(
+            "spawn_session_agent: loaded {} history messages",
+            history_messages.len()
+        );
 
         // Parse session_id string to SessionId
         let session_id_obj = SessionId::from(session_id.to_string());
@@ -1314,7 +1396,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
             Arc<ChatbotFrontend>,
             tokio::task::JoinHandle<()>,
         )]| {
-            pending.iter().filter(|(_, _, _, t)| !t.is_finished()).count()
+            pending
+                .iter()
+                .filter(|(_, _, _, t)| !t.is_finished())
+                .count()
         };
 
         // 第 1 级：给在途回合自然跑完的窗口。
@@ -1486,17 +1571,18 @@ async fn cleanup_tick(
             if handle.message_tx.is_closed() {
                 tracing::info!(
                     "cleanup: removing dead agent handle for chat {} (session {})",
-                    chat_id, handle.session_id
+                    chat_id,
+                    handle.session_id
                 );
                 dead_removed += 1;
                 return false;
             }
-            if !handle.busy.load(Ordering::Relaxed)
-                && handle.last_active_at.elapsed() > timeout
-            {
+            if !handle.busy.load(Ordering::Relaxed) && handle.last_active_at.elapsed() > timeout {
                 tracing::info!(
                     "cleanup: evicting idle session for chat {} (session {}, idle {:?})",
-                    chat_id, handle.session_id, handle.last_active_at.elapsed()
+                    chat_id,
+                    handle.session_id,
+                    handle.last_active_at.elapsed()
                 );
                 idle_evicted += 1;
                 return false;
@@ -1507,7 +1593,8 @@ async fn cleanup_tick(
     if idle_evicted > 0 || dead_removed > 0 {
         tracing::debug!(
             "cleanup tick: {} idle evicted, {} dead removed",
-            idle_evicted, dead_removed
+            idle_evicted,
+            dead_removed
         );
     }
     rotate_media(media_dir, media_retention).await;
@@ -1540,9 +1627,9 @@ async fn rotate_media(media_dir: &std::path::Path, retention: &MediaRetentionCon
 
     let mut removed = 0usize;
     if retention_days > 0 {
-        let cutoff = std::time::SystemTime::now()
-            - Duration::from_secs(retention_days * 24 * 3600);
-        let (old, fresh): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(_, mtime)| *mtime < cutoff);
+        let cutoff = std::time::SystemTime::now() - Duration::from_secs(retention_days * 24 * 3600);
+        let (old, fresh): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|(_, mtime)| *mtime < cutoff);
         for (path, _) in old {
             if tokio::fs::remove_file(&path).await.is_ok() {
                 removed += 1;
@@ -1560,7 +1647,11 @@ async fn rotate_media(media_dir: &std::path::Path, retention: &MediaRetentionCon
         }
     }
     if removed > 0 {
-        tracing::info!("media rotation: removed {} file(s) from {}", removed, media_dir.display());
+        tracing::info!(
+            "media rotation: removed {} file(s) from {}",
+            removed,
+            media_dir.display()
+        );
     }
 }
 
@@ -1623,15 +1714,18 @@ mod tests {
         }
 
         async fn push_message(&self, chat_id: &str, text: &str) {
-            self.events.lock().await.push_back(PlatformEvent::Message(ChatMessage {
-                text: text.to_string(),
-                sender: SenderInfo {
-                    user_id: "u1".into(),
-                    chat_id: chat_id.to_string(),
-                    chat_type: ChatType::Group,
-                },
-                attachments: vec![],
-            }));
+            self.events
+                .lock()
+                .await
+                .push_back(PlatformEvent::Message(ChatMessage {
+                    text: text.to_string(),
+                    sender: SenderInfo {
+                        user_id: "u1".into(),
+                        chat_id: chat_id.to_string(),
+                        chat_type: ChatType::Group,
+                    },
+                    attachments: vec![],
+                }));
         }
 
         fn sent(&self) -> Vec<(String, String)> {
@@ -1651,12 +1745,18 @@ mod tests {
         fn platform_name() -> &'static str {
             "mock"
         }
-        async fn send_message(&self, chat_id: &str, text: &str) -> robit_agent::error::Result<SendResult> {
+        async fn send_message(
+            &self,
+            chat_id: &str,
+            text: &str,
+        ) -> robit_agent::error::Result<SendResult> {
             self.sent
                 .lock()
                 .unwrap()
                 .push((chat_id.to_string(), text.to_string()));
-            Ok(SendResult { msg_id: "m1".into() })
+            Ok(SendResult {
+                msg_id: "m1".into(),
+            })
         }
         async fn send_message_best_effort(
             &self,
@@ -1678,7 +1778,10 @@ mod tests {
             }
         }
         async fn set_typing(&self, chat_id: &str, active: bool) -> robit_agent::error::Result<()> {
-            self.typing.lock().unwrap().push((chat_id.to_string(), active));
+            self.typing
+                .lock()
+                .unwrap()
+                .push((chat_id.to_string(), active));
             Ok(())
         }
     }
@@ -1697,7 +1800,10 @@ mod tests {
 
     #[test]
     fn annotated_text_appends_one_line_per_attachment() {
-        let atts = vec![att("text/csv", Some("a.csv")), att("image/png", Some("b.png"))];
+        let atts = vec![
+            att("text/csv", Some("a.csv")),
+            att("image/png", Some("b.png")),
+        ];
         let out = annotated_text("看看", &atts, std::path::Path::new("."));
         assert!(out.starts_with("看看\n"));
         assert_eq!(out.matches("[用户发送了").count(), 2);
@@ -1727,7 +1833,10 @@ mod tests {
 
     #[test]
     fn annotated_text_without_attachments_is_unchanged() {
-        assert_eq!(annotated_text("普通消息", &[], std::path::Path::new(".")), "普通消息");
+        assert_eq!(
+            annotated_text("普通消息", &[], std::path::Path::new(".")),
+            "普通消息"
+        );
     }
 
     #[test]
@@ -1770,10 +1879,7 @@ mod tests {
         .unwrap()
     }
 
-    fn make_manager(
-        working_dir: PathBuf,
-        config: RobitConfig,
-    ) -> ChatbotManager<MockPlatform> {
+    fn make_manager(working_dir: PathBuf, config: RobitConfig) -> ChatbotManager<MockPlatform> {
         let llm = Arc::new(LlmClient::from_config(&config, None).unwrap());
         ChatbotManager::new(
             MockPlatform::new(),
@@ -1871,7 +1977,11 @@ mod tests {
         .unwrap()
     }
 
-    fn mock_task(id: &str, chat_id: &str, next: Option<chrono::DateTime<chrono::Utc>>) -> ScheduledTask {
+    fn mock_task(
+        id: &str,
+        chat_id: &str,
+        next: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> ScheduledTask {
         let now = chrono::Utc::now();
         ScheduledTask {
             id: id.into(),
@@ -1932,8 +2042,15 @@ mod tests {
 
         manager.handle_context_command("group:9", "/context").await;
         let sent = manager.platform.sent();
-        let report = sent.iter().find(|(_, t)| t.contains("上下文 ·")).expect("应回复报告");
-        assert!(report.1.contains("65,536"), "窗口分母必须在场：{}", report.1);
+        let report = sent
+            .iter()
+            .find(|(_, t)| t.contains("上下文 ·"))
+            .expect("应回复报告");
+        assert!(
+            report.1.contains("65,536"),
+            "窗口分母必须在场：{}",
+            report.1
+        );
         assert!(report.1.contains("提示：/context detail"));
         // 中文渲染（RFC D11）
         assert!(report.1.contains("对话  0 轮"));
@@ -1941,13 +2058,19 @@ mod tests {
         // **核心契约（Q5）**：命令绝不能进对话档案
         let db = manager.db.lock().await;
         let rows = robit_agent::storage::load_chat_messages(&db, "s-ctx").unwrap();
-        assert!(rows.is_empty(), "/context 不该产生档案行，实际 {} 条", rows.len());
+        assert!(
+            rows.is_empty(),
+            "/context 不该产生档案行，实际 {} 条",
+            rows.len()
+        );
         drop(db);
 
         // detail 模式带分桶明细与自洽核对行。
         // 注意不能筛「分解」二字——summary 结尾的提示语「/context detail 看完整分解」
         // 也含它，会误命中第一条回复。
-        manager.handle_context_command("group:9", "/context detail").await;
+        manager
+            .handle_context_command("group:9", "/context detail")
+            .await;
         let detail = manager
             .platform
             .sent()
@@ -1958,7 +2081,9 @@ mod tests {
         assert!(detail.1.contains("限制  单次输出"));
 
         // 未识别子命令 → 列用法，不静默降级成 summary
-        manager.handle_context_command("group:9", "/context compact").await;
+        manager
+            .handle_context_command("group:9", "/context compact")
+            .await;
         assert!(manager
             .platform
             .sent()
@@ -2024,7 +2149,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = make_manager(dir.path().to_path_buf(), offline_config());
         assert!(manager.schedule.is_none());
-        manager.handle_schedule_command("group:1", "/schedule").await;
+        manager
+            .handle_schedule_command("group:1", "/schedule")
+            .await;
         let sent = manager.platform.sent();
         assert!(sent.iter().any(|(_, t)| t.contains("未启用")), "{:?}", sent);
     }
@@ -2035,35 +2162,73 @@ mod tests {
         let manager = make_manager(dir.path().to_path_buf(), schedule_config());
         let shared = manager.schedule.as_ref().expect("schedule enabled");
         let future = chrono::Utc::now() + chrono::TimeDelta::hours(1);
-        shared.store.insert(&mock_task("abcd1234-rest", "group:1", Some(future))).unwrap();
+        shared
+            .store
+            .insert(&mock_task("abcd1234-rest", "group:1", Some(future)))
+            .unwrap();
         // Another chat's task must stay invisible.
-        shared.store.insert(&mock_task("ffff9999-rest", "group:2", Some(future))).unwrap();
+        shared
+            .store
+            .insert(&mock_task("ffff9999-rest", "group:2", Some(future)))
+            .unwrap();
 
-        manager.handle_schedule_command("group:1", "/schedule").await;
+        manager
+            .handle_schedule_command("group:1", "/schedule")
+            .await;
         let sent = manager.platform.sent();
         let list = sent.iter().find(|(_, t)| t.contains("计划任务")).unwrap();
         assert!(list.1.contains("abcd1234"));
         assert!(!list.1.contains("ffff9999"));
 
-        manager.handle_schedule_command("group:1", "/schedule pause abcd").await;
-        let scope = TaskScope { source: "mock".into(), namespace: String::new(), chat_id: Some("group:1".into()) };
-        let t = shared.store.get_scoped("abcd1234-rest", &scope).unwrap().unwrap();
+        manager
+            .handle_schedule_command("group:1", "/schedule pause abcd")
+            .await;
+        let scope = TaskScope {
+            source: "mock".into(),
+            namespace: String::new(),
+            chat_id: Some("group:1".into()),
+        };
+        let t = shared
+            .store
+            .get_scoped("abcd1234-rest", &scope)
+            .unwrap()
+            .unwrap();
         assert_eq!(t.status, TaskStatus::Paused);
         assert!(t.next_run_at.is_none());
 
-        manager.handle_schedule_command("group:1", "/schedule resume abcd").await;
-        let t = shared.store.get_scoped("abcd1234-rest", &scope).unwrap().unwrap();
+        manager
+            .handle_schedule_command("group:1", "/schedule resume abcd")
+            .await;
+        let t = shared
+            .store
+            .get_scoped("abcd1234-rest", &scope)
+            .unwrap()
+            .unwrap();
         assert_eq!(t.status, TaskStatus::Active);
         assert!(t.next_run_at.is_some());
 
-        manager.handle_schedule_command("group:1", "/schedule delete abcd").await;
-        let t = shared.store.get_scoped("abcd1234-rest", &scope).unwrap().unwrap();
+        manager
+            .handle_schedule_command("group:1", "/schedule delete abcd")
+            .await;
+        let t = shared
+            .store
+            .get_scoped("abcd1234-rest", &scope)
+            .unwrap()
+            .unwrap();
         assert_eq!(t.status, TaskStatus::Deleted);
 
         // Ambiguous prefix is refused.
-        shared.store.insert(&mock_task("zzzz0001", "group:1", Some(future))).unwrap();
-        shared.store.insert(&mock_task("zzzz0002", "group:1", Some(future))).unwrap();
-        manager.handle_schedule_command("group:1", "/schedule pause zzzz").await;
+        shared
+            .store
+            .insert(&mock_task("zzzz0001", "group:1", Some(future)))
+            .unwrap();
+        shared
+            .store
+            .insert(&mock_task("zzzz0002", "group:1", Some(future)))
+            .unwrap();
+        manager
+            .handle_schedule_command("group:1", "/schedule pause zzzz")
+            .await;
         let sent = manager.platform.sent();
         assert!(sent.iter().any(|(_, t)| t.contains("多个任务")));
     }
@@ -2097,11 +2262,16 @@ mod tests {
             .expect("session created by injection");
         let messages = storage::get_messages(&conn, &session.id).unwrap();
         assert!(
-            messages.iter().any(|m| m.source.as_deref() == Some("scheduler")
-                && m.content.contains("[计划任务「任务fire-1」")
-                && m.content.contains("生成日报")),
+            messages
+                .iter()
+                .any(|m| m.source.as_deref() == Some("scheduler")
+                    && m.content.contains("[计划任务「任务fire-1」")
+                    && m.content.contains("生成日报")),
             "expected wrapped scheduler turn, got {:?}",
-            messages.iter().map(|m| (&m.source, &m.content)).collect::<Vec<_>>()
+            messages
+                .iter()
+                .map(|m| (&m.source, &m.content))
+                .collect::<Vec<_>>()
         );
         // Run row finalized as delivered.
         let store = ScheduleStore::open(&db_path).unwrap();
@@ -2114,7 +2284,10 @@ mod tests {
     async fn platform_sender_bridge_forwards_best_effort_to_the_adapter() {
         let dir = tempfile::tempdir().unwrap();
         let manager = make_manager(dir.path().to_path_buf(), offline_config());
-        manager.platform.skip_best_effort.store(true, Ordering::SeqCst);
+        manager
+            .platform
+            .skip_best_effort
+            .store(true, Ordering::SeqCst);
 
         let bridge = PlatformSenderBridge {
             platform: Arc::clone(&manager.platform),
@@ -2123,11 +2296,25 @@ mod tests {
 
         // Best-effort traffic must be *skipped*, not silently queued through
         // the plain `send` path (the trait's default implementation).
-        assert!(bridge.send_best_effort("chat", "hint").await.unwrap().is_none());
-        assert!(manager.platform.sent().is_empty(), "a skipped hint must not be sent");
+        assert!(bridge
+            .send_best_effort("chat", "hint")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            manager.platform.sent().is_empty(),
+            "a skipped hint must not be sent"
+        );
 
-        manager.platform.skip_best_effort.store(false, Ordering::SeqCst);
-        assert!(bridge.send_best_effort("chat", "hint").await.unwrap().is_some());
+        manager
+            .platform
+            .skip_best_effort
+            .store(false, Ordering::SeqCst);
+        assert!(bridge
+            .send_best_effort("chat", "hint")
+            .await
+            .unwrap()
+            .is_some());
         assert_eq!(manager.platform.sent().len(), 1);
     }
 
@@ -2411,11 +2598,16 @@ mod tests {
         assert!(!handle.message_tx.is_closed());
         drop(agents);
         let db = manager.db.lock().await;
-        let session = storage::find_session_by_chat_id(&db, "group:2", "mock", "").unwrap().unwrap();
+        let session = storage::find_session_by_chat_id(&db, "group:2", "mock", "")
+            .unwrap()
+            .unwrap();
         let messages = storage::get_messages(&db, &session.id).unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "你好");
-        assert!(messages[0].source.is_none(), "real message must have no marker");
+        assert!(
+            messages[0].source.is_none(),
+            "real message must have no marker"
+        );
     }
 
     #[tokio::test]
@@ -2457,7 +2649,10 @@ mod tests {
         assert!(!map.contains_key("idle"), "idle session must be evicted");
         assert!(!map.contains_key("dead"), "dead handle must be removed");
         assert!(map.contains_key("fresh"), "recent session must stay");
-        assert!(map.contains_key("busy"), "busy session must never be evicted");
+        assert!(
+            map.contains_key("busy"),
+            "busy session must never be evicted"
+        );
     }
 
     #[tokio::test]
@@ -2560,8 +2755,14 @@ mod tests {
         let manager_a = make_manager(dir.path().to_path_buf(), config_with_instance("inst-a"));
         let manager_b = make_manager(dir.path().to_path_buf(), config_with_instance("inst-b"));
 
-        manager_a.inject_message("group:dup", "from A", "scheduler").await.unwrap();
-        manager_b.inject_message("group:dup", "from B", "scheduler").await.unwrap();
+        manager_a
+            .inject_message("group:dup", "from A", "scheduler")
+            .await
+            .unwrap();
+        manager_b
+            .inject_message("group:dup", "from B", "scheduler")
+            .await
+            .unwrap();
 
         let db = manager_a.db.lock().await;
         let sa = storage::find_session_by_chat_id(&db, "group:dup", "mock", "inst-a")
@@ -2598,7 +2799,10 @@ mod tests {
         )
         .unwrap();
         let manager = make_manager(dir.path().to_path_buf(), config);
-        assert_eq!(manager.custom_prompt.as_deref(), Some("HOST PERSONA MARKER"));
+        assert_eq!(
+            manager.custom_prompt.as_deref(),
+            Some("HOST PERSONA MARKER")
+        );
 
         // Spawn a session and verify the system prompt carries the persona.
         let (_tx, _frontend) = manager

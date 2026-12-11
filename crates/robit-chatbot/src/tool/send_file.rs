@@ -77,7 +77,10 @@ impl Tool for SendFileTool {
 
         // Validate file exists
         if !file_path.exists() {
-            return Ok(ToolResult::error(format!("File not found: {}", file_path_str)));
+            return Ok(ToolResult::error(format!(
+                "File not found: {}",
+                file_path_str
+            )));
         }
         if !file_path.is_file() {
             return Ok(ToolResult::error(format!("Not a file: {}", file_path_str)));
@@ -133,9 +136,7 @@ fn classify_media_type(path: &str) -> &str {
         .to_lowercase();
 
     match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tiff" | "tif" => {
-            "image"
-        }
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tiff" | "tif" => "image",
         _ => "file",
     }
 }

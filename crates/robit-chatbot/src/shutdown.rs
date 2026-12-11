@@ -415,17 +415,21 @@ mod tests {
         const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
         // 两条臂并行跑（各自一个 OS 线程），总耗时压到约一个窗口，而不是两个。
-        let blocked = std::thread::spawn(|| teardown_with(WINDOW, |_rt| {
-            // 留一个 blocking 池里**不可取消**的长睡：这就是"有遗留阻塞读"的参照物。
-            std::mem::forget(tokio::task::spawn_blocking(|| {
-                std::thread::sleep(std::time::Duration::from_secs(30));
-            }));
-        }));
-        let clean = std::thread::spawn(|| teardown_with(WINDOW, |_rt| {
-            let token = CancellationToken::new();
-            let watch = spawn_shutdown_watch(token.clone());
-            watch.abort();
-        }));
+        let blocked = std::thread::spawn(|| {
+            teardown_with(WINDOW, |_rt| {
+                // 留一个 blocking 池里**不可取消**的长睡：这就是"有遗留阻塞读"的参照物。
+                std::mem::forget(tokio::task::spawn_blocking(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                }));
+            })
+        });
+        let clean = std::thread::spawn(|| {
+            teardown_with(WINDOW, |_rt| {
+                let token = CancellationToken::new();
+                let watch = spawn_shutdown_watch(token.clone());
+                watch.abort();
+            })
+        });
         let blocked = blocked.join().expect("对照臂线程不得 panic");
         let clean = clean.join().expect("被测臂线程不得 panic");
 

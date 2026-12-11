@@ -124,12 +124,12 @@ impl MarkdownFeatures {
     /// QQ Bot only supports very limited Markdown - use plain text fallback for most features.
     pub fn qq() -> Self {
         Self {
-            headings: false,      // Not supported
-            bold: false,          // Not supported
-            italic: false,        // Not supported
-            code_blocks: true,    // Supported
-            inline_code: false,   // Not supported
-            links: false,         // Not supported
+            headings: false,    // Not supported
+            bold: false,        // Not supported
+            italic: false,      // Not supported
+            code_blocks: true,  // Supported
+            inline_code: false, // Not supported
+            links: false,       // Not supported
             unordered_lists: false,
             ordered_lists: false,
             blockquotes: false,
@@ -491,7 +491,11 @@ pub trait PlatformAdapter: Send + Sync + 'static {
         media_type: &str,
     ) -> Result<SendResult> {
         let _ = file_url;
-        let label = if media_type == "image" { "📷" } else { "📎" };
+        let label = if media_type == "image" {
+            "📷"
+        } else {
+            "📎"
+        };
         let text = format!("{} {}", label, file_name);
         self.send_message(chat_id, &text).await
     }

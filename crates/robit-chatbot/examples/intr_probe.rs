@@ -31,10 +31,7 @@ async fn main() {
 
     token.cancelled().await;
 
-    let source = watch
-        .last_source()
-        .map(|s| s.as_str())
-        .unwrap_or("unknown");
+    let source = watch.last_source().map(|s| s.as_str()).unwrap_or("unknown");
     println!("SOURCE={source}");
     println!("GRACEFUL_DONE");
 

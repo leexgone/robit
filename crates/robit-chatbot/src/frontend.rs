@@ -62,11 +62,7 @@ pub trait PlatformSender: Send + Sync {
     ///
     /// The default implementation is an ordinary [`Self::send`], so the
     /// behavior of every existing sender is unchanged.
-    async fn send_best_effort(
-        &self,
-        chat_id: &str,
-        text: &str,
-    ) -> Result<Option<SendResult>> {
+    async fn send_best_effort(&self, chat_id: &str, text: &str) -> Result<Option<SendResult>> {
         self.send(chat_id, text).await.map(Some)
     }
     /// Edit a previously-sent message in place.
@@ -79,9 +75,20 @@ pub trait PlatformSender: Send + Sync {
         Ok(())
     }
     /// Upload a file to the platform. Returns the platform file URL/ID.
-    async fn upload_file(&self, chat_id: &str, file_path: &str, media_type: &str) -> Result<UploadResult>;
+    async fn upload_file(
+        &self,
+        chat_id: &str,
+        file_path: &str,
+        media_type: &str,
+    ) -> Result<UploadResult>;
     /// Send a media message (image/file) to a chat.
-    async fn send_media_message(&self, chat_id: &str, file_url: &str, file_name: &str, media_type: &str) -> Result<SendResult>;
+    async fn send_media_message(
+        &self,
+        chat_id: &str,
+        file_url: &str,
+        file_name: &str,
+        media_type: &str,
+    ) -> Result<SendResult>;
     /// Platform capabilities (drives streaming strategy).
     fn capabilities(&self) -> PlatformCaps;
 }
@@ -96,7 +103,12 @@ pub trait PlatformExt: Send + Sync {
     /// Upload a local file to the platform. Returns the platform identifier.
     async fn upload_file(&self, file_path: &str, media_type: &str) -> Result<UploadResult>;
     /// Send an already-uploaded media file to the chat.
-    async fn send_media_message(&self, file_url: &str, file_name: &str, media_type: &str) -> Result<SendResult>;
+    async fn send_media_message(
+        &self,
+        file_url: &str,
+        file_name: &str,
+        media_type: &str,
+    ) -> Result<SendResult>;
 }
 
 /// Per-session Frontend trait implementation for Bot platforms.
@@ -225,7 +237,9 @@ impl ChatbotFrontend {
         if let Err(e) = self.platform_sender.set_typing(&self.chat_id, on).await {
             tracing::warn!(
                 "[chatbot] set_typing({}) failed: chat_id='{}', error={}",
-                on, self.chat_id, e
+                on,
+                self.chat_id,
+                e
             );
         }
     }
@@ -284,7 +298,10 @@ impl ChatbotFrontend {
             None,
         ) {
             Ok(_) => {
-                tracing::debug!("Saved assistant message to DB: session_id={}", self.session_id);
+                tracing::debug!(
+                    "Saved assistant message to DB: session_id={}",
+                    self.session_id
+                );
                 let _ = robit_agent::storage::touch_session(&db, &self.session_id);
             }
             Err(e) => tracing::warn!("Failed to save assistant message: {}", e),
@@ -454,15 +471,21 @@ impl ChatbotFrontend {
 
     /// 整卡替换平台（`edits_in_place`）的 flush，设计 §6.6 + §2 反目标。
     ///
-    /// 两条口径：
+    /// 三条口径：
     /// 1. **回合内累积**：`buffer` 每次 flush 清空，`turn_text` 保留到回合结束；编辑载荷
     ///    取 `turn_text` 的全量（不是本次增量），否则已显示的前一段会被 PATCH 抹掉。
-    ///    长度/投影口径不变，仍只有 [`prepare_outbound`] 一处出口，取它的第一段
-    ///    （编辑型平台上它恒为一段——截断而不分段）。
-    /// 2. **编辑失败不回落 send**：一次失败即把本回合的编辑判死，剩余内容留在
-    ///    `turn_text` 里安静放弃（不再对同一条刷 PATCH，适配器侧 Task 10 也已经零请求拒）；
-    ///    只有回合收尾（`final_flush`）仍写不进去时才**补一条**兜底消息。一次回合最多一条：
-    ///    兜底之后 `turn_text` 在回合收尾处清零，再来一次收尾 flush 直接空转。
+    ///    长度/投影闸门仍只有 [`prepare_outbound`] 一处出口——但**溢出时把完整全文交给
+    ///    适配器**（`truncated=true` 即触发）：整卡替换平台上"一次成功的 send/edit = 那
+    ///    一整段全部上屏"由适配器保证（它会溢出续卡），基座若在交接前就砍掉尾巴，尾巴是
+    ///    被物理销毁的，任何适配器侧的补救都拿不回来。不溢出时载荷与改前逐字节相同。
+    /// 2. **编辑失败按错误族分流，不是"任何 Err 都判死"**（评审 I-2）：
+    ///    `is_conversation_not_ready()` ⇒ 这条写不进去，判死本回合编辑，之后不再对它刷
+    ///    PATCH（适配器侧也会零请求拒）；其余（限流 / internal / 未知 / 传输层）⇒ 瞬态，
+    ///    本次 PATCH 作废、下一次 flush 继续试，与设计 §6.3:186 及"适配器自己
+    ///    `Attempt::Rejected(err, None)` 绝不判死"的口径对齐。
+    /// 3. **收尾兜底只补没上屏的那一段**：`displayed` 记账已成功交给适配器的字符数，
+    ///    收尾时 `turn_text` 里 `skip(displayed)` 之后的残余才发出去；全都在屏幕上就一条
+    ///    都不发。一次回合最多一条兜底（发完 `turn_text` 在收尾处清零，再来一次空转）。
     async fn flush_in_place(&self, caps: &PlatformCaps, final_flush: bool) {
         let mut buffer = self.buffer.lock().await;
         let text = std::mem::take(&mut *buffer);
@@ -564,7 +587,8 @@ impl ChatbotFrontend {
                 }
                 Err(e) => tracing::warn!(
                     "[chatbot] failed to create card: chat_id='{}', error={}",
-                    self.chat_id, e
+                    self.chat_id,
+                    e
                 ),
             }
         }
@@ -577,14 +601,11 @@ impl ChatbotFrontend {
             if remainder.trim().is_empty() {
                 tracing::debug!(
                     "[chatbot] 回合收尾：已显示部分不必重复，无需兜底: chat_id='{}', displayed={}",
-                    self.chat_id, *displayed
+                    self.chat_id,
+                    *displayed
                 );
             } else {
-                match self
-                    .platform_sender
-                    .send(&self.chat_id, &remainder)
-                    .await
-                {
+                match self.platform_sender.send(&self.chat_id, &remainder).await {
                     Ok(res) => {
                         *last_msg_id = Some(res.msg_id);
                         *displayed = full_chars;
@@ -596,7 +617,8 @@ impl ChatbotFrontend {
                     }
                     Err(e) => tracing::warn!(
                         "[chatbot] 兜底发送也失败: chat_id='{}', error={}",
-                        self.chat_id, e
+                        self.chat_id,
+                        e
                     ),
                 }
             }
@@ -639,7 +661,8 @@ impl ChatbotFrontend {
         if self.hint_policy == HintPolicy::Off {
             tracing::trace!(
                 "[chatbot] progress hint suppressed by policy: chat_id='{}', tool='{}'",
-                self.chat_id, tool_name
+                self.chat_id,
+                tool_name
             );
             return;
         }
@@ -662,21 +685,29 @@ impl ChatbotFrontend {
         };
 
         if self.hint_policy == HintPolicy::BestEffort {
-            match self.platform_sender.send_best_effort(&self.chat_id, &hint).await {
+            match self
+                .platform_sender
+                .send_best_effort(&self.chat_id, &hint)
+                .await
+            {
                 Ok(Some(res)) => {
                     *self.last_msg_id.lock().await = Some(res.msg_id);
                     tracing::trace!(
                         "[chatbot] progress hint sent: chat_id='{}', tool='{}'",
-                        self.chat_id, tool_name
+                        self.chat_id,
+                        tool_name
                     );
                 }
                 Ok(None) => tracing::trace!(
                     "[chatbot] progress hint skipped (platform throttled): chat_id='{}', tool='{}'",
-                    self.chat_id, tool_name
+                    self.chat_id,
+                    tool_name
                 ),
                 Err(e) => tracing::warn!(
                     "[chatbot] failed to send progress hint: chat_id='{}', tool='{}', error={}",
-                    self.chat_id, tool_name, e
+                    self.chat_id,
+                    tool_name,
+                    e
                 ),
             }
             return;
@@ -687,12 +718,15 @@ impl ChatbotFrontend {
                 *self.last_msg_id.lock().await = Some(res.msg_id);
                 tracing::trace!(
                     "[chatbot] progress hint sent: chat_id='{}', tool='{}'",
-                    self.chat_id, tool_name
+                    self.chat_id,
+                    tool_name
                 );
             }
             Err(e) => tracing::warn!(
                 "[chatbot] failed to send progress hint: chat_id='{}', tool='{}', error={}",
-                self.chat_id, tool_name, e
+                self.chat_id,
+                tool_name,
+                e
             ),
         }
     }
@@ -716,7 +750,8 @@ impl Frontend for ChatbotFrontend {
                 // Count only — a per-delta trace line floods the log file;
                 // `log_thinking_summary` emits one line at end of turn.
                 self.thinking_deltas.fetch_add(1, Ordering::Relaxed);
-                self.thinking_bytes.fetch_add(delta.len(), Ordering::Relaxed);
+                self.thinking_bytes
+                    .fetch_add(delta.len(), Ordering::Relaxed);
             }
             AgentEvent::ToolCallRequested { name, .. } => {
                 self.busy.store(true, Ordering::Relaxed);
@@ -734,21 +769,22 @@ impl Frontend for ChatbotFrontend {
                     self.send_progress_hint(&name).await;
                 }
             }
-            AgentEvent::ToolCallResult { tool_call_id, ref result } => {
+            AgentEvent::ToolCallResult {
+                tool_call_id,
+                ref result,
+            } => {
                 // Async task started: in manual mode (no progress hint was
                 // sent for this call) tell the user the task is running in the
                 // background. In auto-approve mode the ToolCallRequested hint
                 // already covered "working on it".
                 if result.is_pending && !self.auto_approve {
                     let task_id = result.pending_task_id.as_deref().unwrap_or("?");
-                    let msg = format!(
-                        "🎨 后台任务已启动(task_id={}),完成后自动通知",
-                        task_id
-                    );
+                    let msg = format!("🎨 后台任务已启动(task_id={}),完成后自动通知", task_id);
                     if let Err(e) = self.platform_sender.send(&self.chat_id, &msg).await {
                         tracing::warn!(
                             "[chatbot] failed to send async-task hint: chat_id='{}', error={}",
-                            self.chat_id, e
+                            self.chat_id,
+                            e
                         );
                     }
                 }
@@ -773,7 +809,8 @@ impl Frontend for ChatbotFrontend {
             AgentEvent::Error(e) => {
                 tracing::trace!(
                     "[chatbot] Error received: chat_id='{}', error={}",
-                    self.chat_id, e
+                    self.chat_id,
+                    e
                 );
                 self.flush_buffer(true).await;
                 self.log_thinking_summary();
@@ -805,7 +842,8 @@ impl Frontend for ChatbotFrontend {
                 if let Err(e) = self.platform_sender.send(&self.chat_id, &text).await {
                     tracing::warn!(
                         "[chatbot] failed to send context report: chat_id='{}', error={}",
-                        self.chat_id, e
+                        self.chat_id,
+                        e
                     );
                 }
             }
@@ -827,7 +865,9 @@ impl Frontend for ChatbotFrontend {
                 // as usual. Traced so fires are observable in logs.
                 tracing::trace!(
                     "[chatbot] ScheduledTaskFired: chat_id='{}', task_id='{}', title='{}'",
-                    self.chat_id, task_id, title
+                    self.chat_id,
+                    task_id,
+                    title
                 );
             }
         }
@@ -969,7 +1009,11 @@ mod tests {
         }
         fn new_feishu_editing(edit_ok: bool) -> Arc<Self> {
             Self::with_edit_fail(
-                if edit_ok { EditFail::Never } else { EditFail::Transient },
+                if edit_ok {
+                    EditFail::Never
+                } else {
+                    EditFail::Transient
+                },
                 if edit_ok { usize::MAX } else { 0 },
             )
         }
@@ -1012,7 +1056,12 @@ mod tests {
             })
         }
         fn sent_texts(&self) -> Vec<String> {
-            self.sent.lock().unwrap().iter().map(|(_, t)| t.clone()).collect()
+            self.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, t)| t.clone())
+                .collect()
         }
         /// 记录的编辑载荷（丢掉 chat_id / msg_id，专看送了什么文本）。
         fn edit_texts(&self) -> Vec<String> {
@@ -1048,11 +1097,7 @@ mod tests {
                 msg_id: format!("msg-{}", self.sent.lock().unwrap().len()),
             })
         }
-        async fn send_best_effort(
-            &self,
-            chat_id: &str,
-            text: &str,
-        ) -> Result<Option<SendResult>> {
+        async fn send_best_effort(&self, chat_id: &str, text: &str) -> Result<Option<SendResult>> {
             if self.skip_best_effort {
                 return Ok(None);
             }
@@ -1085,7 +1130,10 @@ mod tests {
             })
         }
         async fn set_typing(&self, chat_id: &str, active: bool) -> Result<()> {
-            self.typing.lock().unwrap().push((chat_id.to_string(), active));
+            self.typing
+                .lock()
+                .unwrap()
+                .push((chat_id.to_string(), active));
             if self.fail_typing {
                 return Err(robit_agent::AgentError::InternalError(
                     "typing unavailable".into(),
@@ -1093,7 +1141,12 @@ mod tests {
             }
             Ok(())
         }
-        async fn upload_file(&self, _chat_id: &str, _file_path: &str, _media_type: &str) -> Result<UploadResult> {
+        async fn upload_file(
+            &self,
+            _chat_id: &str,
+            _file_path: &str,
+            _media_type: &str,
+        ) -> Result<UploadResult> {
             Ok(UploadResult {
                 file_id: "mock-file-id".into(),
                 url: "/mock/upload.png".into(),
@@ -1106,10 +1159,10 @@ mod tests {
             file_name: &str,
             media_type: &str,
         ) -> Result<SendResult> {
-            self.sent
-                .lock()
-                .unwrap()
-                .push((chat_id.to_string(), format!("[media:{}] {}", media_type, file_name)));
+            self.sent.lock().unwrap().push((
+                chat_id.to_string(),
+                format!("[media:{}] {}", media_type, file_name),
+            ));
             Ok(SendResult {
                 msg_id: format!("msg-{}", self.sent.lock().unwrap().len()),
             })
@@ -1120,7 +1173,10 @@ mod tests {
     }
 
     async fn make_frontend(sender: Arc<dyn PlatformSender>, auto_approve: bool) -> ChatbotFrontend {
-        let confirmer = Arc::new(Confirmer::new(sender.clone(), std::time::Duration::from_secs(60)));
+        let confirmer = Arc::new(Confirmer::new(
+            sender.clone(),
+            std::time::Duration::from_secs(60),
+        ));
         // 创建一个内存中的 SQLite 连接用于测试
         let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
         // 初始化数据库 schema
@@ -1134,7 +1190,7 @@ mod tests {
             sender,
             confirmer,
             db,
-            auto_approve
+            auto_approve,
         )
     }
 
@@ -1143,8 +1199,12 @@ mod tests {
         let sender = MockSender::new_with_edit(false);
         let fe = make_frontend(sender.clone(), false).await;
         // Text deltas only accumulate, nothing is sent until TurnComplete.
-        fe.on_event(AgentEvent::TextDelta("你好".to_string())).await.unwrap();
-        fe.on_event(AgentEvent::TextDelta("世界".to_string())).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("你好".to_string()))
+            .await
+            .unwrap();
+        fe.on_event(AgentEvent::TextDelta("世界".to_string()))
+            .await
+            .unwrap();
         assert!(sender.sent_texts().is_empty());
         // Nothing sent until TurnComplete.
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
@@ -1156,7 +1216,9 @@ mod tests {
     async fn turn_complete_flushes_accumulated_text() {
         let sender = MockSender::new_with_edit(false);
         let fe = make_frontend(sender.clone(), false).await;
-        fe.on_event(AgentEvent::TextDelta("一段未被刷新的文本".to_string())).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("一段未被刷新的文本".to_string()))
+            .await
+            .unwrap();
         assert!(sender.sent_texts().is_empty());
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
         assert_eq!(sender.sent_texts().len(), 1);
@@ -1167,17 +1229,21 @@ mod tests {
     async fn progress_hint_rate_limited_per_turn() {
         let sender = MockSender::new_with_edit(false);
         let fe = make_frontend(sender.clone(), true).await; // auto_approve
-        // Two tool calls in one turn — only one hint should be sent.
+                                                            // Two tool calls in one turn — only one hint should be sent.
         fe.on_event(AgentEvent::ToolCallRequested {
             tool_call_id: "tc1".into(),
             name: "bash".into(),
             arguments: "{}".into(),
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         fe.on_event(AgentEvent::ToolCallRequested {
             tool_call_id: "tc2".into(),
             name: "read".into(),
             arguments: "{}".into(),
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let hints: Vec<_> = sender
             .sent_texts()
             .into_iter()
@@ -1194,14 +1260,18 @@ mod tests {
             tool_call_id: "tc1".into(),
             name: "bash".into(),
             arguments: "{}".into(),
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
         // After TurnComplete, a new tool call should send another hint.
         fe.on_event(AgentEvent::ToolCallRequested {
             tool_call_id: "tc2".into(),
             name: "bash".into(),
             arguments: "{}".into(),
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let hints: Vec<_> = sender
             .sent_texts()
             .into_iter()
@@ -1218,7 +1288,9 @@ mod tests {
             tool_call_id: "tc1".into(),
             name: "bash".into(),
             arguments: "{}".into(),
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         // No progress hint in manual mode (Confirmer sends the prompt instead).
         assert!(!sender.sent_texts().iter().any(|t| t.contains("正在")));
     }
@@ -1233,12 +1305,19 @@ mod tests {
             tool_call_id: "tc1".into(),
             name: "bash".into(),
             arguments: "{}".into(),
-        }).await.unwrap();
-        fe.on_event(AgentEvent::TextDelta("答案".into())).await.unwrap();
+        })
+        .await
+        .unwrap();
+        fe.on_event(AgentEvent::TextDelta("答案".into()))
+            .await
+            .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
 
         let texts = sender.sent_texts();
-        assert!(!texts.iter().any(|t| t.contains("正在")), "hint must not be sent: {texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("正在")),
+            "hint must not be sent: {texts:?}"
+        );
         assert_eq!(texts.len(), 1, "the final answer is still delivered");
         assert!(texts[0].contains("答案"));
     }
@@ -1253,12 +1332,19 @@ mod tests {
             tool_call_id: "tc1".into(),
             name: "bash".into(),
             arguments: "{}".into(),
-        }).await.unwrap();
-        fe.on_event(AgentEvent::TextDelta("答案".into())).await.unwrap();
+        })
+        .await
+        .unwrap();
+        fe.on_event(AgentEvent::TextDelta("答案".into()))
+            .await
+            .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
 
         let texts = sender.sent_texts();
-        assert!(!texts.iter().any(|t| t.contains("正在")), "hint must be skipped: {texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("正在")),
+            "hint must be skipped: {texts:?}"
+        );
         assert_eq!(texts.len(), 1);
         assert!(texts[0].contains("答案"));
     }
@@ -1273,7 +1359,9 @@ mod tests {
             tool_call_id: "tc1".into(),
             name: "bash".into(),
             arguments: "{}".into(),
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert!(sender.sent_texts().iter().any(|t| t.contains("正在")));
     }
 
@@ -1349,7 +1437,9 @@ mod tests {
         let result = prepare_outbound(&text, &caps);
         assert_eq!(result.segments[0].chars().count(), 200);
         // All original content preserved across segments (minus truncation marker).
-        let concat: String = result.segments.iter()
+        let concat: String = result
+            .segments
+            .iter()
             .map(|s| s.replace(crate::outbound::TRUNCATION_MARKER, ""))
             .collect();
         assert_eq!(concat, text);
@@ -1367,7 +1457,9 @@ mod tests {
     async fn long_reply_is_split_into_bounded_segments_without_edit() {
         let sender = MockSender::new_with_edit(false); // 2000-char cap, no edit
         let fe = make_frontend(sender.clone(), false).await;
-        fe.on_event(AgentEvent::TextDelta("a".repeat(7000))).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("a".repeat(7000)))
+            .await
+            .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
 
         let texts = sender.sent_texts();
@@ -1381,7 +1473,9 @@ mod tests {
     async fn long_reply_stays_one_message_when_edit_is_supported() {
         let sender = MockSender::new_with_edit(true);
         let fe = make_frontend(sender.clone(), false).await;
-        fe.on_event(AgentEvent::TextDelta("a".repeat(7000))).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("a".repeat(7000)))
+            .await
+            .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
 
         let texts = sender.sent_texts();
@@ -1400,8 +1494,12 @@ mod tests {
             tool_call_id: "tc1".into(),
             name: "bash".into(),
             arguments: "{}".into(),
-        }).await.unwrap();
-        fe.on_event(AgentEvent::TextDelta("最终答案".into())).await.unwrap();
+        })
+        .await
+        .unwrap();
+        fe.on_event(AgentEvent::TextDelta("最终答案".into()))
+            .await
+            .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
 
         // One message (the hint), edited in place into the answer: no extra
@@ -1565,7 +1663,9 @@ mod tests {
         let fe = make_frontend(sender.clone(), false).await;
         let cap = PlatformCaps::feishu().max_message_length;
         let full = "甲".repeat(cap + 2_000);
-        fe.on_event(AgentEvent::TextDelta(full.clone())).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta(full.clone()))
+            .await
+            .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
 
         let sent = sender.sent_texts();
@@ -1585,7 +1685,9 @@ mod tests {
         let sender = MockSender::new_feishu();
         let fe = make_frontend(sender.clone(), false).await;
         let text = "| 持仓 | 现价 |\n|---|---|\n| 贵州茅台 | 105.00 |\n";
-        fe.on_event(AgentEvent::TextDelta(text.into())).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta(text.into()))
+            .await
+            .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
         let expected = prepare_outbound(text, &PlatformCaps::feishu())
             .segments
@@ -1667,7 +1769,11 @@ mod tests {
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
         let expect = "段0段1段2段3";
         assert_eq!(
-            sender.sent_texts().iter().filter(|t| t.as_str() == expect).count(),
+            sender
+                .sent_texts()
+                .iter()
+                .filter(|t| t.as_str() == expect)
+                .count(),
             1,
             "收尾兜底最多一条: {:?}",
             sender.sent_texts()
@@ -1687,7 +1793,11 @@ mod tests {
                 .unwrap();
             fe.on_event(tool_call(&format!("tc{i}"))).await.unwrap();
         }
-        assert_eq!(sender.edit_texts().len(), 3, "internal 族不得判死，要一刷一试");
+        assert_eq!(
+            sender.edit_texts().len(),
+            3,
+            "internal 族不得判死，要一刷一试"
+        );
         assert!(
             !*fe.edit_broken.lock().await,
             "internal 族不得判死，要一刷一试"
@@ -1706,14 +1816,18 @@ mod tests {
         let sender = MockSender::new_feishu_edit_once_then_refused();
         let fe = make_frontend(sender.clone(), true).await;
         fe.on_event(tool_call("tc1")).await.unwrap(); // 建卡
-        fe.on_event(AgentEvent::TextDelta("A".into())).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("A".into()))
+            .await
+            .unwrap();
         fe.on_event(tool_call("tc2")).await.unwrap(); // 这次 PATCH 成功 ⇒ A 已上屏
         assert_eq!(
             sender.edit_texts(),
             vec!["A".to_string()],
             "前置条件：第一次编辑必须真的成功过（A 已经在屏幕上）"
         );
-        fe.on_event(AgentEvent::TextDelta("B".into())).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("B".into()))
+            .await
+            .unwrap();
         fe.on_event(tool_call("tc3")).await.unwrap(); // 这次被判死 ⇒ B 没上屏
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
 
@@ -1992,7 +2106,9 @@ mod tests {
         // Plain text takes the fast path: no trailing newline, no changes.
         let sender = MockSender::new_wechat();
         let fe = make_frontend(sender.clone(), false).await;
-        fe.on_event(AgentEvent::TextDelta("你好世界".into())).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("你好世界".into()))
+            .await
+            .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
         assert_eq!(sender.sent_texts(), vec!["你好世界".to_string()]);
     }
@@ -2014,10 +2130,15 @@ mod tests {
     async fn error_sends_error_message() {
         let sender = MockSender::new_with_edit(false);
         let fe = make_frontend(sender.clone(), false).await;
-        fe.on_event(AgentEvent::Error(robit_agent::AgentError::ToolError("boom".into())))
-            .await
-            .unwrap();
-        assert!(sender.sent_texts().iter().any(|t| t.contains("Error") && t.contains("boom")));
+        fe.on_event(AgentEvent::Error(robit_agent::AgentError::ToolError(
+            "boom".into(),
+        )))
+        .await
+        .unwrap();
+        assert!(sender
+            .sent_texts()
+            .iter()
+            .any(|t| t.contains("Error") && t.contains("boom")));
     }
 
     // ------------------------------------------------------------------
@@ -2027,35 +2148,53 @@ mod tests {
     #[tokio::test]
     async fn typing_lights_on_turn_start_and_off_on_complete() {
         let sender = MockSender::new_with_edit(false);
-        let fe = make_frontend(sender.clone(), false).await.with_typing_enabled(true);
+        let fe = make_frontend(sender.clone(), false)
+            .await
+            .with_typing_enabled(true);
         fe.notify_turn_started().await;
-        fe.on_event(AgentEvent::TextDelta("你好".into())).await.unwrap();
-        fe.on_event(AgentEvent::TextDelta("世界".into())).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("你好".into()))
+            .await
+            .unwrap();
+        fe.on_event(AgentEvent::TextDelta("世界".into()))
+            .await
+            .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
         assert_eq!(
             sender.typing_calls(),
-            vec![("group:1".to_string(), true), ("group:1".to_string(), false)]
+            vec![
+                ("group:1".to_string(), true),
+                ("group:1".to_string(), false)
+            ]
         );
     }
 
     #[tokio::test]
     async fn typing_off_on_error() {
         let sender = MockSender::new_with_edit(false);
-        let fe = make_frontend(sender.clone(), false).await.with_typing_enabled(true);
-        fe.notify_turn_started().await;
-        fe.on_event(AgentEvent::Error(robit_agent::AgentError::ToolError("boom".into())))
+        let fe = make_frontend(sender.clone(), false)
             .await
-            .unwrap();
+            .with_typing_enabled(true);
+        fe.notify_turn_started().await;
+        fe.on_event(AgentEvent::Error(robit_agent::AgentError::ToolError(
+            "boom".into(),
+        )))
+        .await
+        .unwrap();
         assert_eq!(
             sender.typing_calls(),
-            vec![("group:1".to_string(), true), ("group:1".to_string(), false)]
+            vec![
+                ("group:1".to_string(), true),
+                ("group:1".to_string(), false)
+            ]
         );
     }
 
     #[tokio::test]
     async fn typing_off_even_when_answer_is_empty() {
         let sender = MockSender::new_with_edit(false);
-        let fe = make_frontend(sender.clone(), false).await.with_typing_enabled(true);
+        let fe = make_frontend(sender.clone(), false)
+            .await
+            .with_typing_enabled(true);
         fe.notify_turn_started().await;
         // No deltas at all: flush sends nothing, but the indicator must still
         // be cancelled — turn end must not depend on a reply being delivered.
@@ -2063,28 +2202,40 @@ mod tests {
         assert!(sender.sent_texts().is_empty());
         assert_eq!(
             sender.typing_calls(),
-            vec![("group:1".to_string(), true), ("group:1".to_string(), false)]
+            vec![
+                ("group:1".to_string(), true),
+                ("group:1".to_string(), false)
+            ]
         );
     }
 
     #[tokio::test]
     async fn typing_dedupes_repeated_events() {
         let sender = MockSender::new_with_edit(false);
-        let fe = make_frontend(sender.clone(), true).await.with_typing_enabled(true);
+        let fe = make_frontend(sender.clone(), true)
+            .await
+            .with_typing_enabled(true);
         fe.notify_turn_started().await;
         for i in 0..5 {
-            fe.on_event(AgentEvent::TextDelta(format!("d{i}"))).await.unwrap();
+            fe.on_event(AgentEvent::TextDelta(format!("d{i}")))
+                .await
+                .unwrap();
             fe.on_event(AgentEvent::ToolCallRequested {
                 tool_call_id: format!("tc{i}"),
                 name: "bash".into(),
                 arguments: "{}".into(),
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
         }
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
         // Exactly one transition each way despite 10 re-asserting events.
         assert_eq!(
             sender.typing_calls(),
-            vec![("group:1".to_string(), true), ("group:1".to_string(), false)]
+            vec![
+                ("group:1".to_string(), true),
+                ("group:1".to_string(), false)
+            ]
         );
     }
 
@@ -2093,7 +2244,9 @@ mod tests {
         let sender = MockSender::new_with_edit(false);
         let fe = make_frontend(sender.clone(), true).await; // default: disabled
         fe.notify_turn_started().await;
-        fe.on_event(AgentEvent::TextDelta("答案".into())).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("答案".into()))
+            .await
+            .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
         assert!(sender.typing_calls().is_empty());
         // The answer path is untouched.
@@ -2103,9 +2256,13 @@ mod tests {
     #[tokio::test]
     async fn typing_hook_error_does_not_fail_the_turn() {
         let sender = MockSender::new_failing_typing();
-        let fe = make_frontend(sender.clone(), false).await.with_typing_enabled(true);
+        let fe = make_frontend(sender.clone(), false)
+            .await
+            .with_typing_enabled(true);
         fe.notify_turn_started().await;
-        fe.on_event(AgentEvent::TextDelta("答案".into())).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("答案".into()))
+            .await
+            .unwrap();
         fe.on_event(AgentEvent::TurnComplete).await.unwrap();
         // Hook errors are swallowed; the answer is still delivered.
         assert_eq!(sender.sent_texts(), vec!["答案".to_string()]);
@@ -2115,7 +2272,9 @@ mod tests {
     #[tokio::test]
     async fn typing_no_pause_in_auto_approve_mode() {
         let sender = MockSender::new_with_edit(false);
-        let fe = make_frontend(sender.clone(), true).await.with_typing_enabled(true);
+        let fe = make_frontend(sender.clone(), true)
+            .await
+            .with_typing_enabled(true);
         fe.notify_turn_started().await;
         let info = ToolCallInfo {
             id: "tc1".into(),
@@ -2131,7 +2290,9 @@ mod tests {
     async fn typing_pauses_while_awaiting_manual_confirmation() {
         let sender = MockSender::new_with_edit(false);
         let fe = Arc::new(
-            make_frontend(sender.clone(), false).await.with_typing_enabled(true),
+            make_frontend(sender.clone(), false)
+                .await
+                .with_typing_enabled(true),
         );
         fe.notify_turn_started().await;
         let info = ToolCallInfo {
@@ -2154,7 +2315,10 @@ mod tests {
         assert!(prompt_seen, "confirmation prompt must be sent");
         assert_eq!(
             sender.typing_calls(),
-            vec![("group:1".to_string(), true), ("group:1".to_string(), false)],
+            vec![
+                ("group:1".to_string(), true),
+                ("group:1".to_string(), false)
+            ],
             "typing must be off while waiting for the user"
         );
 
@@ -2210,5 +2374,4 @@ mod tests {
         assert!(!PlatformCaps::qq().edits_in_place);
         assert!(!PlatformCaps::wechat().edits_in_place);
     }
-
 }
