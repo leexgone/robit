@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use robit_agent::error::{AgentError, Result};
+use robit_agent::error::{AgentError, NotReadyReason, Result};
 use robit_chatbot::adapter::{PlatformAdapter, PlatformCaps, SendResult, UploadResult};
 use robit_chatbot::throttle::{SendLimiter, ThrottleError, WaitMode};
 use serde_json::Value;
@@ -85,6 +85,14 @@ impl OutboundMsg {
     #[cfg(test)]
     fn card() -> Self {
         Self::new(OutboundKind::Card, String::new())
+    }
+
+    /// 测试用：登记一张**已判死**的卡（I-2 的 not-ready 族用例）。
+    #[cfg(test)]
+    fn unusable() -> Self {
+        let mut m = Self::card();
+        m.kind = OutboundKind::Unusable;
+        m
     }
 }
 
@@ -478,7 +486,14 @@ impl FeishuPlatformAdapter {
             }
             Reject::NotWritable(reason) => {
                 warn!("{diag}; not-writable: {reason}");
-                AgentError::InternalError(format!("{diag}; not-writable: {reason}"))
+                // 设计 §6.4 与 CLAUDE.md 的出站分族纪律：**等/重启/原样重发同样无效**
+                // 的那一族必须报成 `ConversationNotReady`，不是 `InternalError`。
+                // 基座 `flush_in_place` 正是靠这个谓词决定"本回合编辑判死"（评审 I-2）——
+                // 报成 InternalError 会被当成瞬态，每帧白撞一次 PATCH。
+                AgentError::ConversationNotReady {
+                    reason: NotReadyReason::SessionExpired,
+                    message: format!("{diag}; not-writable: {reason}"),
+                }
             }
             Reject::Permanent(reason) => {
                 error!("{diag}; our-bug: {reason}");
@@ -860,6 +875,19 @@ impl FeishuPlatformAdapter {
 impl FeishuPlatformAdapter {
     /// 原地编辑卡片。**绝不回落成 send**（§2 反目标），走**节流面 2**
     /// （per-message 节拍），**从不碰 per-chat 令牌桶**（裁定 4/5）。
+    /// 适配器**主动拒绝编辑**时交给宿主的错误：一律是"这条写不进去"族
+    /// （`is_conversation_not_ready() == true`、`is_rate_limited() == false`）。
+    ///
+    /// 这三个分支（未知 id / 媒体消息 / 已判死）的共同点是"再试一万次也不会变成可写"，
+    /// 所以它们必须落进基座 `flush_in_place` 认得的那一族（评审 I-2）——报成
+    /// `InternalError` 会被当成瞬态，基座就每帧都来撞一次零请求的拒绝。
+    fn edit_refused(chat_id: &str, detail: String) -> AgentError {
+        AgentError::ConversationNotReady {
+            reason: NotReadyReason::SessionExpired,
+            message: format!("feishu: edit refused: chat_id={chat_id} {detail}"),
+        }
+    }
+
     pub(crate) async fn edit_card(&self, chat_id: &str, msg_id: &str, text: &str) -> Result<()> {
         let at_prefix = {
             let registry = self.outbound_msgs.lock().await;
@@ -867,24 +895,26 @@ impl FeishuPlatformAdapter {
                 // 未知 id：我们没发过它。不猜形态、不打 PATCH（会撞 230071），
                 // 也**绝不**因此发一条新消息。
                 None => {
-                    return Err(internal(format!(
-                        "feishu: edit refused: chat_id={chat_id} 的 msg_id 不是本适配器发出的\
-                         （未知 id 一律拒绝编辑）"
-                    )));
+                    return Err(Self::edit_refused(
+                        chat_id,
+                        "msg_id 不是本适配器发出的（未知 id 一律拒绝编辑）".to_string(),
+                    ));
                 }
                 Some(msg) if msg.kind == OutboundKind::Media => {
                     // 这条从来就不是卡片，不是"被判死"——文案要说清原因，否则运维会去查
                     // 一个根本不存在的拒绝码。
-                    return Err(internal(format!(
-                        "feishu: edit refused: chat_id={chat_id} msg_id={msg_id} 是媒体消息\
-                         （image/file），飞书没有媒体消息的原地更新接口"
-                    )));
+                    return Err(Self::edit_refused(
+                        chat_id,
+                        format!(
+                            "msg_id={msg_id} 是媒体消息（image/file），飞书没有媒体消息的原地更新接口"
+                        ),
+                    ));
                 }
                 Some(msg) if msg.kind == OutboundKind::Unusable => {
-                    return Err(internal(format!(
-                        "feishu: edit refused: chat_id={chat_id} msg_id={msg_id} 编辑已被判死\
-                         （不可写/永久族），本条不再发 PATCH"
-                    )));
+                    return Err(Self::edit_refused(
+                        chat_id,
+                        format!("msg_id={msg_id} 编辑已被判死（不可写/永久族），本条不再发 PATCH"),
+                    ));
                 }
                 Some(msg) => msg.at_prefix.clone(),
             }
@@ -1149,6 +1179,58 @@ mod tests {
             chat_id.to_string(),
             InboundRef::new(Some(msg_id), Some(open)),
         );
+    }
+
+    /// **I-2 的生产者半边**：飞书的"写不进去"族必须报成 `ConversationNotReady`，
+    /// 基座 `flush_in_place` 才认得它（报成 `InternalError` 会被当瞬态，每帧白撞一次）。
+    ///
+    /// 断言的比较对象是 `AgentError` 的两个族谓词，不是错误文案。
+    #[tokio::test]
+    async fn refused_edits_surface_as_conversation_not_ready() {
+        let server = fake_feishu().await;
+        let adapter = outbound_adapter(&server);
+        // 未登记的 id：零请求拒绝，但族必须是 not-ready（不是 internal、不是限流）。
+        let unknown = adapter
+            .edit_message("chat:oc_nr", "om_never_1", "x")
+            .await
+            .expect_err("未知 id 不可编辑");
+        assert!(
+            unknown.is_conversation_not_ready(),
+            "未知 id 的拒绝要说清楚「写不进去」: {unknown:?}"
+        );
+        assert!(!unknown.is_rate_limited(), "{unknown}");
+
+        // 已判死的卡：同样 not-ready。
+        adapter
+            .outbound_msgs
+            .lock()
+            .await
+            .insert("om_dead_1".to_string(), OutboundMsg::unusable());
+        let dead = adapter
+            .edit_message("chat:oc_nr", "om_dead_1", "x")
+            .await
+            .expect_err("判死的卡不可编辑");
+        assert!(dead.is_conversation_not_ready(), "{dead:?}");
+
+        // 平台真的回不可写码（230002）时，send 侧同样带族出去。
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "code": 230002, "msg": "Bot should be in the chat"
+            })))
+            .mount(&server)
+            .await;
+        let nowrite = adapter
+            .send_message("chat:oc_nr", "机器人不在群里")
+            .await
+            .expect_err("230002 必须报错");
+        assert!(
+            nowrite.is_conversation_not_ready(),
+            "不可写族要能被宿主按族处置: {nowrite:?}"
+        );
+        assert!(!nowrite.is_rate_limited(), "{nowrite}");
+        assert!(nowrite.to_string().contains("not-writable"), "{nowrite}");
+        assert!(nowrite.to_string().contains("230002"), "{nowrite}");
     }
 
     #[tokio::test]
@@ -1561,7 +1643,12 @@ mod tests {
             .expect_err("230002 必须报错");
         // 裁定 5 的硬点：不可写族**不是**限流，宿主不能拿"等一会儿再试"处置它。
         assert!(!err.is_rate_limited(), "230002 绝不能报成可重试: {err}");
-        assert!(matches!(err, AgentError::InternalError(_)), "got {err:?}");
+        // 评审 I-2：它得是宿主按族处置得用的那一族 —— `ConversationNotReady`
+        // （旧实现报 InternalError，基座只会当成瞬态，每帧白撞一次 PATCH）。
+        assert!(
+            matches!(err, AgentError::ConversationNotReady { .. }),
+            "got {err:?}"
+        );
         let text = err.to_string();
         assert!(text.contains("230002"), "诊断要带平台 code: {text}");
         assert!(text.contains("chat:oc_nowrite"), "诊断要带 chat_id: {text}");

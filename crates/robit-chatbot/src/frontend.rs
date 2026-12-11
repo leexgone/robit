@@ -123,9 +123,17 @@ pub struct ChatbotFrontend {
     /// `turn_text` 跨 flush 累积，回合结束（TurnComplete / Error / 硬中止）清零。
     /// 只有 `edits_in_place` 的平台会往里写——PATCH 整卡替换，载荷必须带全量。
     turn_text: Mutex<String>,
-    /// 本回合的 in-place 编辑是否已经失败：失败即判死，剩余内容留在 `turn_text`，
-    /// 回合结束时最多补一条兜底（不得每次失败都立刻 send，§2 反目标）。
+    /// 本回合的 in-place 编辑是否已经判死：**只有"这条写不进去"族**才置位
+    /// （`AgentError::is_conversation_not_ready()`，即飞书适配器的
+    /// `OutboundKind::Unusable` / 不可写族）。瞬态与未知族**不置位**，下一次 flush 再试
+    /// （设计 §6.3:186 / plan Task 11 Step 4.5，评审 I-2）。
     edit_broken: Mutex<bool>,
+    /// 已经**成功交到适配器手上**的回合正文标量数（评审 I-2 末条）。
+    ///
+    /// 回合收尾的兜底只能补"`full` 里还没显示过的那一段"——否则已经贴在屏幕上的
+    /// 前缀会被再印一遍。整卡替换平台上"一次成功的 send/edit = 交出去的那一段全部上屏"
+    /// （适配器自己保证溢出续卡把尾巴送完），所以这里就是那次载荷的标量数。
+    displayed: Mutex<usize>,
     /// ID of the last message sent (for edit-based updates, e.g., replacing a
     /// progress hint with the actual response).
     pub last_msg_id: Mutex<Option<String>>,
@@ -173,6 +181,7 @@ impl ChatbotFrontend {
             buffer: Mutex::new(String::new()),
             turn_text: Mutex::new(String::new()),
             edit_broken: Mutex::new(false),
+            displayed: Mutex::new(0),
             last_msg_id: Mutex::new(None),
             progress_hint_sent: Mutex::new(false),
             hint_policy: HintPolicy::Always,
@@ -241,6 +250,7 @@ impl ChatbotFrontend {
         *self.last_msg_id.lock().await = None;
         *self.turn_text.lock().await = String::new();
         *self.edit_broken.lock().await = false;
+        *self.displayed.lock().await = 0;
     }
 
     /// Force the busy indicator off when a turn ends **without any completion
@@ -500,6 +510,8 @@ impl ChatbotFrontend {
 
         let mut last_msg_id = self.last_msg_id.lock().await;
         let mut broken = self.edit_broken.lock().await;
+        let mut displayed = self.displayed.lock().await;
+        let full_chars = full.chars().count();
         let mut written = false;
 
         if *broken {
@@ -514,16 +526,28 @@ impl ChatbotFrontend {
                 .edit(&self.chat_id, &msg_id, &prepared)
                 .await
             {
-                Ok(()) => written = true,
-                Err(e) => {
+                Ok(()) => {
+                    written = true;
+                    *displayed = full_chars;
+                }
+                // 评审 I-2：**按族处置**，不是一律判死。
+                // - `is_rate_limited()` ⇒ 真瞬态（单卡 5 QPS 一撞就是这一族）：这次 PATCH
+                //   作废，下一次 flush 再试（设计 §6.3:186 / plan Task 11 Step 4.5）。
+                // - `is_conversation_not_ready()` ⇒ 适配器明说"这条写不进去"（飞书的
+                //   `OutboundKind::Unusable`）：等/重启/原样重发同样无效，判死本回合编辑。
+                // - 其余（internal / 未知 / 传输层）⇒ 按瞬态处理，与适配器自己
+                //   `Attempt::Rejected(err, None)` "绝不判死"的选择对齐。
+                Err(e) if e.is_conversation_not_ready() => {
                     *broken = true;
                     tracing::warn!(
-                        "[chatbot] in-place edit failed（不回落 send）: chat_id='{}', msg_id='{}', error={}",
-                        self.chat_id,
-                        msg_id,
-                        e
+                        "[chatbot] in-place edit refused（写不进去族 ⇒ 本回合判死，不回落 send）: chat_id='{}', msg_id='{}', error={}",
+                        self.chat_id, msg_id, e
                     );
                 }
+                Err(e) => tracing::warn!(
+                    "[chatbot] in-place edit 瞬态失败（不判死，下一次 flush 再试）: chat_id='{}', msg_id='{}', error={}",
+                    self.chat_id, msg_id, e
+                ),
             }
         } else {
             // 回合首帧：这条 send 是**建卡**，不是兜底（卡片还不存在，无从编辑）。
@@ -531,6 +555,7 @@ impl ChatbotFrontend {
                 Ok(res) => {
                     *last_msg_id = Some(res.msg_id);
                     written = true;
+                    *displayed = full_chars;
                     tracing::trace!(
                         "[chatbot] card created: chat_id='{}', msg_len={}",
                         self.chat_id,
@@ -539,27 +564,41 @@ impl ChatbotFrontend {
                 }
                 Err(e) => tracing::warn!(
                     "[chatbot] failed to create card: chat_id='{}', error={}",
-                    self.chat_id,
-                    e
+                    self.chat_id, e
                 ),
             }
         }
 
         if !written && final_flush {
-            match self.platform_sender.send(&self.chat_id, &prepared).await {
-                Ok(res) => {
-                    *last_msg_id = Some(res.msg_id);
-                    tracing::warn!(
-                        "[chatbot] 编辑不可用，回合收尾补发一条兜底: chat_id='{}', msg_len={}",
-                        self.chat_id,
-                        prepared.len()
-                    );
+            // 兜底只补**还没上屏**的那一段（评审 I-2 末条）：整卡替换平台上，
+            // 已经成功过一次就说明前 `displayed` 个标量已经在屏幕上，重发整串会把
+            // 已显示的前缀印两遍。全都在屏幕上 ⇒ 一条都不发。
+            let remainder: String = full.chars().skip(*displayed).collect();
+            if remainder.trim().is_empty() {
+                tracing::debug!(
+                    "[chatbot] 回合收尾：已显示部分不必重复，无需兜底: chat_id='{}', displayed={}",
+                    self.chat_id, *displayed
+                );
+            } else {
+                match self
+                    .platform_sender
+                    .send(&self.chat_id, &remainder)
+                    .await
+                {
+                    Ok(res) => {
+                        *last_msg_id = Some(res.msg_id);
+                        *displayed = full_chars;
+                        tracing::warn!(
+                            "[chatbot] 编辑不可用，回合收尾补发未显示的 {} 字: chat_id='{}'",
+                            remainder.chars().count(),
+                            self.chat_id
+                        );
+                    }
+                    Err(e) => tracing::warn!(
+                        "[chatbot] 兜底发送也失败: chat_id='{}', error={}",
+                        self.chat_id, e
+                    ),
                 }
-                Err(e) => tracing::warn!(
-                    "[chatbot] 兜底发送也失败: chat_id='{}', error={}",
-                    self.chat_id,
-                    e
-                ),
             }
         }
 
@@ -849,6 +888,19 @@ mod tests {
     use crate::adapter::MarkdownFeatures;
     use std::sync::Mutex as StdMutex;
 
+    /// `edit` 的失败族（评审 I-2：基座必须按族处置，不能一律判死）。
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum EditFail {
+        /// 编辑总是成功
+        Never,
+        /// `RateLimited` —— 真瞬态，下一次 flush 该再试
+        Transient,
+        /// `InternalError` —— 未知/内部/传输层，同样按瞬态处理
+        Internal,
+        /// `ConversationNotReady` —— "这条写不进去"，这才是要判死的族
+        Refused,
+    }
+
     struct MockSender {
         sent: StdMutex<Vec<(String, String)>>,
         edits: StdMutex<Vec<(String, String, String)>>,
@@ -859,9 +911,11 @@ mod tests {
         typing: StdMutex<Vec<(String, bool)>>,
         /// When true, `set_typing` records the call then returns an error.
         fail_typing: bool,
-        /// When true, `edit` records the attempt and returns `RateLimited`
-        /// (the platform-side "this card is dead" shape).
-        fail_edit: bool,
+        /// `edit` 的失败族（记的是**尝试**，含失败的那次）。
+        fail_edit: EditFail,
+        /// 判死族生效**之前**允许几次 `edit` 真的成功（0 = 一上来就失败；
+        /// 1 = "先成功一次把内容推上屏、之后写不进去"那个形状）。
+        ok_first: usize,
     }
 
     impl MockSender {
@@ -876,7 +930,7 @@ mod tests {
                 skip_best_effort,
                 typing: StdMutex::new(Vec::new()),
                 fail_typing: false,
-                fail_edit: false,
+                fail_edit: EditFail::Never,
                 caps: PlatformCaps {
                     supports_edit: edit,
                     returns_msg_id: true,
@@ -888,6 +942,7 @@ mod tests {
                     progress_hints: HintPolicy::Always,
                     ..Default::default()
                 },
+                ok_first: usize::MAX,
             })
         }
         /// WeChat-style sender: plain-text caps, no in-place edit.
@@ -898,8 +953,9 @@ mod tests {
                 skip_best_effort: false,
                 typing: StdMutex::new(Vec::new()),
                 fail_typing: false,
-                fail_edit: false,
+                fail_edit: EditFail::Never,
                 caps: PlatformCaps::wechat(),
+                ok_first: usize::MAX,
             })
         }
         /// Feishu-shaped sender: 生产 caps（`supports_edit` **且** `edits_in_place`），
@@ -912,14 +968,34 @@ mod tests {
             Self::new_feishu_editing(false)
         }
         fn new_feishu_editing(edit_ok: bool) -> Arc<Self> {
+            Self::with_edit_fail(
+                if edit_ok { EditFail::Never } else { EditFail::Transient },
+                if edit_ok { usize::MAX } else { 0 },
+            )
+        }
+        /// `edit` 回 `ConversationNotReady`（飞书"这条写不进去"族的形状）。
+        fn new_feishu_edit_refused() -> Arc<Self> {
+            Self::with_edit_fail(EditFail::Refused, 0)
+        }
+        /// `edit` 回 `InternalError`（未知/内部/传输层一族）。
+        fn new_feishu_edit_internal() -> Arc<Self> {
+            Self::with_edit_fail(EditFail::Internal, 0)
+        }
+        /// 前 `n` 次 `edit` 成功，之后回 `ConversationNotReady`——
+        /// 用来造"屏幕上已经有一段、后面写不进去"的那个形状。
+        fn new_feishu_edit_once_then_refused() -> Arc<Self> {
+            Self::with_edit_fail(EditFail::Refused, 1)
+        }
+        fn with_edit_fail(fail: EditFail, ok_first: usize) -> Arc<Self> {
             Arc::new(Self {
                 sent: StdMutex::new(Vec::new()),
                 edits: StdMutex::new(Vec::new()),
                 skip_best_effort: false,
                 typing: StdMutex::new(Vec::new()),
                 fail_typing: false,
-                fail_edit: !edit_ok,
+                fail_edit: fail,
                 caps: PlatformCaps::feishu(),
+                ok_first,
             })
         }
         /// Sender whose typing hook always fails (best-effort contract test).
@@ -930,8 +1006,9 @@ mod tests {
                 skip_best_effort: false,
                 typing: StdMutex::new(Vec::new()),
                 fail_typing: true,
-                fail_edit: false,
+                fail_edit: EditFail::Never,
                 caps: PlatformCaps::qq(),
+                ok_first: usize::MAX,
             })
         }
         fn sent_texts(&self) -> Vec<String> {
@@ -988,13 +1065,24 @@ mod tests {
                 msg_id.to_string(),
                 text.to_string(),
             ));
-            if self.fail_edit {
-                return Err(robit_agent::AgentError::RateLimited {
-                    retry_after_secs: Some(1),
-                    message: "mock: patch refused".into(),
-                });
+            // 「第几次尝试」直接数自己记下的 edits，不再另配一个计数器（少一处会走岔的状态）。
+            let attempt = self.edits.lock().unwrap().len();
+            if self.fail_edit == EditFail::Never || attempt <= self.ok_first {
+                return Ok(());
             }
-            Ok(())
+            Err(match self.fail_edit {
+                EditFail::Never | EditFail::Transient => robit_agent::AgentError::RateLimited {
+                    retry_after_secs: Some(1),
+                    message: "mock: patch throttled".into(),
+                },
+                EditFail::Internal => {
+                    robit_agent::AgentError::InternalError("mock: transport/internal".into())
+                }
+                EditFail::Refused => robit_agent::AgentError::ConversationNotReady {
+                    reason: robit_agent::error::NotReadyReason::SessionExpired,
+                    message: "mock: card not writable".into(),
+                },
+            })
         }
         async fn set_typing(&self, chat_id: &str, active: bool) -> Result<()> {
             self.typing.lock().unwrap().push((chat_id.to_string(), active));
@@ -1511,6 +1599,135 @@ mod tests {
         );
     }
 
+    /// Transient 族（`is_rate_limited()`）：编辑失败**不判死**，下一次 flush 还要再试。
+    ///
+    /// 改前：`frontend.rs:497-499` 对**任何** `Err` 都 `*broken = true`，直接违反
+    /// 设计 §6.3:186 与 plan Task 11 Step 4.5 写下的"本回合后续暂停编辑、
+    /// **下一次 flush 再试**"。一次卡片级 429（单卡 5 QPS，刷太快就会撞到）就把
+    /// 整回合的原地编辑判死，用户看到的是"卡片冻在半途 + 收尾再冒一条全文"。
+    ///
+    /// 断言的比较对象：`edit_texts()` 的**条数**（继续刷 = 条数增长），以及
+    /// `sent_texts()` 不得因为瞬态失败而多出一条。
+    #[tokio::test]
+    async fn transient_edit_failure_is_retried_on_the_next_flush() {
+        let sender = MockSender::new_feishu_editing(false); // 回 RateLimited
+        let fe = make_frontend(sender.clone(), true).await;
+        fe.on_event(tool_call("tc1")).await.unwrap(); // 建卡
+        for i in 0..4 {
+            fe.on_event(AgentEvent::TextDelta(format!("段{i}")))
+                .await
+                .unwrap();
+            fe.on_event(tool_call(&format!("tc{i}"))).await.unwrap();
+        }
+        let edits = sender.edit_texts();
+        assert_eq!(
+            edits.len(),
+            4,
+            "瞬态失败之后每次 flush 都必须再试 PATCH，实际只试了 {} 次: {edits:?}",
+            edits.len()
+        );
+        assert_eq!(
+            edits.last().map(String::as_str),
+            Some("段0段1段2段3"),
+            "最后一次 PATCH 必须带满回合全文"
+        );
+        assert_eq!(
+            sender.sent_texts().len(),
+            1,
+            "瞬态失败不得变成新消息: {:?}",
+            sender.sent_texts()
+        );
+        assert!(
+            !*fe.edit_broken.lock().await,
+            "RateLimited 不是「这条写不进去」，不能判死"
+        );
+    }
+
+    /// Refused 族（`is_conversation_not_ready()`，即飞书的"写不进去/不可编辑"）：
+    /// **这才是要判死的那一族**——等、重启、原样重发同样无效。
+    ///
+    /// 断言：只打一次 PATCH（判死后不再白烧额度），且回合收尾兜底恰好一条。
+    #[tokio::test]
+    async fn refused_edit_failure_marks_broken_and_stops_patching() {
+        let sender = MockSender::new_feishu_edit_refused();
+        let fe = make_frontend(sender.clone(), true).await;
+        fe.on_event(tool_call("tc1")).await.unwrap();
+        for i in 0..4 {
+            fe.on_event(AgentEvent::TextDelta(format!("段{i}")))
+                .await
+                .unwrap();
+            fe.on_event(tool_call(&format!("tc{i}"))).await.unwrap();
+        }
+        assert_eq!(
+            sender.edit_texts().len(),
+            1,
+            "写不进去的族判死后不得再对同一条刷 PATCH"
+        );
+        assert!(*fe.edit_broken.lock().await, "refused 族必须判死本回合编辑");
+        fe.on_event(AgentEvent::TurnComplete).await.unwrap();
+        let expect = "段0段1段2段3";
+        assert_eq!(
+            sender.sent_texts().iter().filter(|t| t.as_str() == expect).count(),
+            1,
+            "收尾兜底最多一条: {:?}",
+            sender.sent_texts()
+        );
+    }
+
+    /// Unknown / internal / 传输层失败 ⇒ 按瞬态处理，与适配器自己
+    /// `Attempt::Rejected(err, None)` "绝不判死"的选择对齐（评审 I-1 的基座半边）。
+    #[tokio::test]
+    async fn internal_edit_failure_is_treated_as_transient() {
+        let sender = MockSender::new_feishu_edit_internal();
+        let fe = make_frontend(sender.clone(), true).await;
+        fe.on_event(tool_call("tc1")).await.unwrap();
+        for i in 0..3 {
+            fe.on_event(AgentEvent::TextDelta(format!("内{i}")))
+                .await
+                .unwrap();
+            fe.on_event(tool_call(&format!("tc{i}"))).await.unwrap();
+        }
+        assert_eq!(sender.edit_texts().len(), 3, "internal 族不得判死，要一刷一试");
+        assert!(
+            !*fe.edit_broken.lock().await,
+            "internal 族不得判死，要一刷一试"
+        );
+    }
+
+    /// **重复可见前缀的钉子**（I-2 末条）：收尾兜底只能补"还没显示过的那一段"。
+    ///
+    /// 场景：`A` 那一次 PATCH 成功（屏幕上已经有 A），随后编辑被判死，`B` 从未上过屏；
+    /// 回合收尾的兜底必须只发 `B`。改前发的是**整串 `AB`** ⇒ 用户看见 A 两遍
+    /// （一条卡里一遍、兜底那条里又一遍）。
+    ///
+    /// 断言的比较对象是 `sent_texts()` 里兜底那一条的**内容**。
+    #[tokio::test]
+    async fn final_fallback_sends_only_the_not_yet_displayed_remainder() {
+        let sender = MockSender::new_feishu_edit_once_then_refused();
+        let fe = make_frontend(sender.clone(), true).await;
+        fe.on_event(tool_call("tc1")).await.unwrap(); // 建卡
+        fe.on_event(AgentEvent::TextDelta("A".into())).await.unwrap();
+        fe.on_event(tool_call("tc2")).await.unwrap(); // 这次 PATCH 成功 ⇒ A 已上屏
+        assert_eq!(
+            sender.edit_texts(),
+            vec!["A".to_string()],
+            "前置条件：第一次编辑必须真的成功过（A 已经在屏幕上）"
+        );
+        fe.on_event(AgentEvent::TextDelta("B".into())).await.unwrap();
+        fe.on_event(tool_call("tc3")).await.unwrap(); // 这次被判死 ⇒ B 没上屏
+        fe.on_event(AgentEvent::TurnComplete).await.unwrap();
+
+        let texts = sender.sent_texts();
+        assert!(
+            !texts.iter().any(|t| t == "AB"),
+            "兜底不得重发已显示的整串（A 会被印两遍）: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "B"),
+            "兜底必须把没显示过的尾巴送到: {texts:?}"
+        );
+    }
+
     #[tokio::test]
     async fn buffer_cleared_but_turn_text_kept_until_turn_end() {
         let sender = MockSender::new_feishu();
@@ -1571,6 +1788,10 @@ mod tests {
         assert!(fe.last_msg_id.lock().await.is_none());
     }
 
+    /// §2 反目标的核心钉子，按评审 I-2 的新口径重述：
+    /// **瞬态**族失败 ⇒ 不回落 send（不得多一条消息），并且**继续刷 PATCH**
+    /// （旧实现"任何 Err 一律判死"违反设计 §6.3:186"下一次 flush 再试"，
+    /// 所以这里断的正是"判死没发生"）。
     #[tokio::test]
     async fn edit_failure_does_not_fall_back_to_send() {
         let sender = MockSender::new_feishu_edit_failing();
@@ -1580,7 +1801,7 @@ mod tests {
             fe.on_event(AgentEvent::TextDelta(format!("段{i}")))
                 .await
                 .unwrap();
-            fe.on_event(tool_call(&format!("tc{i}"))).await.unwrap(); // edit 失败
+            fe.on_event(tool_call(&format!("tc{i}"))).await.unwrap(); // edit 瞬态失败
         }
         // 改前：每次失败立刻 send ⇒ 这里会多出一串新消息（§2 反目标）。
         assert_eq!(
@@ -1591,8 +1812,12 @@ mod tests {
         );
         assert_eq!(
             sender.edit_texts().len(),
-            1,
-            "判死之后本回合不再对同一条刷 PATCH"
+            4,
+            "瞬态族必须下一次 flush 再试，不得一撞就判死"
+        );
+        assert!(
+            !*fe.edit_broken.lock().await,
+            "RateLimited 不是「这条写不进去」，不能判死"
         );
         let mut expect = String::new();
         for i in 0..4 {
