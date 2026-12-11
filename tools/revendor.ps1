@@ -280,6 +280,13 @@ try {
     if (-not $firstMod) { throw 'upstream lib.rs: no module declarations found' }
     $body = Convert-VendoredText ($libLines[($firstMod - 1)..($libLines.Count - 1)] -join "`n")
     $header = $pkg.header
+    # The header is a here-string IN THIS FILE, so its line endings are whatever the
+    # checkout gave us: with core.autocrlf=true the working copy is w/crlf (git
+    # ls-files --eol) and the CRs would leak into every generated mod.rs. Upstream body
+    # and docs come from Get-UpstreamLines joined with `n, so the header is the only
+    # non-deterministic part. Vendored output must not depend on how this script was
+    # checked out.
+    $header = $header -replace "`r`n", "`n"
     if ($header -match '__VERSION__') { $header = $header -replace '__VERSION__', $pkg.version }
     $modRsPath = Join-Path $dst 'mod.rs'
     if ($pkg.keepDocs) {

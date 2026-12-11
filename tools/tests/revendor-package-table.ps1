@@ -59,10 +59,12 @@ function Invoke-Revendor([string]$Cwd, [string[]]$Params, [string]$Script = $rev
     } finally { Pop-Location }
 }
 
-# Diff two files through git: @{ Same = bool; Text = unified diff }
+# Compare two files by content. Same = EOL-insensitive digest equality (see
+# Get-CrStrippedHash); Text = unified diff through git, diagnostics only. NOTE: that
+# diff is blind under core.autocrlf — never assert on it, only on Same.
 function Compare-Files([string]$A, [string]$B) {
     if ((Test-Path -LiteralPath $A) -and (Test-Path -LiteralPath $B)) {
-        $same = (Get-FileHash -LiteralPath $A).Hash -eq (Get-FileHash -LiteralPath $B).Hash
+        $same = (Get-CrStrippedHash $A) -eq (Get-CrStrippedHash $B)
     } else { $same = $false }
     $d = & git -C $wsRoot -c core.safecrlf=false diff --no-index -U1 -- $A $B 2>&1 | Out-String
     @{ Same = $same; Text = $d }
@@ -101,6 +103,21 @@ function Convert-CrlfToLf([byte[]]$Bytes) {
         $out.Add($Bytes[$i])
     }
     return $out.ToArray()
+}
+
+# Digest of a file with only the CR of CRLF pairs removed — the same single
+# machine-dependent variable the region hashes below already normalise for. Needed
+# because the hand-vendored tree arrives here as a core.autocrlf=true checkout
+# (git ls-files --eol: i/lf w/crlf) while the replay copies LF bytes straight out of
+# the cargo registry: a raw Get-FileHash compares git's line-ending conversion, not
+# the vendoring output. Still a BYTE-layer digest, so BOM and non-UTF-8 bytes reach
+# the hash verbatim; stray lone CRs, trailing blank lines and the final newline stay
+# pinned.
+function Get-CrStrippedHash([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        [BitConverter]::ToString($sha.ComputeHash((Convert-CrlfToLf ([IO.File]::ReadAllBytes($Path))))).Replace('-', '')
+    } finally { $sha.Dispose() }
 }
 
 # Split at 0x0A keeping the terminator on each line (plus the unterminated tail
@@ -235,7 +252,8 @@ try {
         # mod.rs: Task 12 (Step 8.5) aligned the hand-vendored header with the
         # script template (`module-wide`), and the template was already aligned —
         # the one-line wording difference this gate used to exempt no longer
-        # exists, so the comparison is byte-exact again.
+        # exists, so nothing but content is compared (EOL excepted, see
+        # Get-CrStrippedHash: the hand side is a w/crlf checkout, the replay LF).
         $d = Compare-Files "$sbSrc\feishu_ws\mod.rs" "$wsRoot\crates\robit-feishu\src\feishu_ws\mod.rs"
         Assert $d.Same `
             'mod.rs = vendoring header + upstream doc block (delta 1) + body, byte-identical to the replay'
