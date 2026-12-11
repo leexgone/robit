@@ -63,6 +63,42 @@ const MAX_EXPIRE_SECS: u64 = 7200;
 /// Longest response-body excerpt an error message may carry.
 const PREVIEW_CAP: usize = 160;
 
+/// 读错误 body 的字节上限：先钉死尺寸，远端不能用大 body 顶爆内存。
+///
+/// Task 10 Step 0 从 `platform.rs` 上移到这里——它补的是 Task 4 留下的"读 body 前先设
+/// 上限"的口子，和 [`PREVIEW_CAP`] 是同一套纪律的两半（一半管**读多少**，一半管
+/// **说多少**），所以放在同一个模块里只留一份实现。
+const BODY_READ_CAP: usize = 512;
+
+/// 只读 body 的前 [`BODY_READ_CAP`] 字节：读多少由我们定，不由远端定。
+///
+/// `pub(crate)`：入站媒体下载与出站两层（请求被拒 / token 被拒）都要它，而任何一份
+/// 本地复刻都会在下一任务漂掉。
+///
+/// **上限必须在 `extend_from_slice` 之前算，不是之后**（Task 10 Step 0.3 修的就是这点）：
+/// 旧写法 `while bytes.len() < CAP { bytes.extend_from_slice(&chunk) }` 只约束了循环
+/// 轮数，第一个 chunk 多大就吃多少——实测 8 KB 的错误正文会整块进内存（8118 字节），
+/// "512 上限"形同不存在。远端控制的尺寸不能变成我们的分配量。
+///
+/// **截断的代价**：砍在 512 字节上可能正好把 JSON 的 `code` 字段切掉，于是
+/// `serde_json::from_str` 失败、`code` 读成 0。这正是 [`crate::protocol::classify_reject`]
+/// 里 `0 if matches!(http, 401 | 403)` 那条兜底臂存在的理由——网关用 HTTP 状态表达
+/// token 过期而 body 又被我们截断时，仍然要判成 `TokenInvalid` 而不是 `Unknown`。
+pub(crate) async fn read_capped(response: &mut reqwest::Response) -> String {
+    let mut bytes: Vec<u8> = Vec::with_capacity(BODY_READ_CAP);
+    while bytes.len() < BODY_READ_CAP {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                // 先按剩余额度切块，再落 buffer：这一步就是"分配前上限"。
+                let take = (BODY_READ_CAP - bytes.len()).min(chunk.len());
+                bytes.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// How long a token fetched with `expire` seconds stays readable from the cache.
 fn cache_lifetime(expire: u64) -> Duration {
     let expire = expire.min(MAX_EXPIRE_SECS);
@@ -79,7 +115,13 @@ fn cache_lifetime(expire: u64) -> Duration {
 /// by its length, and the result is capped at [`PREVIEW_CAP`] bytes (a cut-off
 /// preview ends in `…`). Design §6.4 forbids a full access token in a log line,
 /// and these strings reach logs — and, through the agent, user-visible replies.
-fn body_preview(body: &str) -> String {
+///
+/// `pub(crate)` since Task 10 Step 0: the outbound layer and the inbound media
+/// download need **the same** mask, and `platform.rs` had grown a second
+/// implementation of it. Two copies of a discipline implementation is how they
+/// start drifting, so there is now exactly one (the old
+/// `platform::remote_preview` / `preview` / `mask_secret_values` trio is deleted).
+pub(crate) fn body_preview(body: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(body) else {
         return format!("<non-JSON body, {} bytes>", body.len());
     };
@@ -88,7 +130,7 @@ fn body_preview(body: &str) -> String {
 }
 
 /// Cut `text` to [`PREVIEW_CAP`] bytes on a `char` boundary, marking the cut.
-fn capped(text: &str) -> String {
+pub(crate) fn capped(text: &str) -> String {
     let mut out = String::with_capacity(PREVIEW_CAP + 3);
     for ch in text.chars() {
         if out.len() + ch.len_utf8() > PREVIEW_CAP {
@@ -104,13 +146,13 @@ fn capped(text: &str) -> String {
 /// message. Case-insensitive because the payload may pass through a gateway that
 /// renames fields, and it covers the v3 endpoint's `access_token` / `token_type`
 /// in advance.
-fn is_secret_key(key: &str) -> bool {
+pub(crate) fn is_secret_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     key.contains("token") || key.contains("secret") || key.contains("ticket")
 }
 
 /// Recursively replace the value under any [`is_secret_key`] key, at any depth.
-fn mask_secret_values(value: &mut serde_json::Value) {
+pub(crate) fn mask_secret_values(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             for (key, entry) in map.iter_mut() {
@@ -807,5 +849,107 @@ mod tests {
             msg.len()
         );
         assert!(msg.contains('…'), "truncation must be visible: {msg}");
+    }
+
+    /// 裁定 9 的正向半边：错误摘要必须**掩蔽 + 截断**。
+    ///
+    /// Task 10 Step 0 从 `platform::tests::remote_preview_masks_secret_keys_and_caps_length`
+    /// 搬来并改名：`platform.rs` 那份 `remote_preview` 是本函数逐字相同的复刻，已随
+    /// helper 合并删除（两份纪律实现必然漂移）。断言本体一字未改——包括"上限按**字节**
+    /// 比"这条，用 `chars().count()` 的话"改成 163 字符"这种回归照样是绿的。
+    /// 反向断言（"错误串不含该值"）留在各调用方的用例里。
+    #[test]
+    fn body_preview_masks_secret_keys_and_caps_length() {
+        let body = format!(
+            "{{\"code\":0,\"msg\":\"{}\",\"app_secret\":\"s3cr3t_canary_value\",\"nested\":{{\"access_token\":\"tok_canary_value_xyz\"}}}}",
+            "x".repeat(400)
+        );
+        let out = body_preview(&body);
+        assert!(
+            !out.contains("s3cr3t_canary_value"),
+            "secret 键的值必须被掩蔽: {out}"
+        );
+        assert!(
+            !out.contains("tok_canary_value_xyz"),
+            "任意深度的 secret-ish 键都要掩蔽: {out}"
+        );
+        assert!(out.contains("***"), "掩蔽要留下可见痕迹: {out}");
+        assert!(
+            out.len() <= PREVIEW_CAP + '…'.len_utf8(),
+            "摘要必须被截到 PREVIEW_CAP 字节 + 省略号，实测 {} 字节",
+            out.len()
+        );
+        assert!(out.ends_with('…'), "截断要标记出来: … expected");
+        assert_eq!(
+            body_preview("plain text body"),
+            "<non-JSON body, 15 bytes>",
+            "非 JSON 只留长度，不回显内容"
+        );
+    }
+
+    /// Step 0.3 的钉子：**读多少由我们定，不由远端定**。旧实现把复查放在
+    /// `extend_from_slice` 之后（`while bytes.len() < CAP { chunk → extend_all }`），
+    /// 于是远端一次推多大就吃多少——"上限"只约束了循环轮数，没约束单轮摄入量，
+    /// 一个 8 KB 的 chunk 就能让"512 字节上限"变成 8192 字节实际占用。
+    ///
+    /// 断言的比较对象是 `read_capped` 返回值的**字节长度**，直接对着那个缺陷：
+    /// 修复后必然恰好 512（正文远大于上限，每轮都填到边界）；修复前只要第一个
+    /// chunk 大于 512（本机 loopback 上单次 8 KB 写入必然如此）就会超。
+    ///
+    /// 服务器用手写 TCP 而不是 wiremock：要的是"一次写完 8 KB"这个写入形状，
+    /// `ResponseTemplate::set_delay`/分块都控制不了单个 chunk 的尺寸。
+    #[tokio::test]
+    async fn read_capped_never_takes_more_than_the_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = vec![b'x'; 8 * 1024];
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut head: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let mut reply: Vec<u8> = Vec::new();
+                reply.extend_from_slice(
+                    format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                reply.extend_from_slice(&body);
+                let _ = sock.write_all(&reply).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/big-error-body"))
+            .send()
+            .await
+            .expect("请求本机假服务器应成功");
+        let mut response = response;
+        let capped = tokio::time::timeout(Duration::from_secs(10), read_capped(&mut response))
+            .await
+            .expect("read_capped 不得挂死");
+
+        assert_eq!(
+            capped.len(),
+            BODY_READ_CAP,
+            "read_capped 必须恰好读满上限就停（正文 8 KB，上限 {BODY_READ_CAP}），实测 {} 字节",
+            capped.len()
+        );
+        assert!(
+            !capped.contains('…'),
+            "read_capped 只管读，截断标记是 capped()/body_preview 的事: {capped}"
+        );
     }
 }

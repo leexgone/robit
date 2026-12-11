@@ -60,6 +60,15 @@ pub mod config;
 /// 设计 docs/robit-rfc-feishu-bot-design.md §6.2 / §3 C2。
 mod dedup;
 
+/// 入站事件的纯函数映射（Task 10 Step 0 四分拆自 `platform.rs`，行为未变）。
+mod inbound_map;
+
+/// 长连接 → 事件泵的入站桥，`Handler` 的实现处（四分拆，行为未变）。
+mod inbound;
+
+/// 入站媒体下载（C11/C12，四分拆，行为未变）。
+mod media;
+
 /// [`PlatformAdapter`](robit_chatbot::PlatformAdapter) 的飞书实现。Task 8 落的是
 /// **入站面**（事件映射、去重、事件泵里的媒体下载），Task 9 补上 [`connect`] 接线
 /// （取走并消费两条通道 + 长连接重启 supervisor + C1 单实例告警）与二进制入口；
