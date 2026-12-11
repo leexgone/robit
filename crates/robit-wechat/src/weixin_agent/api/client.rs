@@ -519,7 +519,7 @@ mod tests {
     #[tokio::test]
     async fn send_message_surfaces_server_ret_as_api_error() {
         use crate::weixin_agent::messaging::send::build_text_message;
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -530,9 +530,29 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}",
                 body.len()
             );
-            // No need to drain the request; reply and close.
+            // Read the request before answering. A one-shot server that writes
+            // and closes immediately races the client's request write: hyper then
+            // aborts the request (`Canceled`/`UnexpectedMessage`) and the body is
+            // never parsed, so the assertion below would test the transport, not
+            // the ret mapping. Real servers (and robit-agent's own mock in
+            // `media.rs::spawn_http_server`) consume the request first.
+            let mut buf = [0u8; 4096];
+            let mut acc: Vec<u8> = Vec::new();
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        acc.extend_from_slice(&buf[..n]);
+                        if acc.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
             let _ = sock.write_all(resp.as_bytes()).await;
             let _ = sock.flush().await;
+            let _ = sock.shutdown().await;
         });
 
         let cfg = WeixinConfig::builder()
@@ -542,9 +562,10 @@ mod tests {
             .unwrap();
         let api = HttpApiClient::new(&cfg);
         let req = build_text_message("u1", "hi", None, None, api.base_info());
-        assert!(matches!(
-            api.send_message(&req).await,
-            Err(Error::Api { errcode: -14, .. })
-        ));
+        let got = api.send_message(&req).await;
+        assert!(
+            matches!(got, Err(Error::Api { errcode: -14, .. })),
+            "actual result: {got:?}"
+        );
     }
 }

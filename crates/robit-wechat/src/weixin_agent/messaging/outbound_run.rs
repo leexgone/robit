@@ -43,7 +43,13 @@ use crate::weixin_agent::util::{now_ms_i64, random::generate_run_id};
 ///
 /// # Example
 ///
-/// ```rust,no_run
+/// Written against the upstream crate's own paths. Not compiled here: a doctest
+/// builds an external binary that links `robit_wechat` and sees only its public
+/// API, and this tree is `pub(crate)` (`src/lib.rs`), so neither
+/// `weixin_agent::…` (E0432: no such crate) nor `robit_wechat::weixin_agent::…`
+/// (E0603: private module) resolves. Recorded as a delta in `VENDOR.md`.
+///
+/// ```rust,ignore
 /// # use weixin_agent::{MessageContext, Result, ToolCallStatus};
 /// # async fn demo(ctx: &MessageContext) -> Result<()> {
 /// let run = ctx.run();
