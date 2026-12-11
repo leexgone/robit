@@ -107,7 +107,8 @@ pub struct FeishuPlatformAdapter {
     /// 只记失败那一次，成功即清（见 `outbound.rs` 的 `note_create_failure` /
     /// `clear_create_failure`）：飞书"同 uuid 一小时内至多成功一条"正是靠这个复用
     /// 挡掉"POST 到了平台、回包丢在路上"的重复发卡。
-    /// 每 chat 只有一格，不增长。
+    /// 每 chat 只占**一格**（同会话后一次失败覆盖前一次），但表本身随历史会话数增长，
+    /// 目前**没有**淘汰路径 —— 见 `docs/roadmap.md` 的 per-chat 表收口一条。
     pub(crate) failed_creates: Mutex<HashMap<String, (u64, String)>>,
     pub(crate) shutdown: CancellationToken,
     /// supervisor / 状态消费者共用的两根信号线（连上后清零退避 + 致命放弃）。
@@ -233,10 +234,11 @@ impl FeishuPlatformAdapter {
     /// 媒体下载在泵里而不是 `on_event` 里，是因为 `on_event` 是同步 fn 且坐在 C2 的
     /// 3 秒 ACK 路径上。
     ///
-    /// **评审 I-4 之后的形状**：泵本身**不再等下载**。带附件的帧被派给该会话的
-    /// 串行"车道"（lane）任务，泵立刻回去收下一帧；同一会话的后续帧（哪怕只是纯文本）
-    /// 只要车道还活着就排进同一条队列，所以**回合顺序不变**，而**别的会话不再被一次
+    /// **评审 I-4 之后的形状**：泵本身**不再等下载**。**每一条** `Message` 帧都被派给该会话的
+    /// 串行"车道"（lane）任务，泵立刻回去收下一帧；同会话的后续帧（哪怕只是纯文本）
+    /// 排同一条队列，所以**回合顺序不变**，而**别的会话不再被一次
     /// 20MB 下载挡住**（改前整个入站面是一条串行任务，一个慢文件停摆所有聊天）。
+    /// 车道里没有附件时不占下载闸门、不发下载请求，纯文本只是过一遍 `record_inbound`。
     /// 车道跑完且队列空了就在锁内自我摘除，不常驻。
     pub(crate) async fn run_inbound_pump(
         self: Arc<Self>,
@@ -250,10 +252,11 @@ impl FeishuPlatformAdapter {
             };
             let Some(frame) = frame else { break };
             let chat_id = match &frame.event {
-                PlatformEvent::Message(message) if !message.attachments.is_empty() => {
-                    message.sender.chat_id.clone()
-                }
-                // 没有附件要下：会话车道空着的话直接转发（零额外排队）。
+                // **每一条** Message 都要走该会话的车道：`record_inbound` 登记触发者
+                // （群聊 @ 前缀 + uuid 回合标签）就在车道里，漏掉它等于"群聊回复不再 @ 人"，
+                // 而且纯文本会插到正在下载的那条媒体回合前面。
+                PlatformEvent::Message(message) => message.sender.chat_id.clone(),
+                // 非 Message 事件（断连等）：没有会话状态要登记，直接转发。
                 _ => {
                     if self.tx.send(frame.event).is_err() {
                         break; // manager 已退出
@@ -274,12 +277,21 @@ impl FeishuPlatformAdapter {
     /// 写的，用例直接把它抓出来了）。`UnboundedSender::send` 是同步且永不阻塞的，
     /// 所以持锁投递不会把泵卡住。
     async fn dispatch_media_lane(self: &Arc<Self>, chat_id: String, frame: InboundFrame) {
+        let mut frame = frame;
         let mut lanes = self.media_lanes.lock().await;
-        if let Some(existing) = lanes.get(&chat_id) {
-            // 车道活着 ⇒ 排队（同会话的纯文本也一样排队，否则它会插到媒体前面）。
-            // 条目在表里就意味着 `tx` 还活着，`send` 不可能失败（收端只有摘条目时才 drop）。
-            let _ = existing.0.send(frame);
-            return;
+        let live_tx = lanes.get(&chat_id).map(|slot| slot.0.clone());
+        if let Some(tx) = live_tx {
+            // 车道活着 ⇒ 排队（同会话的后续帧哪怕只是纯文本也排同一条队列，
+            // 否则它会插到正在下载的那条媒体回合前面）。
+            match tx.send(frame) {
+                Ok(()) => return,
+                Err(dead) => frame = dead.0,
+            }
+            // send 失败 ⇒ 条目已经死了：`run_media_lane` panic 退出时 `rx` 随任务一起没了，
+            // 而"条目在表里就意味着 tx 还活着"这条推论只覆盖**正常**退出（正常退出前会在
+            // 锁内自己摘掉条目）。不摘不重派的话，该会话之后的每一帧都静默消失在死通道里。
+            lanes.remove(&chat_id);
+            warn!("feishu: 会话媒体车道已失能，摘除条目并重新派活: chat_id={chat_id}");
         }
         let (tx, rx) = mpsc::unbounded_channel::<InboundFrame>();
         let lane = Arc::clone(self);
@@ -326,37 +338,43 @@ impl FeishuPlatformAdapter {
             };
             match event {
                 PlatformEvent::Message(mut message) => {
+                    // 每一条 Message 都登记，**无论有没有附件**：出站 @ 前缀与 uuid 的
+                    // 回合标签读的就是这张表，漏一条文本等于群聊回复静默不 @ 人。
                     self.record_inbound(&message, message_id.as_deref()).await;
-                    // 全局并发闸门：拿不到就一直排队的等于没有上限，所以它自己也要有界。
-                    let permit = match tokio::time::timeout(
-                        self.media_timeout(),
-                        self.media_permits.acquire(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(permit)) => Some(permit),
-                        _ => {
+                    // 没有附件就不占全局闸门、不发下载请求——否则纯文本要为一次
+                    // 空下载排队，I-4 拆车道的意义正好被抵消。
+                    if !message.attachments.is_empty() {
+                        // 全局并发闸门：拿不到就一直排队的等于没有上限，所以它自己也要有界。
+                        let permit = match tokio::time::timeout(
+                            self.media_timeout(),
+                            self.media_permits.acquire(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(permit)) => Some(permit),
+                            _ => {
+                                warn!(
+                                    "feishu: 媒体下载并发闸门排队超 {:?}，本条按无附件转发: chat_id={chat_id}",
+                                    self.media_timeout()
+                                );
+                                None
+                            }
+                        };
+                        // 整个下载带硬超时：一条永远不结束的流不能把这条车道（= 该会话的
+                        // 后续回合）永久占住。
+                        let outcome = tokio::time::timeout(
+                            self.media_timeout(),
+                            self.attach_media(&mut message, message_id.as_deref()),
+                        )
+                        .await;
+                        drop(permit);
+                        if outcome.is_err() {
                             warn!(
-                                "feishu: 媒体下载并发闸门排队超 {:?}，本条按无附件转发: chat_id={chat_id}",
+                                "feishu: 入站媒体下载超时 {:?}，本条按无附件转发: chat_id={chat_id}",
                                 self.media_timeout()
                             );
-                            None
+                            message.attachments.clear();
                         }
-                    };
-                    // 整个下载带硬超时：一条永远不结束的流不能把这条车道（= 该会话的
-                    // 后续回合）永久占住。
-                    let outcome = tokio::time::timeout(
-                        self.media_timeout(),
-                        self.attach_media(&mut message, message_id.as_deref()),
-                    )
-                    .await;
-                    drop(permit);
-                    if outcome.is_err() {
-                        warn!(
-                            "feishu: 入站媒体下载超时 {:?}，本条按无附件转发: chat_id={chat_id}",
-                            self.media_timeout()
-                        );
-                        message.attachments.clear();
                     }
                     if self.tx.send(PlatformEvent::Message(message)).is_err() {
                         return; // manager 已退出
@@ -779,7 +797,8 @@ impl FeishuPlatformAdapter {
     /// 取走两条无界通道并各起一个消费任务。**两条都必须在这里被取走**：
     /// 忘接泵不会有任何报错，事件只会在通道里堆到天荒地老，而 `ChatbotManager` 的
     /// `recv_event()` 永久挂起——所以这里用 `expect` 把它变成启动即失败。
-    /// 返回两个句柄：`connect()` 丢弃它们（任务自管生命周期，随 `shutdown` 退出），
+    /// 返回两个句柄：`connect()` 把它们**一次交给看门狗**（评审 I-1：句柄只能有一个主人，
+    /// 交出去之后由看门狗负责"任务提前结束 ⇒ 判定链路失能"），自己不留副本；
     /// 测试用状态句柄断言"确实消费了 N 条"。
     fn spawn_channels(self: &Arc<Self>) -> (JoinHandle<()>, JoinHandle<usize>) {
         let frames = self

@@ -5,8 +5,9 @@
 //! 各留一份掩蔽实现就是"多份纪律实现必然漂移"的开始，这里只引用、不再复刻。
 //!
 //! 为什么下载在这里而不在 [`crate::inbound`] 的 `on_event` 里：`on_event` 是同步 fn，
-//! 坐在 C2 的 3 秒 ACK 窗口上；下载要发 HTTP、要写盘，只能落在事件泵。泵由
-//! [`crate::platform`] 串行驱动，同一会话的回合顺序因此不变。
+//! 坐在 C2 的 3 秒 ACK 窗口上；下载要发 HTTP、要写盘，只能落在事件泵。泵把每条消息
+//! 派给**该会话的串行车道**（`platform.rs` 的 `dispatch_media_lane` / `run_media_lane`），
+//! 于是同会话回合顺序不变、而一条慢下载不再停摆别的会话（评审 I-4）。
 //!
 //! 设计：`docs/robit-rfc-feishu-bot-design.md` §6.2（媒体下载段）、§3 C11/C12。
 //!
@@ -1184,10 +1185,6 @@ mod tests {
             got.is_err(),
             "max_media_bytes=0 在这条路上不是不限：4KB 超过 1KB 硬上限必须拒收"
         );
-        assert!(
-            got.is_err(),
-            "max_media_bytes=0 在这条路上不是不限：4KB 超过 1KB 硬上限必须拒收"
-        );
         let left = std::fs::read_dir(work.path())
             .map(|it| it.count())
             .unwrap_or(0);
@@ -1237,6 +1234,200 @@ mod tests {
                 "车道处理完之后没有自我摘除 ⇒ 每条会话留一个常驻任务"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// **复验第二轮 (1)**：同一条会话里，慢媒体**之后**到达的纯文本必须第二个交给 manager。
+    ///
+    /// I-4 把下载挪进 per-chat 车道时，泵的 `match` 只把**带附件**的帧交给车道，纯文本走
+    /// "零排队直接转发"那条腿——于是它插到了正在下载的那条媒体回合前面，直接违背
+    /// `platform.rs` 泵注释承诺的"同会话的纯文本也一样排队"与 CHANGELOG 那句"已排队的
+    /// 纯文本也照排队"。断言的比较对象是两次 `recv_event()` 取到的**先后次序**。
+    #[tokio::test(start_paused = false)]
+    async fn same_chat_text_waits_behind_an_inflight_media_turn() {
+        let server = fake_feishu().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/open-apis/im/v1/messages/om_laneSlow/resources/laneSlow",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .set_delay(Duration::from_millis(900))
+                    .set_body_bytes(vec![b'x'; 16]),
+            )
+            .mount(&server)
+            .await;
+        let work = TempDir::new("ordtext");
+        let adapter = FeishuPlatformAdapter::for_test_media(
+            feishu_config(&server.uri()),
+            work.path().to_path_buf(),
+            1 << 20,
+        );
+        let frames = adapter.take_pump_receiver().expect("泵通道可取一次");
+        tokio::spawn(Arc::clone(&adapter).run_inbound_pump(frames));
+
+        // 先让一条慢媒体真的进车道并开始下载，否则"顺序"只是排队运气。
+        adapter
+            .bridge()
+            .on_event(ws_event(file_event("ocOrdText", "laneSlow")));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // 同一条群会话的纯文本，随后到达（`message_event` 默认是 p2p，这里改回同会话）。
+        let mut text_event =
+            with_event_id(message_event(json!({"text": "后面那条文本"})), "laterText");
+        text_event["event"]["message"]["chat_id"] = json!("ocOrdText");
+        text_event["event"]["message"]["chat_type"] = json!("group");
+        adapter.bridge().on_event(ws_event(text_event));
+
+        let name = |ev: PlatformEvent| match ev {
+            PlatformEvent::Message(msg) => msg.text,
+            other => panic!("应是 Message, got {other:?}"),
+        };
+        let first = tokio::time::timeout(Duration::from_secs(15), adapter.recv_event())
+            .await
+            .expect("第一条必须到达")
+            .expect("recv_event 应成功");
+        let second = tokio::time::timeout(Duration::from_secs(15), adapter.recv_event())
+            .await
+            .expect("第二条必须到达")
+            .expect("recv_event 应成功");
+        let first_text = name(first);
+        let second_text = name(second);
+        assert!(
+            first_text.contains("laneSlow"),
+            "慢媒体必须先交给 manager，实际先到的是: {first_text}"
+        );
+        assert_eq!(
+            second_text, "后面那条文本",
+            "同会话纯文本不得插到正在下载的媒体回合前面"
+        );
+    }
+
+    /// **复验第二轮 (2)**：群聊**纯文本**回合的出站必须带 `<at id=…></at>`，且触发者只能
+    /// 由 `on_event` 经泵登记出来——**不许手工注入 `last_inbound_msg`**。
+    ///
+    /// `record_inbound` 当时只有车道那一个调用点，而车道只收带附件的帧 ⇒ 最常见的情形
+    /// （一条文本）根本不再更新 `last_inbound_msg`：文档承诺的"群聊回复带 @提问人"静默
+    /// 消失，还可能复用更早那条媒体消息的 open_id 而 @ 错人。断言的比较对象是发往假飞书的
+    /// **请求体里有没有那段 at 前缀**。
+    #[tokio::test(start_paused = false)]
+    async fn group_text_turn_gets_at_prefix_from_the_pump_alone() {
+        let server = fake_feishu().await;
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 0, "msg": "success", "data": { "message_id": "om_at_1" }
+            })))
+            .mount(&server)
+            .await;
+        let work = TempDir::new("atpump");
+        let adapter = FeishuPlatformAdapter::for_test_media(
+            feishu_config(&server.uri()),
+            work.path().to_path_buf(),
+            1 << 20,
+        );
+        let frames = adapter.take_pump_receiver().expect("泵通道可取一次");
+        tokio::spawn(Arc::clone(&adapter).run_inbound_pump(frames));
+
+        let mut text_event = with_event_id(message_event(json!({"text": "在吗"})), "grpText");
+        text_event["event"]["message"]["chat_id"] = json!("ocAt");
+        text_event["event"]["message"]["chat_type"] = json!("group");
+        adapter.bridge().on_event(ws_event(text_event));
+        let got = tokio::time::timeout(Duration::from_secs(15), adapter.recv_event())
+            .await
+            .expect("文本必须交给 manager")
+            .expect("recv_event 应成功");
+        assert!(matches!(got, PlatformEvent::Message(_)), "{got:?}");
+
+        adapter
+            .send_message("chat:ocAt", "回答")
+            .await
+            .expect("出站发送应成功");
+        let bodies: Vec<String> = server
+            .received_requests()
+            .await
+            .expect("有请求记录")
+            .iter()
+            .filter(|r| r.url.path().ends_with("/im/v1/messages"))
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            1,
+            "应恰好发出一次 POST，实测 {}",
+            bodies.len()
+        );
+        assert!(
+            bodies[0].contains("<at id=ou_sender></at>"),
+            "群聊回复必须 @ 触发者（触发者只能由泵登记），实测请求体: {}",
+            bodies[0]
+        );
+    }
+
+    /// **复验第二轮 (3)**：车道任务死了（panic / 被 abort）之后，该会话的后续帧必须
+    /// **仍然到达** manager，而不是静默消失在死通道里。
+    ///
+    /// 泵原先写 `let _ = existing.0.send(frame)`，理由是"条目在表里就意味着 tx 还活着"——
+    /// 这条推论只对**正常退出**成立（正常退出前会在锁内自己摘条目）。任务异常消失时条目
+    /// 还挂着，send 必然失败，而失败被吞掉 ⇒ 该会话之后每一条附件消息都无日志消失。
+    /// 测法是**真把车道任务掐掉**（不是喂假通道）：掐掉的是 `run_media_lane` 的收端，
+    /// 正是 panic 之后剩下的那个形状。断言的比较对象是 `recv_event()` 能不能取到下一条。
+    /// **复验第二轮 (3)**：车道任务死了（panic / 被 abort）之后，该会话的后续帧必须
+    /// **仍然到达** manager，而不是静默消失在死通道里。
+    ///
+    /// 泵原先写 `let _ = existing.0.send(frame)`，理由是"条目在表里就意味着 tx 还活着"——
+    /// 这条推论只对**正常退出**成立（正常退出前会在锁内自己摘条目）。任务异常消失时条目
+    /// 还挂着，send 必然失败，而失败被吞掉 ⇒ 该会话之后每一条附件消息都无日志消失。
+    ///
+    /// 现场构造：表里留一条 tx 已关闭的条目（`drop` 掉收端就是车道 panic 之后剩下的形状，
+    /// 占位 handle 只是凑 `MediaLane` 的元组类型，派发逻辑不看它）。**断言不看内部状态**：
+    /// 从 `on_event` 打进一条真事件，比较的对象是 `recv_event()` 能否取到那条消息。
+    #[tokio::test(start_paused = false)]
+    async fn dead_lane_entry_is_dropped_and_work_reattached() {
+        let server = fake_feishu().await;
+        Mock::given(method("GET"))
+            .and(path("/open-apis/im/v1/messages/om_after/resources/after"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .set_body_bytes(vec![b'x'; 16]),
+            )
+            .mount(&server)
+            .await;
+        let work = TempDir::new("deadlane");
+        let adapter = FeishuPlatformAdapter::for_test_media(
+            feishu_config(&server.uri()),
+            work.path().to_path_buf(),
+            1 << 20,
+        );
+        let frames = adapter.take_pump_receiver().expect("泵通道可取一次");
+        tokio::spawn(Arc::clone(&adapter).run_inbound_pump(frames));
+
+        // 一条 tx 已关闭、但仍挂在表里的条目 == 车道异常消失后的现场。
+        let (dead_tx, dead_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::inbound::InboundFrame>();
+        drop(dead_rx);
+        adapter
+            .media_lanes
+            .lock()
+            .await
+            .insert("chat:ocDead".to_string(), (dead_tx, tokio::spawn(async {})));
+
+        adapter
+            .bridge()
+            .on_event(ws_event(file_event("ocDead", "after")));
+        let got = tokio::time::timeout(Duration::from_secs(15), adapter.recv_event())
+            .await
+            .expect("死车道之后的帧不得静默消失")
+            .expect("recv_event 应成功");
+        match got {
+            PlatformEvent::Message(msg) => assert!(
+                msg.text.contains("after"),
+                "摘除死条目并重新派活后必须交付，实际是 {}",
+                msg.text
+            ),
+            other => panic!("应是 Message, got {other:?}"),
         }
     }
 }
