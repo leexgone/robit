@@ -275,7 +275,7 @@ impl TokenCache {
     }
 
     async fn fetch(&self, epoch: u64) -> Result<Cached> {
-        let response = self
+        let mut response = self
             .http
             .post(&self.url)
             .json(&serde_json::json!({
@@ -289,9 +289,12 @@ impl TokenCache {
             })?;
 
         let status = response.status();
-        let body = response.text().await.map_err(|e| {
-            AgentError::InternalError(format!("feishu tenant_access_token body read failed: {e}"))
-        })?;
+        // 有界读取，"远端控制的尺寸不得变成我们的分配量"这条纪律在本模块的落点。
+        // 额度取 [`OUTBOUND_BODY_READ_CAP`] 而不是 [`BODY_READ_CAP`]：成功响应必须整份
+        // 解析得动，把一枚**本来能用**的 token 截断成解析失败，代价是 Bot 直接发不出消息。
+        // 读取中途出错在这里折成"body 提前结束"，于是失败统一落到下面的形状解析，
+        // 不再单列一条只有传输层才有的错误文案。
+        let body = read_capped_to(&mut response, OUTBOUND_BODY_READ_CAP).await;
         if !status.is_success() {
             return Err(AgentError::InternalError(format!(
                 "feishu tenant_access_token request failed: HTTP {status}: {}",
@@ -440,6 +443,39 @@ mod tests {
         assert_eq!(cache.bearer().await.unwrap(), "t-1");
 
         assert_eq!(hits(&server).await, 1);
+    }
+
+    /// 读取上限必须真的接在 token 端点的响应上：`fetch` 先前用的是无界的
+    /// `response.text()`，远端把 body 撑到多大我们就吃多大——那是 `read_capped`
+    /// 这条纪律在本模块剩下的最后一个口子。
+    ///
+    /// 断言的比较对象是 `bearer()` 的**返回值**，不是源码文本。body 是一份结构完全
+    /// 合法、但体积超过 [`OUTBOUND_BODY_READ_CAP`] 的 JSON（`msg` 里灌两倍上限的
+    /// padding）：不截断 ⇒ serde 解析成功 ⇒ `Ok("t-big")`；截断 ⇒ JSON 在字符串中间
+    /// 断开 ⇒ serde 失败 ⇒ `Err`。于是"拿到 Err"就是"额度真的生效"的可见证据。
+    ///
+    /// 网络路径 ⇒ 刻意不用 `start_paused`（见 `media.rs` 模块头的测试时钟警告）。
+    #[tokio::test]
+    async fn oversized_token_body_is_not_buffered_whole() {
+        let server = MockServer::start().await;
+        let padding = "x".repeat(OUTBOUND_BODY_READ_CAP * 2);
+        Mock::given(method("POST"))
+            .and(path(TOKEN_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"{{"code":0,"msg":"{padding}","tenant_access_token":"t-big","expire":7200}}"#
+            )))
+            .mount(&server)
+            .await;
+        let cache = cache_for(&server);
+
+        let err = cache
+            .bearer()
+            .await
+            .expect_err("超过读取上限的 body 不该被整块吃进内存再解析");
+        assert!(
+            err.to_string().contains("not the documented flat shape"),
+            "应报成形状解析失败，实测: {err}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
