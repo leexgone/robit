@@ -366,6 +366,11 @@
   - `non_edit_platform_unchanged`：`supports_edit=false` 的 caps 下仍然按 segment 多次 `send`，与改前逐字节一致（QQ 回归 pin）。
   - `buffer_cleared_but_turn_text_kept_until_turn_end`：flush 后 `buffer` 为空、`turn_text` 非空；`TurnComplete` 后 `turn_text` 为空。
   - `error_flush_reuses_same_message`：`AgentEvent::Error` 路径编辑同一条 msg_id，不新增消息。
+- [ ] **Step 4.5（r16 补，Task 10 实测发现——基座侧的 edit→send 回落仍在）**：`frontend.rs:335-345` 在 `edit_message` 返回 `Err` 时会**回落成新的一次 `send`**。Task 10 只做到了适配器侧（edit 自己不再降级重发），基座这一层没动，所以"一个快工具回合炸出十几条"这条 §2 反目标**依然会被基座触发**。本步要求：
+  - 写失败测试 `edit_failure_does_not_fall_back_to_send`（mock sender 的 `edit_message` 返回 `Err(RateLimited)` → 断言 `sends.len()` 不增长，且后续 flush 仍走 edit 或安静放弃，**不得**新增消息）；
+  - 处置改为"标记该回合编辑不可用 → 本回合剩余内容留在 `turn_text` 里，等下一次 flush 再试；若最终仍写不进，**回合结束时发一条兜底**（最多一条）"，而不是每次失败立刻 send；
+  - 与既有 `non_edit_platform_unchanged`（QQ 回归 pin）共存：非编辑平台的 send 路径一个字节都不能变；
+  - 这条改动是**行为变更**，必须写进 CHANGELOG（§6.8 已列）。
 - [ ] **Step 5: 跑测试确认失败**。
 - [ ] **Step 6: 实现**：`flush_buffer` 里 `let text = mem::take(&mut buffer)` 之后，`turn_text.lock().await.push_str(&text)`；`supports_edit` 分支用 `prepare_outbound(&turn_text_now, &caps)` 的 `segments[0]`；非 edit 分支继续用本次 `text`（**不改语义**）。回合结束（TurnComplete / Error）清空 `turn_text`；`last_msg_id` 被 send 类旁路更新（如 progress hint）时不清 `turn_text`——沿用现有"提示被编辑成答案"的行为。
 - [ ] **Step 7: 跑全量基座测试**：`cargo test -p robit-chatbot` → 全绿；`cargo test -p robit-qq` → 全绿（证明 QQ 未受影响）。
