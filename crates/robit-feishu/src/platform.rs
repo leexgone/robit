@@ -29,6 +29,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -576,7 +577,10 @@ impl Handler for InboundBridge {
     }
 
     fn on_state(&self, state: State) {
-        // Task 9 的 supervisor 消费它（观察连接状态 + 生成 PlatformEvent::Disconnected）。
+        // 只做通道投递：Task 9 的 `observe_states` 把它取干并落日志（外加"连上过"的清零
+        // 信号）。事件通道上的 `PlatformEvent::Disconnected` **只**由 supervisor 在永久
+        // 错误时投——照状态投事件会让基座在每次网络抖动时拆掉全部会话（Task 10 加出站时
+        // 别顺着这条注释往这里补事件）。
         let _ = self.state_tx.send(state);
     }
 }
@@ -618,6 +622,8 @@ pub struct FeishuPlatformAdapter {
     #[allow(dead_code)] // Task 10：msg_id → 形态，决定 PATCH / PUT
     msg_kind: Mutex<HashMap<String, OutboundKind>>,
     shutdown: CancellationToken,
+    /// supervisor / 状态消费者共用的两根信号线（连上后清零退避 + 致命放弃）。
+    links: LinkSignals,
     /// 入站媒体落盘目录（= manager 的 `{working_dir}/media`，见 §6.2 / C11）。
     media_dir: PathBuf,
     /// 单次媒体下载上限（`[app.context] max_media_bytes`，缺省 20MB）。
@@ -687,6 +693,7 @@ impl FeishuPlatformAdapter {
             send_limiters: Mutex::new(HashMap::new()),
             msg_kind: Mutex::new(HashMap::new()),
             shutdown,
+            links: LinkSignals::default(),
             media_dir,
             max_media_bytes,
         })
@@ -980,9 +987,45 @@ impl FeishuPlatformAdapter {
 // ===========================================================================
 
 /// 一次长连接尝试的结果：`Client::run` 的原样返回。抽成别名是为了让
-/// [`supervisor_loop`] 的三条出口（正常收尾 / 永久拒绝 / 瞬时重试）能在
+/// [`supervisor_loop`] 的四条出口（正常收尾 / 重连预算试尽 / 永久拒绝 / 瞬时重试）能在
 /// **不连真飞书**的情况下被注入测试驱动。
-pub(crate) type RunOutcome = std::result::Result<(), WsError>;
+type RunOutcome = std::result::Result<(), WsError>;
+
+/// supervisor 与状态消费者之间的两根共享信号线（随 [`FeishuPlatformAdapter::connect`]
+/// 建好，两边各拿一份 `Arc`）。
+///
+/// - `connected`：[`observe_states`] 见过一条 `State::Connected` 就置位，supervisor 在
+///   下一次可重试失败前取走它并把退避计数清零。supervisor 自己**看不见**"连上了"——
+///   `Client::run` 只在整段连接结束时才返回，唯一看得见连接建立的就是状态通道。
+/// - `fatal`：supervisor 因永久错误放弃时置位。`PlatformEvent::Disconnected` 会让
+///   `manager.run` 以 `Ok(())` 收尾（`robit-chatbot/src/manager.rs:360-362`），宿主
+///   光看返回值分不出"Ctrl+C 优雅停止"和"永久离线"，只能靠这根线把退出码变成非 0。
+#[derive(Clone, Default)]
+pub(crate) struct LinkSignals {
+    connected: Arc<AtomicBool>,
+    fatal: Arc<AtomicBool>,
+}
+
+impl LinkSignals {
+    /// 状态消费者见过一次连接建立。
+    fn mark_connected(&self) {
+        self.connected.store(true, Ordering::SeqCst);
+    }
+
+    /// 取走"连上过"这件事（取完即清），supervisor 据此把退避计数归零。
+    fn take_connected(&self) -> bool {
+        self.connected.swap(false, Ordering::SeqCst)
+    }
+
+    /// supervisor 因永久错误放弃。
+    fn mark_fatal(&self) {
+        self.fatal.store(true, Ordering::SeqCst);
+    }
+
+    fn is_fatal(&self) -> bool {
+        self.fatal.load(Ordering::SeqCst)
+    }
+}
 
 /// 指数退避：2s、4s、8s、16s、32s，之后钉在 60s。
 ///
@@ -1004,16 +1047,21 @@ async fn sleep_or_shutdown(dur: Duration, shutdown: &CancellationToken) -> bool 
 
 /// 长连接重启循环。`run_once` 每轮造一次 `Client::run`（真值由 [`Self::connect`] 注入）。
 ///
-/// 三条出口照 robit-qq 的 `supervisor_loop` 语义（platform.rs:638-728）：
+/// 四条出口（前三条照 robit-qq 的 `supervisor_loop` 语义，platform.rs:638-728；
+/// `Unreachable` 那条是本 crate 特有的，理由见臂上注释）：
 /// - `Ok(_)` → `Client::run` 只因关停 future 完成而返回 `Ok`，正常收尾，**不**投事件；
-/// - 永久错误（`Error::is_permanent()`：凭据错 / 无权限 / 连接数超限 / 试尽）→
-///   `error!` 一次 + 投 `PlatformEvent::Disconnected` + **不再重试**（重试是纯浪费，
-///   飞书只会继续拒；且 `Unreachable` 已经是"按服务端允许的次数试尽"）；
+/// - `Unreachable(n)` → **按可重试处理**，退避后重开一轮（见臂上注释）；
+/// - 其余永久错误（`Error::is_permanent()`：凭据错 / 无权限 / 连接数超限 / TLS 装配失败）→
+///   `error!` 一次 + 投 `PlatformEvent::Disconnected` + 置致命标志 + `shutdown.cancel()` +
+///   **不再重试**（重试是纯浪费，飞书只会继续拒）；
 /// - 瞬时错误 → `reconnect_backoff` 退避后重来，退避期间 `select!` 上 `shutdown`。
+///
+/// 两条可重试出口共用 [`retry_with_backoff`]：连上过就把 `failures` 清零，退避从 2s 重起。
 async fn supervisor_loop<F, Fut>(
     events: mpsc::UnboundedSender<PlatformEvent>,
     mut run_once: F,
     shutdown: CancellationToken,
+    links: LinkSignals,
 ) where
     F: FnMut() -> Fut,
     Fut: Future<Output = RunOutcome>,
@@ -1035,6 +1083,23 @@ async fn supervisor_loop<F, Fut>(
                 debug!("feishu: 长连接已随关停退出");
                 return;
             }
+            // `Unreachable` 必须排在永久守卫**之前**（设计 §6.2 r9 裁定）：vendored 层把它计入
+            // `is_permanent()`（`feishu_ws/error.rs:29`），但它的真实语义只是"按服务端
+            // 下发的 `ReconnectCount` 试尽"（`feishu_ws/client.rs:214-219`），不是凭据/
+            // 授权被拒。放它重开一轮而不是放弃：每轮重新进 `client.run` 时
+            // `keep_connected` 从 `Settings::default()`、`failures = 0` 重新开始
+            // （`feishu_ws/client.rs:204-208`），等于把整轮服务端重连预算重置——
+            // 这正是长断网（> ReconnectCount × ReconnectInterval）恢复后要的行为。
+            // 一刀切按永久处理的后果：断网半小时后平台恢复，本进程早已 `return` 并投了
+            // `Disconnected`，永久离线只能靠 systemd 拉起。
+            Err(err @ WsError::Unreachable(_)) => {
+                if retry_with_backoff(&mut failures, &links, "服务端重连预算试尽", &err, &shutdown)
+                    .await
+                {
+                    debug!("feishu: supervisor 在退避中收到关停信号");
+                    return;
+                }
+            }
             Err(err) if err.is_permanent() => {
                 error!(
                     "feishu: 长连接被拒绝且不再重连（检查 app_id/app_secret 与连接数上限）: {err}"
@@ -1042,19 +1107,46 @@ async fn supervisor_loop<F, Fut>(
                 if events.send(PlatformEvent::Disconnected).is_err() {
                     debug!("feishu: manager 已退出，Disconnected 无人接收");
                 }
+                // 致命路径自己收尾：置标志（宿主据此以非 0 退出码结束，见
+                // [`FeishuPlatformAdapter::supervisor_fatal`]），再 cancel，让泵与状态
+                // 消费者走各自的退出腿，而不是靠 `main.rs` 那 200ms 之后的 runtime drop。
+                links.mark_fatal();
+                shutdown.cancel();
                 return;
             }
             Err(err) => {
-                failures = failures.saturating_add(1);
-                let backoff = reconnect_backoff(failures);
-                warn!("feishu: 长连接第 {failures} 次以瞬时错误结束，{backoff:?} 后重连: {err}");
-                if sleep_or_shutdown(backoff, &shutdown).await {
+                if retry_with_backoff(&mut failures, &links, "瞬时错误", &err, &shutdown).await
+                {
                     debug!("feishu: supervisor 在退避中收到关停信号");
                     return;
                 }
             }
         }
     }
+}
+
+/// 一次"还能再来一轮"的失败的共同收尾：连上过就把 `failures` 清零，再按档位退避。
+/// 返回 `true` 表示退避期间收到关停信号，调用方据此退出。
+///
+/// 清零是必须的：`Unreachable` 放宽成可重试之后，长期运行里每次抖动都会往上顶档位，
+/// 不清零就每次都要等满 60s 封顶。supervisor 自己看不见"连上了"——`Client::run` 只在
+/// 整段连接结束时才返回——所以由状态消费者置位（[`observe_states`] 的
+/// `State::Connected` 分支），这里 `swap` 取走。
+async fn retry_with_backoff(
+    failures: &mut u32,
+    links: &LinkSignals,
+    reason: &str,
+    err: &WsError,
+    shutdown: &CancellationToken,
+) -> bool {
+    if links.take_connected() {
+        *failures = 0;
+    }
+    *failures = failures.saturating_add(1);
+    let n = *failures;
+    let backoff = reconnect_backoff(n);
+    warn!("feishu: 长连接第 {n} 次以{reason}结束，{backoff:?} 后重连: {err}");
+    sleep_or_shutdown(backoff, shutdown).await
 }
 
 /// 状态通道的消费者：把 `on_state` 投出的连接状态**取干**并落日志。
@@ -1065,10 +1157,14 @@ async fn supervisor_loop<F, Fut>(
 /// 这里**故意不**投 `PlatformEvent::Disconnected`：vendored 层每次掉线（含它自己会重连的
 /// 瞬时掉线）都会投一条 `State::Disconnected(reason)`，照搬过去会让基座在每次网络抖动时
 /// 拆掉会话。事件通道上的 `Disconnected` 只由 [`supervisor_loop`] 在永久错误时投。
+///
+/// 这里**只做两件对基座无害的事**：取干通道（否则无界增长）+ 把 `State::Connected`
+/// 记到 `LinkSignals.connected` 上，供 supervisor 清零退避。连接状态本身不进事件通道。
 /// 返回观察到的条数，只为让"确实在消费"这件事可断言（`connect()` 里丢弃）。
 async fn observe_states(
     mut states: mpsc::UnboundedReceiver<State>,
     shutdown: CancellationToken,
+    links: LinkSignals,
 ) -> usize {
     let mut observed = 0usize;
     loop {
@@ -1082,7 +1178,10 @@ async fn observe_states(
         observed += 1;
         match state {
             State::Connecting => debug!("feishu: 长连接状态 → Connecting"),
-            State::Connected => debug!("feishu: 长连接状态 → Connected"),
+            State::Connected => {
+                links.mark_connected();
+                debug!("feishu: 长连接状态 → Connected");
+            }
             State::Disconnected(reason) => {
                 warn!("feishu: 长连接状态 → Disconnected: {reason}")
             }
@@ -1131,7 +1230,7 @@ impl FeishuPlatformAdapter {
         })?);
 
         warn!(
-            "feishu: 已接管 app_id={app_id} 的事件长连接（domain={domain}）——同一 app_id 的多个实例里\
+            "feishu: 正在接管 app_id={app_id} 的事件长连接（domain={domain}）——同一 app_id 的多个实例里\
              只有其一收到事件（长连接为集群模式，不广播），且 DirectoryLock 只锁同一工作目录，\
              跨目录并行部署不会被拦住"
         );
@@ -1150,6 +1249,7 @@ impl FeishuPlatformAdapter {
                 async move { client.run(bridge.as_ref(), token.cancelled()).await }
             },
             shutdown,
+            adapter.links.clone(),
         ));
 
         Ok(adapter)
@@ -1169,9 +1269,22 @@ impl FeishuPlatformAdapter {
         let states = self
             .take_state_receiver()
             .expect("状态通道必须被取走一次（否则 on_state 的投递无界增长）");
-        let observer = tokio::spawn(observe_states(states, self.shutdown.clone()));
+        let observer = tokio::spawn(observe_states(
+            states,
+            self.shutdown.clone(),
+            self.links.clone(),
+        ));
 
         (pump, observer)
+    }
+
+    /// supervisor 是否已因**永久**错误放弃长连接。
+    ///
+    /// 宿主的退出码要靠它：`PlatformEvent::Disconnected` 让 `ChatbotManager::run` 以
+    /// `Ok(())` 收尾，只看返回值时"永久离线"和"Ctrl+C 优雅停止"长得一模一样（都是 0），
+    /// systemd / 容器编排既看不到重启必要、也没有告警依据。
+    pub fn supervisor_fatal(&self) -> bool {
+        self.links.is_fatal()
     }
 }
 
@@ -2610,9 +2723,10 @@ mod tests {
     #[tokio::test]
     async fn state_observer_drains_the_state_channel() {
         let shutdown = CancellationToken::new();
+        let work = TempDir::new("states");
         let adapter = FeishuPlatformAdapter::new(
             feishu_config("https://example.invalid"),
-            std::env::temp_dir().join("robit-feishu-t9-states"),
+            work.path().to_path_buf(),
             1 << 20,
             shutdown.clone(),
         );
@@ -2712,6 +2826,7 @@ mod tests {
             events,
             futures_util::future::pending::<RunOutcome>,
             shutdown.clone(),
+            LinkSignals::default(),
         ));
         tokio::task::yield_now().await;
         assert!(!handle.is_finished(), "还没关停时 supervisor 不应自己退出");
@@ -2747,6 +2862,7 @@ mod tests {
                 }
             },
             shutdown.clone(),
+            LinkSignals::default(),
         ));
 
         let got = tokio::time::timeout(Duration::from_secs(10), rx.recv())
@@ -2792,6 +2908,7 @@ mod tests {
                 }
             },
             shutdown.clone(),
+            LinkSignals::default(),
         ));
 
         tokio::time::timeout(Duration::from_secs(30), handle)
@@ -2811,6 +2928,219 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "瞬时错误由 supervisor 自己重连，不该惊动 manager"
+        );
+    }
+
+    /// 等条件成立（期间让别的任务先跑）。兜底用**墙钟**：本文件多条测试跑在
+    /// `start_paused` 的虚拟时间里，`tokio::time::timeout` 的那条腿会被自动推进，
+    /// 只有墙钟能区分"还没轮到"和"真卡住了"。
+    async fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "等不到：{what}");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// **Important 那条的回归钉**：vendored 的 `is_permanent()` 把 `Error::Unreachable(_)`
+    /// 也算永久（`feishu_ws/error.rs:29`），但它的真实语义只是"按服务端下发的
+    /// `ReconnectCount` 试尽"（`feishu_ws/client.rs:214-219`），**不是**凭据/授权被拒。
+    /// 断网超过约 `ReconnectCount × ReconnectInterval` 后飞书恢复，一刀切会让本进程
+    /// 永久离线、只能靠 systemd 拉起。
+    ///
+    /// 断言的比较对象是**真实经过的（虚拟）时长**与**事件通道里的东西**：两次
+    /// `Unreachable` 之间必须真的等了 `2s + 4s`（不是零间隔热循环，也不是直接退出），
+    /// 且 manager 那条通道上一条事件都没有（投 `Disconnected` 会拆掉全部会话）。
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_budget_exhaustion_retries_instead_of_giving_up() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let counted = Arc::clone(&attempts);
+        let started = tokio::time::Instant::now();
+        let handle = tokio::spawn(supervisor_loop(
+            events,
+            move || {
+                let n = counted.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        Err(WsError::Unreachable(1000))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            shutdown.clone(),
+            LinkSignals::default(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(30), handle)
+            .await
+            .expect("Unreachable 试尽的是服务端那一轮预算，必须重开一轮而不是永久放弃")
+            .expect("supervisor 任务不得 panic");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "两次 Unreachable 之后还要再试，第三次成功才收尾"
+        );
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(6),
+            "两轮退避必须真的等了 2s + 4s（reconnect_backoff 的取值）"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "长断网恢复由 supervisor 自己重连，不许投 Disconnected 拆掉全部会话"
+        );
+        assert!(!shutdown.is_cancelled(), "可重试的失败不该把宿主一起拉下线");
+    }
+
+    /// 放宽 `Unreachable` 之后必须有这一条：`failures` 在**连上过**之后清零，否则长期
+    /// 运行里每次抖动都要等满 60s 封顶。测法是真的起一个 [`observe_states`] 消费者 +
+    /// 真通道，钉的是"消费者看见 `Connected` ⇒ supervisor 的退避从头算"这条接线，
+    /// 不是"某个标志被写过"。
+    ///
+    /// 序列：fail(2s) → fail(4s) →〔Connected〕→ fail(2s) → Ok ⇒ 合计 **8s**；
+    /// 不清零的话第三次退避爬到 8s，合计 14s。
+    #[tokio::test(start_paused = true)]
+    async fn connected_state_resets_backoff_so_a_flap_is_not_capped() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (state_tx, state_rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let links = LinkSignals::default();
+        let observer = tokio::spawn(observe_states(state_rx, shutdown.clone(), links.clone()));
+
+        let counted = Arc::clone(&attempts);
+        let gate_states = state_tx;
+        let gate_links = links.clone();
+        let started = tokio::time::Instant::now();
+        let handle = tokio::spawn(supervisor_loop(
+            events,
+            move || {
+                let states = gate_states.clone();
+                let links = gate_links.clone();
+                let counted = Arc::clone(&counted);
+                async move {
+                    let n = counted.fetch_add(1, Ordering::SeqCst);
+                    if n == 2 {
+                        // 第三轮：先让状态消费者真的把 Connected 取走并置位，再返回失败，
+                        // "清零"与"算退避"的先后就没有歧义（不靠调度运气）。
+                        states.send(State::Connected).expect("状态消费者还活着");
+                        wait_until("observe_states 没把 Connected 变成清零信号", || {
+                            links.connected.load(Ordering::SeqCst)
+                        })
+                        .await;
+                    }
+                    if n < 3 {
+                        Err(WsError::Unavailable {
+                            code: 1,
+                            message: "system busy".into(),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            shutdown.clone(),
+            links.clone(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(30), handle)
+            .await
+            .expect("三次失败后应随第四次成功收尾退出")
+            .expect("supervisor 任务不得 panic");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            4,
+            "三次失败 + 一次成功 = 4 次尝试"
+        );
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(8),
+            "连上过之后的那次抖动必须从 2s 重新起退，而不是接着 8s 往 60s 封顶爬"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "抖动全程都由 supervisor 自己重连，不该惊动 manager"
+        );
+
+        shutdown.cancel();
+        let observed = tokio::time::timeout(Duration::from_secs(10), observer)
+            .await
+            .expect("状态消费者必须随关停退出")
+            .expect("消费者任务不得 panic");
+        assert!(
+            observed >= 1,
+            "那条 Connected 必须真被消费者取走，got {observed}"
+        );
+    }
+
+    /// 致命（永久）路径的**两半**：留下 `fatal` 标志（宿主据此非 0 退出）+ 自己
+    /// `shutdown.cancel()`（泵与状态消费者走各自的退出腿，而不是靠 `main.rs` 那 200ms
+    /// 之后的 runtime drop）；`Disconnected` 仍要投——`manager.run` 靠它收口。
+    #[tokio::test]
+    async fn permanent_refusal_marks_fatal_and_cancels_shutdown() {
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let links = LinkSignals::default();
+        let handle = tokio::spawn(supervisor_loop(
+            events,
+            || async {
+                Err(WsError::Rejected {
+                    code: 10003,
+                    message: "invalid app secret".into(),
+                })
+            },
+            shutdown.clone(),
+            links.clone(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("永久拒绝后 supervisor 必须退出")
+            .expect("supervisor 任务不得 panic");
+        assert!(
+            links.is_fatal(),
+            "永久放弃必须留下致命标志，否则退出码仍是 0，运维分不出\"死了\"和\"Ctrl+C 优雅停止\""
+        );
+        assert!(
+            shutdown.is_cancelled(),
+            "致命路径必须在 return 前自己 cancel，让泵与状态消费者走退出腿"
+        );
+        let got = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("Disconnected 仍要投给 manager，它靠这条收口")
+            .expect("通道没关");
+        assert!(matches!(got, PlatformEvent::Disconnected), "{got:?}");
+    }
+
+    /// 退出码的另一半在 `main.rs`：把致命标志变成非 0。钉的是 main 判定分支的**源码形状**
+    /// （`--lib` 里跑不了 `#[tokio::main] fn main`）；真二进制的 exit code 属 Task 13 冒烟。
+    /// 也就是说：这条证明"main 读了标志、且在优雅收尾之后按标志 exit(1)"这段代码存在且顺序对，
+    /// **不**证明真进程实测退出码。
+    #[test]
+    fn main_turns_a_fatal_supervisor_into_a_nonzero_exit_code() {
+        let source = include_str!("main.rs");
+        let after_run = &source[source
+            .find("manager.run(")
+            .expect("main.rs 必须跑 manager.run")..];
+        let mut cursor = 0usize;
+        for step in [
+            "let fatal = ",
+            "supervisor_fatal()",
+            "if fatal {",
+            "Duration::from_millis(200)",
+            "std::process::exit(1)",
+        ] {
+            let at = after_run[cursor..]
+                .find(step)
+                .unwrap_or_else(|| panic!("main 的致命退出分支缺了一环或顺序不对: {step}"));
+            cursor += at + 1;
+        }
+        assert!(
+            after_run.matches("std::process::exit(1)").count() == 1,
+            "非 0 退出只能挂在 fatal 分支上，Ctrl+C 那条腿必须仍是 0"
         );
     }
 

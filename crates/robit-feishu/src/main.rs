@@ -114,6 +114,8 @@ async fn main() {
     )
     .await
     .expect("Failed to connect to Feishu long connection");
+    // `ChatbotManager::new` 拿走 `platform` 的所有权，先留一份句柄给退出码判定（见步骤 6）。
+    let supervisor = Arc::clone(&platform);
 
     // 5. Create the manager and run.
     let manager = ChatbotManager::new(
@@ -145,12 +147,26 @@ async fn main() {
     let result = manager.run(shutdown.clone()).await;
     shutdown_watch.abort();
 
+    // supervisor 因**永久**错误放弃时长连接时，`PlatformEvent::Disconnected` 让
+    // `manager.run` 以 `Ok(())` 收尾（robit-chatbot/src/manager.rs:360-362）：只看
+    // result 分不出"Ctrl+C 优雅停止"和"长连接永久离线"，两者退出码都是 0，运维侧既
+    // 没有告警依据、systemd 的 Restart= 也没有触发理由。致命路径以非 0 结束。
+    let fatal = supervisor.supervisor_fatal();
+
     if let Err(e) = result {
         tracing::error!("ChatbotManager error: {}", e);
     }
+    if fatal {
+        tracing::error!("feishu: 长连接被永久拒绝，supervisor 已放弃重连；进程以退出码 1 结束");
+    }
 
     // Give background tasks a moment to flush (SQLite WAL, etc.)
+    // supervisor 自己 `shutdown.cancel()` 过，泵与状态消费者已经走各自的退出腿。
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    if fatal {
+        std::process::exit(1);
+    }
 
     tracing::info!("robit-feishu bot has stopped");
 }
