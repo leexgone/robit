@@ -160,6 +160,8 @@ cargo run -p robit-feishu -- --workdir /path/to/project
 
 `robit-feishu` receives events over the long connection (no public URL, intranet-friendly) and creates an independent Agent session per Feishu chat (1:1 or group). Replies are Feishu interactive cards that render full Markdown — tables included — and **grow in place** via card edits (`PATCH`), so a multi-tool turn stays one message; tool confirmation works the same as QQ (inline keywords). In group chats the reply is prefixed with an @mention of the asking user. Media: inbound images/files are downloaded to `media/` for the Agent, outbound images/files upload via the bot's own app — locally pre-checked (images ≤ 10 MB, files ≤ 30 MB; over the limit the upload is rejected **without sending any request**).
 
+**An answer longer than one card holds (~7,400 characters) is not truncated**: the remainder is automatically delivered as continuation cards, each headed with "（接上条）" ("continued"), up to 3 cards per turn. Later flushes of the same turn update that chain in place instead of posting a fresh stack. A long answer may therefore be 1–3 messages, but the content is always complete.
+
 > **One instance per app_id.** Feishu long-connection delivery is cluster mode, **not** broadcast: when several processes share one `app_id`, exactly one connection receives each event (design constraint C1). `robit-feishu` warns about this at startup — its directory lock only guards two instances inside the same workdir, not cross-machine duplicates. Do not point a second deployment (e.g. staging) at the same app credentials.
 
 ## Configuration

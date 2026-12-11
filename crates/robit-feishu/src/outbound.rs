@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use robit_agent::error::{AgentError, Result};
-use robit_chatbot::adapter::{PlatformAdapter, SendResult, UploadResult};
+use robit_chatbot::adapter::{PlatformAdapter, PlatformCaps, SendResult, UploadResult};
 use robit_chatbot::throttle::{SendLimiter, ThrottleError, WaitMode};
 use serde_json::Value;
 use tracing::{debug, error, warn};
@@ -62,6 +62,13 @@ pub(crate) struct OutboundMsg {
     pub(crate) at_prefix: String,
     /// 上次真正发出 PATCH 的 unix-ms；`0` = 从未编辑过（节拍器据此补差）。
     pub(crate) last_edit_ms: u64,
+    /// **溢出续卡链**（评审 C-1）：本回合首卡之后追加的续卡 `msg_id`，按顺序。
+    ///
+    /// 只有首卡这条记录会用；续卡自己的那份永远是空表（续卡的尾巴理论上还有，但
+    /// `MAX_TURN_CARDS` 已经封顶，再长就只在日志里点名，不再无限追加）。
+    /// 反复 flush 必须复用同一批续卡（PATCH 而不是再 POST），否则一次回合会堆出一
+    /// 长列新消息，正踩 §2 反目标。
+    pub(crate) continuations: Vec<String>,
 }
 
 impl OutboundMsg {
@@ -70,6 +77,7 @@ impl OutboundMsg {
             kind,
             at_prefix,
             last_edit_ms: 0,
+            continuations: Vec::new(),
         }
     }
 
@@ -182,6 +190,26 @@ fn reserve_edit_slot(prev: u64, now: u64, min_interval: Duration) -> u64 {
         return now;
     }
     now.max(prev.saturating_add(min_interval.as_millis() as u64))
+}
+
+/// 尾巴没能续出去时的可见化（评审 C-1）：把"丢了多少标量"落到 warn 上。
+///
+/// 只在**拿不到 `msg_id`**（发出去了但无法原地更新）这一条退路上用；正常路径由
+/// [`FeishuPlatformAdapter::deliver_overflow`] 自己点名。
+fn note_undelivered(
+    at_prefix: &str,
+    card_text: &str,
+    text: &str,
+    caps: &PlatformCaps,
+    chat_id: &str,
+    why: &str,
+) {
+    if let Some(tail) = crate::outbound_budget::undelivered(at_prefix, card_text, text, caps) {
+        warn!(
+            "feishu: 回合正文超出单卡预算 {why}，{} 标量未能送达: chat_id={chat_id}",
+            tail.chars().count()
+        );
+    }
 }
 
 /// `ThrottleError` → 宿主可据以决策的 `AgentError`。
@@ -492,7 +520,8 @@ impl FeishuPlatformAdapter {
         );
     }
 
-    /// 出站卡片的共同路径：节流 → 组请求体（两道字节闸门）→ 发送（token 失效重取一次）。
+    /// 出站卡片的共同路径：节流 → 组请求体（两道字节闸门）→ 发送（token 失效重取一次）
+    /// → **装不下的尾巴改发续卡**（评审 C-1）。
     ///
     /// `mode` 决定必达（`Final`，排队到 `max_wait` 后 `RateLimited`）还是可丢
     /// （`BestEffort`，拿不到额度立刻 `Ok(None)` 且**零请求**，裁定 3/4）。
@@ -519,10 +548,45 @@ impl FeishuPlatformAdapter {
         // 请求体**必须**由 outbound_budget 产出（裁定 6 / Step 3.5）：L1 收紧、at 前缀、
         // L2 终闸回退重切全在那一个函数里，手搓 json! 会让 147/365 变成假精度。
         let caps = Self::capabilities();
-        let (body, _) = outbound_budget::bounded_card_body(&caps, &at_prefix, text, |content| {
-            outbound_budget::card_request_body_for(&receive_id, content, &uuid)
-        });
+        let (body, card_text) =
+            outbound_budget::bounded_card_body(&caps, &at_prefix, text, |content| {
+                outbound_budget::card_request_body_for(&receive_id, content, &uuid)
+            });
 
+        let msg_id = self
+            .post_card(chat_id, id_type, &body)
+            .await?
+            .unwrap_or_default();
+        if msg_id.is_empty() {
+            // `code == 0` 说明消息**已经送达**，只是我们拿不到 id。谎报失败会让
+            // `ChatbotFrontend` 回落再发一条（§2 反目标），所以报成功 + 空 id；
+            // 不登记 ⇒ 后续 edit 命中"未知 id"分支，零请求拒掉。
+            warn!("feishu: 发送成功但响应没有 data.message_id，本条无法原地更新");
+            note_undelivered(
+                &at_prefix,
+                &card_text,
+                text,
+                &caps,
+                chat_id,
+                "本条拿不到 id",
+            );
+            return Ok(Some(SendResult { msg_id }));
+        }
+        self.outbound_msgs.lock().await.insert(
+            msg_id.clone(),
+            OutboundMsg::new(OutboundKind::Card, at_prefix.clone()),
+        );
+        self.deliver_overflow(chat_id, &msg_id, &at_prefix, &card_text, text)
+            .await;
+        Ok(Some(SendResult { msg_id }))
+    }
+
+    /// POST 一张卡的请求体，返回平台的 `message_id`（`None` = 响应里没有）。
+    ///
+    /// 从 [`Self::send_card`] 里分出来给续卡复用：token 重取、拒绝族、冷却接线只有一份，
+    /// 抄第二份就必然漂移。**不占 per-chat 额度**——调用方负责（续卡走
+    /// [`Self::post_continuation_card`] 那一手）。
+    async fn post_card(&self, chat_id: &str, id_type: &str, body: &str) -> Result<Option<String>> {
         let url = format!(
             "{}?receive_id_type={id_type}",
             messages_url(&self.config.domain)
@@ -539,30 +603,196 @@ impl FeishuPlatformAdapter {
                         .post(&url)
                         .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
                         .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
-                        .body(body.clone())
+                        .body(body.to_string())
                 },
                 &ctx,
             )
             .await
             .map_err(|b| b.0)?;
-
-        let msg_id = data
+        Ok(data
             .get("message_id")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if msg_id.is_empty() {
-            // `code == 0` 说明消息**已经送达**，只是我们拿不到 id。谎报失败会让
-            // `ChatbotFrontend` 回落再发一条（§2 反目标），所以报成功 + 空 id；
-            // 不登记 ⇒ 后续 edit 命中"未知 id"分支，零请求拒掉。
-            warn!("feishu: 发送成功但响应没有 data.message_id，本条无法原地更新");
-            return Ok(Some(SendResult { msg_id }));
+            .map(str::to_string))
+    }
+
+    /// PATCH 一张已登记卡的请求体：per-message 节拍（节流面 2）+ 拒绝族判死（裁定 5）。
+    ///
+    /// 同样是从 [`Self::send_card`] / [`Self::edit_card`] 抽出来复用的下半段。
+    async fn patch_card(&self, chat_id: &str, msg_id: &str, body: &str) -> Result<()> {
+        let now = now_ms();
+        let prev = self
+            .outbound_msgs
+            .lock()
+            .await
+            .get(msg_id)
+            .map_or(0, |m| m.last_edit_ms);
+        let slot = reserve_edit_slot(prev, now, self.config.edit_min_interval);
+        if let Some(backlog) = edit_backlog(prev, now, self.config.edit_min_interval) {
+            if sleep_or_shutdown(backlog, &self.shutdown).await {
+                return Err(internal(
+                    "feishu: edit wait cancelled by shutdown（进程在下线，不是平台限流）"
+                        .to_string(),
+                ));
+            }
         }
-        self.outbound_msgs.lock().await.insert(
-            msg_id.clone(),
-            OutboundMsg::new(OutboundKind::Card, at_prefix),
+        self.outbound_msgs
+            .lock()
+            .await
+            .entry(msg_id.to_string())
+            .and_modify(|m| m.last_edit_ms = slot);
+
+        let url = message_url(&self.config.domain, msg_id);
+        let ctx = RejectCtx {
+            what: "edit",
+            chat_id,
+            // 编辑的 429 说的是"这张卡片刷太快"，与"能不能往这个会话发新消息"不同域。
+            arms_send_bucket: false,
+        };
+        let result = self
+            .send_with_token_retry(
+                |token| {
+                    self.http
+                        .patch(&url)
+                        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
+                        .body(body.to_string())
+                },
+                &ctx,
+            )
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(boxed) => {
+                let (err, family) = *boxed;
+                if matches!(
+                    family,
+                    Some(Reject::NotWritable(_)) | Some(Reject::Permanent(_))
+                ) {
+                    self.outbound_msgs
+                        .lock()
+                        .await
+                        .entry(msg_id.to_string())
+                        .and_modify(|m| m.kind = OutboundKind::Unusable);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// **评审 C-1 的收口**：首张卡装不下的尾巴，按同一套闸门继续送成续卡。
+    ///
+    /// 首卡那条链上的第 `i` 张续卡记在 `OutboundMsg::continuations[i]`：已有就 PATCH
+    /// （一次回合反复 flush 只长出一列卡，不会每 flush 再 POST 一列，§2 反目标），
+    /// 缺了才 POST 新卡。续卡**不带 at 前缀**（@ 只属于回答的那张卡）。
+    /// 上限 `MAX_TURN_CARDS - 1` 张，触顶剩下的标量 `warn!` 点名，绝不静默。
+    async fn deliver_overflow(
+        &self,
+        chat_id: &str,
+        head: &str,
+        at_prefix: &str,
+        card_text: &str,
+        text: &str,
+    ) {
+        let caps = Self::capabilities();
+        let Some(mut pending) = outbound_budget::undelivered(at_prefix, card_text, text, &caps)
+        else {
+            return;
+        };
+        // 续卡是**新消息**，要寻址、要 POST 信封，所以这里自己解一次 receive_target
+        // （不从调用方透传：那会把 `deliver_overflow` 推到 8 个参数）。
+        let (id_type, receive_id) = match Self::receive_target(chat_id) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("feishu: 续卡无法定位收件方，尾巴没送: chat_id={chat_id} {e}");
+                return;
+            }
+        };
+        let chain = self
+            .outbound_msgs
+            .lock()
+            .await
+            .get(head)
+            .map(|m| m.continuations.clone())
+            .unwrap_or_default();
+        warn!(
+            "feishu: 回合正文超出单卡预算，{} 标量改发续卡: chat_id={chat_id} head={head}",
+            pending.chars().count()
         );
-        Ok(Some(SendResult { msg_id }))
+
+        for slot in 0..outbound_budget::MAX_TURN_CARDS.saturating_sub(1) {
+            let src = format!("{}{pending}", outbound_budget::CONTINUATION_PREFIX);
+            let existing = chain.get(slot).cloned();
+            let (body, shipped) = match &existing {
+                Some(_) => outbound_budget::bounded_card_body(&caps, "", &src, |content| {
+                    outbound_budget::card_edit_request_body(content)
+                }),
+                None => {
+                    let uuid = self.next_send_uuid(chat_id).await;
+                    outbound_budget::bounded_card_body(&caps, "", &src, |content| {
+                        outbound_budget::card_request_body_for(&receive_id, content, &uuid)
+                    })
+                }
+            };
+            let alive = match &existing {
+                Some(id) => match self.patch_card(chat_id, id, &body).await {
+                    Ok(()) => Some(id.clone()),
+                    Err(e) => {
+                        warn!("feishu: 续卡 PATCH 失败，尾巴留在回合里: chat_id={chat_id} {e}");
+                        None
+                    }
+                },
+                None => self.post_continuation_card(chat_id, id_type, &body).await,
+            };
+            let Some(id) = alive else { break };
+            if existing.is_none() {
+                self.outbound_msgs
+                    .lock()
+                    .await
+                    .entry(head.to_string())
+                    .and_modify(|m| m.continuations.push(id.clone()));
+            }
+            pending = outbound_budget::undelivered("", &shipped, &src, &caps).unwrap_or_default();
+            if pending.is_empty() {
+                return;
+            }
+        }
+        if !pending.trim().is_empty() {
+            warn!(
+                "feishu: 回合正文超过 {} 张卡，仍有 {} 标量放不下（已丢弃，G2 终态不完整）: chat_id={chat_id}",
+                outbound_budget::MAX_TURN_CARDS,
+                pending.chars().count()
+            );
+        }
+    }
+
+    /// 续卡的 POST：先占 per-chat 额度（续卡是**新消息**，与首卡同一配额域，C8），
+    /// 再发出去并登记成可编辑卡片。额度拿不到 / 平台报错 ⇒ `None`，调用方就此收手
+    /// （回合已经看得见一半，为一根尾巴把必达消息排到 `max_wait` 后炸 ❌ 更糟）。
+    async fn post_continuation_card(
+        &self,
+        chat_id: &str,
+        id_type: &str,
+        body: &str,
+    ) -> Option<String> {
+        let limiter = self.send_limiter(chat_id).await;
+        if limiter
+            .reserve(WaitMode::BestEffort, &self.shutdown)
+            .await
+            .is_err()
+        {
+            warn!("feishu: 续卡被 per-chat 预算挡住，这一张没发出去: chat_id={chat_id}");
+            return None;
+        }
+        let id = self.post_card(chat_id, id_type, body).await.ok()??;
+        if id.is_empty() {
+            return None;
+        }
+        // 登记成 Card（续卡同样是卡片，下一次 flush 要能 PATCH 它）；没有 at 前缀。
+        self.outbound_msgs.lock().await.insert(
+            id.clone(),
+            OutboundMsg::new(OutboundKind::Card, String::new()),
+        );
+        Some(id)
     }
 
     /// 媒体出站（image / file）的发送体。正文只是一个资源 key（几十字节），
@@ -631,7 +861,7 @@ impl FeishuPlatformAdapter {
     /// 原地编辑卡片。**绝不回落成 send**（§2 反目标），走**节流面 2**
     /// （per-message 节拍），**从不碰 per-chat 令牌桶**（裁定 4/5）。
     pub(crate) async fn edit_card(&self, chat_id: &str, msg_id: &str, text: &str) -> Result<()> {
-        let (at_prefix, prev) = {
+        let at_prefix = {
             let registry = self.outbound_msgs.lock().await;
             match registry.get(msg_id) {
                 // 未知 id：我们没发过它。不猜形态、不打 PATCH（会撞 230071），
@@ -656,77 +886,23 @@ impl FeishuPlatformAdapter {
                          （不可写/永久族），本条不再发 PATCH"
                     )));
                 }
-                Some(msg) => (msg.at_prefix.clone(), msg.last_edit_ms),
+                Some(msg) => msg.at_prefix.clone(),
             }
         };
-
-        // 节流面 2：补差 sleep，等待 select! 上 shutdown。这里**没有任何**
-        // send_limiter / reserve 调用——两条节流面互不共享（裁定 4）。
-        let now = now_ms();
-        let slot = reserve_edit_slot(prev, now, self.config.edit_min_interval);
-        if let Some(backlog) = edit_backlog(prev, now, self.config.edit_min_interval) {
-            if sleep_or_shutdown(backlog, &self.shutdown).await {
-                return Err(internal(
-                    "feishu: edit wait cancelled by shutdown（进程在下线，不是平台限流）"
-                        .to_string(),
-                ));
-            }
-        }
-        self.outbound_msgs
-            .lock()
-            .await
-            .entry(msg_id.to_string())
-            .and_modify(|m| m.last_edit_ms = slot);
 
         // 编辑信封（只有 content 一个键）复用同一个 bounded 生产者：C7 说编辑的体积上限
         // 与发送一致，所以 L1/L2 两道闸门一步都不能省。at 前缀逐字复用上次的值。
         let caps = Self::capabilities();
-        let (body, _) = outbound_budget::bounded_card_body(&caps, &at_prefix, text, |content| {
-            outbound_budget::card_edit_request_body(content)
-        });
+        let (body, card_text) =
+            outbound_budget::bounded_card_body(&caps, &at_prefix, text, |content| {
+                outbound_budget::card_edit_request_body(content)
+            });
+        self.patch_card(chat_id, msg_id, &body).await?;
 
-        let url = message_url(&self.config.domain, msg_id);
-        let ctx = RejectCtx {
-            what: "edit",
-            chat_id,
-            arms_send_bucket: false,
-        };
-        let result = self
-            .send_with_token_retry(
-                |token| {
-                    self.http
-                        .patch(&url)
-                        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
-                        .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
-                        .body(body.clone())
-                },
-                &ctx,
-            )
+        // 首张卡装不下的尾巴改发续卡（评审 C-1）。失败只 `warn!`：首卡的 PATCH 已经落地，
+        // 把尾巴的投递问题升级成"整次 edit 失败"会让基座误判这张卡写不进去。
+        self.deliver_overflow(chat_id, msg_id, &at_prefix, &card_text, text)
             .await;
-
-        // 失败处置（裁定 5 + 评审 I-1）：**不回落 send**，且**只有平台明确说"这条写不进去"
-        // 的族才判死**：
-        // - `NotWritable` / `Permanent` ⇒ 标 `Unusable`，后续 edit 零请求直接拒，
-        //   `ChatbotFrontend` 因此不再对同一条刷 PATCH；
-        // - `RateLimited` / `Unknown` ⇒ 瞬态（或我们猜的），不改判，下一次 flush 再试；
-        // - **族为 `None`**（传输层失败、token 端点自己失败、重取后仍 token 失效）⇒ 绝不判死。
-        //   早先用 `!err.is_rate_limited()` 判死，把这三类也算进去了：一次网络抖动就把一张
-        //   本来可编辑的卡片永久标死，之后每帧 flush 零请求被拒、基座随即发新消息——
-        //   正是 §2 反目标，而且症状是"机器人对同一回合反复发新消息"，极难归因。
-        if let Err(boxed) = result {
-            let (err, family) = *boxed;
-            if matches!(
-                family,
-                Some(Reject::NotWritable(_)) | Some(Reject::Permanent(_))
-            ) {
-                self.outbound_msgs
-                    .lock()
-                    .await
-                    .entry(msg_id.to_string())
-                    .and_modify(|m| m.kind = OutboundKind::Unusable);
-            }
-            return Err(err);
-        }
         Ok(())
     }
 
@@ -892,7 +1068,7 @@ mod tests {
     use robit_chatbot::adapter::PlatformCaps;
     use robit_chatbot::throttle::ThrottleConfig;
     use serde_json::json;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use crate::config::FeishuConfig;
@@ -2244,17 +2420,27 @@ mod tests {
         );
 
         let sends = outbound_requests(&server, "/im/v1/messages").await;
-        assert_eq!(sends.len(), 2);
+        // C-1 溢出续卡之后每条长回答不止一张 POST，按 receive_id 取**各自的首卡**比对。
+        let first_for = |who: &str| -> String {
+            sends
+                .iter()
+                .find(|(_, _, b)| serde_json::from_str::<Value>(b).unwrap()["receive_id"] == who)
+                .map(|(_, _, b)| b.clone())
+                .expect("该 receive_id 至少有一张卡")
+        };
         let card_len = |raw: &str| -> usize {
             let p: Value = serde_json::from_str(raw).unwrap();
             p["content"].as_str().unwrap().len()
         };
-        let group_l1 = card_len(&sends[0].2);
-        let solo_l1 = card_len(&sends[1].2);
+        let group_l1 = card_len(&first_for("oc_c1"));
+        let solo_l1 = card_len(&first_for("ou_other"));
 
-        for (label, raw) in [("群聊", &sends[0].2), ("单聊", &sends[1].2)] {
+        for (label, raw) in [
+            ("群聊", first_for("oc_c1")),
+            ("单聊", first_for("ou_other")),
+        ] {
             assert!(
-                !crate::outbound_budget::body_over_limit(raw),
+                !crate::outbound_budget::body_over_limit(&raw),
                 "{label} 请求体必须落进 30000B，实测 {}B",
                 raw.len()
             );
@@ -2280,14 +2466,312 @@ mod tests {
         };
         // 群聊那条的完整卡片正文里含前缀；按"完整正文 − 前缀成本"折算出纯正文长度，
         // 与单聊那条的纯正文直接可比。
-        let group_body = inner_len(&sends[0].2) - prefix_cost;
-        let solo_body = inner_len(&sends[1].2);
+        let group_body = inner_len(&first_for("oc_c1")) - prefix_cost;
+        let solo_body = inner_len(&first_for("ou_other"));
         assert!(
             solo_body >= group_body + prefix_cost,
             "前缀必须从 L1 预算里扣：单聊正文 {solo_body}B − 群聊正文 {group_body}B = {}\
              ，不足前缀成本 {prefix_cost}B ⇒ 前缀是贴着预算白加的（C-1 原缺陷形状）",
             solo_body - group_body
         );
+    }
+
+    // ============================================================ 评审 C-1: 溢出续卡
+
+    /// 剥掉闸门自己贴的尾部标记（字符闸门的 `…` / 字节闸门的 `TRUNCATION_MARKER`），
+    /// 剩下的才是"从原文里真带出去的那串标量"。
+    fn strip_shipped_markers(text: &str) -> &str {
+        let no_byte = text
+            .strip_suffix(robit_chatbot::outbound::TRUNCATION_MARKER)
+            .unwrap_or(text);
+        no_byte.strip_suffix('…').unwrap_or(no_byte)
+    }
+
+    /// 抓所有卡片正文（POST 与 PATCH 都算），按线上顺序，**已剥掉续卡首行标记**。
+    ///
+    /// 断言只依赖收到的 wire body，不读 `outbound_msgs` 等内部状态（C-1 要钉的就是
+    /// "离开进程的东西"完整）。`strip_prefix` 只在正好开头时剥，剥不掉就原样留着，
+    /// 于是"前缀漏到第二张卡"这种错也会被拼接断言抓到。
+    async fn wire_card_bodies(server: &MockServer) -> Vec<String> {
+        let mut out = Vec::new();
+        for (method, url, body) in outbound_requests(server, "/im/v1/messages").await {
+            let _ = (method, url);
+            let parsed: Value = serde_json::from_str(&body).expect("出站体是 JSON");
+            let content = parsed["content"].as_str().unwrap_or_default();
+            let card: Value = serde_json::from_str(content).expect("content 是卡片 JSON");
+            let text = card["body"]["elements"][0]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            out.push(
+                text.strip_prefix(crate::outbound_budget::CONTINUATION_PREFIX)
+                    .unwrap_or(&text)
+                    .to_string(),
+            );
+        }
+        out
+    }
+
+    /// 每张卡的正文开头（不剥前缀也不剥标记），用来看 @ 前缀 / 续卡标记落在哪张上。
+    /// 取 64 个标量：真 open_id 的 `<at>` 前缀本身就有 46 字符，取少了会切在断言中间。
+    async fn wire_card_heads(server: &MockServer) -> Vec<String> {
+        let mut out = Vec::new();
+        for (_, _, body) in outbound_requests(server, "/im/v1/messages").await {
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            let content = parsed["content"].as_str().unwrap_or_default();
+            let card: Value = serde_json::from_str(content).unwrap();
+            out.push(
+                card["body"]["elements"][0]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(64)
+                    .collect(),
+            );
+        }
+        out
+    }
+
+    /// POST 每次回一个不同的 `message_id`（固定 id 会把续卡登记成同一条，测不出链）。
+    async fn mock_send_counting(server: &MockServer, prefix: &str) {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&n);
+        let p = prefix.to_string();
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/messages"))
+            .respond_with(move |_: &wiremock::Request| {
+                let i = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "code": 0, "msg": "success",
+                    "data": { "message_id": format!("{p}_{i}") }
+                }))
+            })
+            .mount(server)
+            .await;
+    }
+
+    /// PATCH 一律回成功（溢出路径不关心被编辑那张的响应体）。
+    async fn mock_patch_ok(server: &MockServer, msg_id: &str) {
+        Mock::given(method("PATCH"))
+            .and(path(format!("/open-apis/im/v1/messages/{msg_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"code": 0})))
+            .mount(server)
+            .await;
+    }
+
+    /// PATCH **任意**消息都回成功：续卡链上的每一条都要能被原地更新。
+    async fn mock_patch_ok_any(server: &MockServer) {
+        Mock::given(method("PATCH"))
+            .and(path_regex("/open-apis/im/v1/messages/.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"code": 0})))
+            .mount(server)
+            .await;
+    }
+
+    /// **C-1 主用例**：>7400 字的回合 = 首卡 PATCH + 至少一张续卡，且拼接回来一字不丢。
+    ///
+    /// 断言的比较对象：`wire_card_bodies()` 的拼接 == 送进去的原文；PATCH 次数 ≥1；
+    /// POST 的续卡数 ≥1。改前首卡被字符闸门砍到 7400 就完事，尾巴静默消失 ⇒ 拼接断言红。
+    #[tokio::test]
+    async fn overlong_turn_delivers_the_tail_as_continuation_cards() {
+        let server = fake_feishu().await;
+        mock_send_counting(&server, "om_ov").await;
+        mock_patch_ok(&server, "om_ov_1").await;
+        let adapter = outbound_adapter(&server);
+
+        adapter
+            .send_message("chat:oc_ov", "开头")
+            .await
+            .expect("建卡应成功");
+        let full = "甲".repeat(9_000);
+        adapter
+            .edit_message("chat:oc_ov", "om_ov_1", &full)
+            .await
+            .expect("编辑应成功");
+
+        let patches = outbound_requests(&server, "/messages/om_ov_1").await;
+        assert!(!patches.is_empty(), "首卡必须还是走 PATCH 原地更新");
+        let bodies = wire_card_bodies(&server).await;
+        assert!(
+            bodies.len() >= 3,
+            "建卡 + 首卡溢出 ⇒ 至少要有一张续卡，实际 {n} 张出体",
+            n = bodies.len()
+        );
+        let delivered: String = bodies[1..]
+            .iter()
+            .map(|b| strip_shipped_markers(b))
+            .collect();
+        assert_eq!(
+            delivered.chars().count(),
+            full.chars().count(),
+            "溢出续卡拼接后 {} 标量，原文 {} 标量 ⇒ 有字符丢了",
+            delivered.chars().count(),
+            full.chars().count()
+        );
+        assert_eq!(delivered, full, "离开进程的内容必须逐字等于回合全文");
+    }
+
+    /// **C-1 反向钉子**：≤7400 字 ⇒ 恰好一张卡，零额外 send。
+    /// 比较对象是"打到 messages 端点的 POST 条数"——溢出逻辑误触发就会多 POST。
+    #[tokio::test]
+    async fn turn_within_cap_stays_one_card_with_no_extra_sends() {
+        let server = fake_feishu().await;
+        mock_send_counting(&server, "om_fit").await;
+        mock_patch_ok(&server, "om_fit_1").await;
+        let adapter = outbound_adapter(&server);
+
+        let exact = "乙".repeat(PlatformCaps::feishu().max_message_length);
+        adapter
+            .send_message("chat:oc_fit", &exact)
+            .await
+            .expect("建卡应成功");
+        adapter
+            .edit_message("chat:oc_fit", "om_fit_1", &exact)
+            .await
+            .expect("编辑应成功");
+
+        let posts = outbound_requests(&server, "/im/v1/messages")
+            .await
+            .into_iter()
+            .filter(|r| r.0 == "POST")
+            .count();
+        assert_eq!(
+            posts, 1,
+            "恰好等于上限的回合不得多出任何一张卡，实发 {posts} POST"
+        );
+        let bodies = wire_card_bodies(&server).await;
+        assert_eq!(
+            bodies.len(),
+            2,
+            "建卡 + 编辑，两张卡都是同一回合正文: {bodies:?}"
+        );
+        assert!(
+            bodies.iter().all(|b| !b.contains("接上条")),
+            "没溢出就不许出现续卡标记: {bodies:?}"
+        );
+    }
+
+    /// **C-1 群聊那一支**：溢出走 `at` 前缀路径时，前缀只能在首卡上。
+    /// 比较对象是每张卡正文的开头 40 个标量。
+    #[tokio::test]
+    async fn overflow_keeps_the_at_prefix_on_the_first_card_only() {
+        let server = fake_feishu().await;
+        mock_send_counting(&server, "om_atov").await;
+        let adapter = outbound_adapter(&server);
+        record_trigger(
+            &adapter,
+            "chat:oc_atov",
+            "om_trigger_1",
+            "ou_sender_real_open_id_0123456789",
+        )
+        .await;
+
+        adapter
+            .send_message("chat:oc_atov", &"丙".repeat(20_000))
+            .await
+            .expect("超长群聊回合要发得出去");
+
+        let heads = wire_card_heads(&server).await;
+        assert!(heads.len() >= 2, "溢出必须多出续卡: {heads:?}");
+        assert!(
+            heads[0].starts_with("<at id=ou_sender_real_open_id_0123456789></at>"),
+            "首卡必须带 @ 前缀: {heads:?}"
+        );
+        for (i, head) in heads.iter().enumerate().skip(1) {
+            assert!(
+                !head.contains("<at "),
+                "第 {} 张续卡混进了 @ 前缀: {head:?}",
+                i + 1
+            );
+            assert!(
+                head.starts_with("（接上条）"),
+                "第 {} 张续卡首行必须自解释，got {head:?}",
+                i + 1
+            );
+        }
+        let bodies = wire_card_bodies(&server).await;
+        let delivered: String = bodies
+            .iter()
+            .map(|b| {
+                b.trim_end_matches(robit_chatbot::outbound::TRUNCATION_MARKER)
+                    .trim_end_matches('…')
+            })
+            .collect::<Vec<&str>>()
+            .concat();
+        let head_prefix = "<at id=ou_sender_real_open_id_0123456789></at>\n";
+        let delivered = delivered.strip_prefix(head_prefix).unwrap_or(&delivered);
+        assert_eq!(
+            delivered.chars().count(),
+            20_000,
+            "溢出续卡必须把 20000 标量全送出去，got {}",
+            delivered.chars().count()
+        );
+    }
+
+    /// **C-1 反 §2 反目标的钉子**：同一回合反复 flush 必须复用同一批续卡（PATCH），
+    /// 而不是每次 flush 再 POST 一列新卡。比较对象 = POST 总次数。
+    #[tokio::test]
+    async fn repeated_flush_reuses_the_continuation_chain() {
+        let server = fake_feishu().await;
+        mock_send_counting(&server, "om_rx").await;
+        // 续卡链上的每一条都要能被 PATCH，所以挂的是通配 PATCH。
+        mock_patch_ok_any(&server).await;
+        let adapter = outbound_adapter(&server);
+
+        adapter.send_message("chat:oc_rx", "起").await.unwrap();
+        for extra in 1..=4 {
+            adapter
+                .edit_message("chat:oc_rx", "om_rx_1", &"丁".repeat(7_400 + extra * 900))
+                .await
+                .expect("每次 flush 的编辑都要成功");
+        }
+        let posts = outbound_requests(&server, "/im/v1/messages")
+            .await
+            .into_iter()
+            .filter(|r| r.0 == "POST")
+            .count();
+        assert!(
+            posts <= 3,
+            "续卡必须复用（PATCH），四次溢出 flush 却 POST 了 {posts} 张新卡（首卡那张算 1）"
+        );
+    }
+
+    /// 纯函数面：`undelivered` 必须按**线上交付了多少**算尾巴，不是按字符闸门推。
+    /// 比较对象是返回值本身。
+    #[test]
+    fn undelivered_measures_what_actually_shipped() {
+        let caps = PlatformCaps::feishu();
+        let full = "戊".repeat(9_000);
+        let at = "<at id=ou_x></at>\n";
+        // 首卡贴了 at 前缀 + `…`（第一道闸门的产物）
+        let shipped = format!("{at}{}", "戊".repeat(caps.max_message_length - 1) + "…");
+        let tail = outbound_budget::undelivered(at, &shipped, &full, &caps).expect("有尾巴");
+        assert_eq!(tail.chars().count(), 9_000 - (caps.max_message_length - 1));
+        // 全送出去了 ⇒ None
+        assert!(outbound_budget::undelivered(at, &shipped, "短", &caps).is_none());
+        // 第二道/终闸砍得更狠时，尾巴要按更狠的那一刀算
+        let harsh = format!(
+            "{at}{}{}",
+            "戊".repeat(100),
+            robit_chatbot::outbound::TRUNCATION_MARKER
+        );
+        assert_eq!(
+            outbound_budget::undelivered(at, &harsh, &full, &caps)
+                .expect("更狠的一刀必须有尾巴")
+                .chars()
+                .count(),
+            9_000 - 100
+        );
+    }
+
+    /// 纯函数面：`MAX_TURN_CARDS` 与基座的分段上限同源（不另立常数）。
+    #[test]
+    fn turn_card_cap_reuses_the_base_segment_cap() {
+        assert_eq!(
+            outbound_budget::MAX_TURN_CARDS,
+            robit_chatbot::outbound::MAX_OUTBOUND_SEGMENTS
+        );
+        assert!(outbound_budget::CONTINUATION_PREFIX.ends_with('\n'));
     }
 
     // ------------------------------------------- 评审 I-1 / I-3 / I-4 补的钉子
@@ -2396,14 +2880,16 @@ mod tests {
             "线上 body 必须逐字节等于独立算出的期望串"
         );
 
-        // 段 2：长正文必须还是"收紧过"的形状——绕过预算函数就露馅。
+        // 段 2：长正文的**首卡**必须还是"收紧过"的形状——绕过预算函数就露馅。
+        // （C-1 溢出续卡之后最后一条 POST 是续卡，不带截断标记，所以这里取第一条长正文。）
         let long = "\"".repeat(14_000);
+        let before = outbound_requests(&server, "/im/v1/messages").await;
         adapter
             .send_message("user:ou_oracle", &long)
             .await
             .expect("长正文也要发出去");
         let sends = outbound_requests(&server, "/im/v1/messages").await;
-        let (_, _, long_body) = &sends[sends.len() - 1];
+        let (_, _, long_body) = &sends[before.len()];
         assert!(
             !crate::outbound_budget::body_over_limit(long_body),
             "绕过 bounded_card_body 的手搓拼装会让请求体越过硬限，实测 {}B",

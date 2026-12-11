@@ -38,7 +38,8 @@
 //! 预收紧（第二道）+ 发前按 L2 复核（终闸）"两步，故本模块的编号比设计多一级。
 
 use robit_chatbot::adapter::PlatformCaps;
-use robit_chatbot::outbound::{prepare_outbound, TRUNCATION_MARKER};
+use robit_chatbot::markdown::prepare_markdown_for_platform;
+use robit_chatbot::outbound::{prepare_outbound, MAX_OUTBOUND_SEGMENTS, TRUNCATION_MARKER};
 use tracing::debug;
 
 use crate::protocol::{build_card_content, fits_card_budget, CARD_BODY_BYTE_LIMIT};
@@ -260,6 +261,72 @@ fn request_body_for(receive_id: &str, msg_type: &str, content_json: &str, uuid: 
     .to_string()
 }
 
+/// 溢出续卡每张的首行标记（评审 C-1 / DoD G2"终态等于完整回复"）。
+///
+/// 续卡不是新答案，是上一条被闸门砍掉的尾巴，所以第一行必须自己说清这一点。
+pub(crate) const CONTINUATION_PREFIX: &str = "（接上条）\n";
+
+/// 一个回合最多能变成几张卡（首卡 + 续卡）。
+///
+/// 取基座的 `MAX_OUTBOUND_SEGMENTS` 同一个数：**非编辑平台本来就规定一条长答案最多
+/// 3 条消息**，所以"编辑平台因溢出而多出的卡"用同一个上限，既对齐 §2 反目标
+/// （不做消息风暴），也不引入第二个需要解释的常数。触顶仍剩尾巴 ⇒ `warn!` 点名丢了多少。
+pub(crate) const MAX_TURN_CARDS: usize = MAX_OUTBOUND_SEGMENTS;
+
+/// 送完这张卡之后，`pending` 里**还没上线**的那一段（`None` = 已经送干净了）。
+///
+/// 这是 C-1 溢出续卡的唯一推进依据，而且它是**读回线上真正交付了什么**算出来的，
+/// 不是重算闸门砍点：
+///
+/// - `card_text` 是 [`bounded_card_body`] 的第二个返回值 = `at_prefix` + 两道闸门的产物；
+/// - 两道闸门都只做"取标量前缀 + 贴尾部标记"（`shrink_to_card_budget` 与 L2 回退重切
+///   都走 `head_chars`），所以**剥掉 at 前缀与尾部的 `TRUNCATION_MARKER` / `…` 之后，
+///   它就是 `project_once(pending)` 的一个标量前缀**；
+/// - 尾巴 = 投影正文里那个前缀长度之后的部分。
+///
+/// 为什么不按第一道闸门自己算砍点（`max - 1` 个标量）：第二道（L1 字节）与终闸（L2）
+/// 会砍得**更狠**，按第一道算就会把那一段漏掉——正是 C-1 要修的缺陷形状。这样写还
+/// 顺带覆盖了 emoji / 控制字符正文。
+///
+/// `shortcut:` 若正文本来就以 `…` 结尾，这里会多剥一个标量 ⇒ 下一张卡**重复**一个字符
+/// 而不是少一个。重复比丢字好（G2 要的是完整回复），且真机概率极低。
+pub(crate) fn undelivered(
+    at_prefix: &str,
+    card_text: &str,
+    pending: &str,
+    caps: &PlatformCaps,
+) -> Option<String> {
+    // 标记的叠放顺序决定了剥离顺序：第一道贴 `…`，第二道/终闸在其后追加
+    // `TRUNCATION_MARKER`（`shrink_to_card_budget` 的 candidate、L2 回退的 `:354`），
+    // 所以反序剥。每一步都基于上一步的结果，**不能**都从 `card_text` 起算。
+    let without_head_prefix = card_text.strip_prefix(at_prefix).unwrap_or(card_text);
+    let without_byte_marker = without_head_prefix
+        .strip_suffix(TRUNCATION_MARKER)
+        .unwrap_or(without_head_prefix);
+    let delivered = without_byte_marker
+        .strip_suffix('…')
+        .unwrap_or(without_byte_marker)
+        .chars()
+        .count();
+    let projected = project_once(pending, caps);
+    let total = projected.chars().count();
+    if delivered >= total {
+        return None;
+    }
+    let tail: String = projected.chars().skip(delivered).collect();
+    (!tail.trim().is_empty()).then_some(tail)
+}
+
+/// 只做投影、不做长度闸门的那一步（与 [`prepare_outbound`] 的 `:99-103` 同一判据），
+/// 保证 `undelivered` 量的标量偏移与闸门看到的完全是同一串字符。
+fn project_once(text: &str, caps: &PlatformCaps) -> String {
+    if text.trim().is_empty() {
+        text.to_string()
+    } else {
+        prepare_markdown_for_platform(text, &caps.markdown_features)
+    }
+}
+
 /// 卡片**编辑**（`PATCH /im/v1/messages/{id}`）的请求体：只有 `content` 一个键。
 ///
 /// C7 的编辑接口不重发 `receive_id` / `msg_type` / `uuid`，所以这层信封比 POST 的小；
@@ -380,7 +447,7 @@ pub(crate) fn body_over_limit(request_body_json: &str) -> bool {
 
 /// 取 `text` 的前 `keep` 个标量。`char_indices` 给出的偏移天然是 char 边界，所以不可能
 /// 劈开 emoji / 4 字节标量。
-fn head_chars(text: &str, keep: usize) -> &str {
+pub(crate) fn head_chars(text: &str, keep: usize) -> &str {
     text.char_indices()
         .nth(keep)
         .map_or(text, |(byte, _)| &text[..byte])

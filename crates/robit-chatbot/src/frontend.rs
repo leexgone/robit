@@ -475,7 +475,28 @@ impl ChatbotFrontend {
             text.len(),
             full.chars().count()
         );
-        let prepared = prepare_outbound(&full, caps).segments[0].clone();
+        // 评审 C-1：**只有真的砍到东西**时才把未截断的全文交给适配器。
+        //
+        // 编辑型 caps 上 `prepare_outbound` 只截断不分段，所以 `segments[0]` 就是"砍完的
+        // 首卡"，尾巴在这一刀里物理消失 ⇒ 适配器侧无论怎么写都补不回续卡。改成溢出时
+        // 传全量，让适配器（`outbound_budget::shrink_to_card_budget` → 同一个
+        // `prepare_outbound`）自己切第一张、并把尾巴送成续卡。
+        //
+        // 长度闸门仍然只在 `prepare_outbound` 收口，且**没溢出时载荷与改动前逐字节相同**
+        // （`full` 未溢出 ⇒ `segments[0] == 投影结果`，适配器再走一遍是幂等 no-op），
+        // 所以对不重复过闸门的第三方适配器也是零行为差异。
+        let outbound = prepare_outbound(&full, caps);
+        let prepared = if outbound.truncated {
+            tracing::warn!(
+                "[chatbot] 回合正文超出单卡预算，交完整全文由适配器溢出续卡: chat_id='{}', turn_len={}, cap={}",
+                self.chat_id,
+                full.chars().count(),
+                caps.max_message_length
+            );
+            full.clone()
+        } else {
+            outbound.segments.into_iter().next().unwrap_or_default()
+        };
 
         let mut last_msg_id = self.last_msg_id.lock().await;
         let mut broken = self.edit_broken.lock().await;
@@ -1440,6 +1461,54 @@ mod tests {
         assert_eq!(segs.len(), 3, "7000 字必须分段而不是消息风暴: {segs:?}");
         assert!(segs.iter().all(|s| s.chars().count() <= 2000));
         assert!(segs.last().unwrap().contains("已截断"));
+    }
+
+    /// **评审 C-1 的接缝钉子**：整卡替换的 flush 必须把**未截断**的回合全文交给适配器。
+    ///
+    /// 断言的比较对象是 `MockSender` 记下的 edit/send 载荷长度，不是任何内部状态。
+    /// 改前是 `prepare_outbound(&full, caps).segments[0]`：在编辑型 caps 上基座自己就把
+    /// 尾巴砍了（`outbound.rs:127-132`），适配器拿到的永远只有前 7400 标量 ⇒ 溢出续卡
+    /// 在适配器里**物理上不可能实现**（尾巴已经不存在）。长度闸门仍然只在
+    /// `prepare_outbound` 收口——适配器侧（`outbound_budget::shrink_to_card_budget`）
+    /// 本来就要再过一遍同一个函数，这里少切一刀不会让任何字节绕过闸门。
+    #[tokio::test]
+    async fn in_place_flush_hands_the_adapter_the_untruncated_turn_text() {
+        let sender = MockSender::new_feishu();
+        let fe = make_frontend(sender.clone(), false).await;
+        let cap = PlatformCaps::feishu().max_message_length;
+        let full = "甲".repeat(cap + 2_000);
+        fe.on_event(AgentEvent::TextDelta(full.clone())).await.unwrap();
+        fe.on_event(AgentEvent::TurnComplete).await.unwrap();
+
+        let sent = sender.sent_texts();
+        assert_eq!(sent.len(), 1, "首帧是建卡: {sent:?}");
+        assert_eq!(
+            sent[0].chars().count(),
+            cap + 2_000,
+            "基座提前截断 ⇒ 适配器永远看不到尾巴（C-1 的根因就在这一刀）"
+        );
+    }
+
+    /// C-1 的另一半：**没溢出时载荷与改动前逐字节相同**（幂等 pass-through），
+    /// 所以这条改动对任何"自己不重复过闸门"的第三方 `edits_in_place` 适配器也只是
+    /// 少了一次冗余裁剪，不改变可见结果。
+    #[tokio::test]
+    async fn in_place_flush_payload_is_unchanged_when_text_fits() {
+        let sender = MockSender::new_feishu();
+        let fe = make_frontend(sender.clone(), false).await;
+        let text = "| 持仓 | 现价 |\n|---|---|\n| 贵州茅台 | 105.00 |\n";
+        fe.on_event(AgentEvent::TextDelta(text.into())).await.unwrap();
+        fe.on_event(AgentEvent::TurnComplete).await.unwrap();
+        let expected = prepare_outbound(text, &PlatformCaps::feishu())
+            .segments
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            sender.sent_texts(),
+            vec![expected],
+            "投影口径必须由 prepare_outbound 唯一决定（未溢出时不得变样）"
+        );
     }
 
     #[tokio::test]
