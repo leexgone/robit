@@ -6,9 +6,15 @@
 //! aren't cut mid-construct), sends a progress hint when tools run, and
 //! delegates tool confirmation to the shared [`Confirmer`].
 //!
-//! On platforms with edit support, the first message is sent then edited in
-//! place to create a "growing message" effect; otherwise segments are sent as
-//! separate messages, bounded per flush (see `MAX_OUTBOUND_SEGMENTS`).
+//! Outbound shapes by capability (see [`crate::adapter::PlatformCaps`]):
+//!
+//! - **in-place edit**（`supports_edit && edits_in_place`，飞书卡片 `PATCH`）：首帧建卡，
+//!   之后每次 flush 编辑同一条消息，载荷是**本回合累积全文**（`turn_text`）——PATCH 是整卡
+//!   替换，只送增量会把已显示的前一段从屏幕上抹掉（设计 §6.6）。编辑失败**不回落 send**：
+//!   本回合判死、内容留在累积里，只在回合收尾时最多补一条兜底。
+//! - **alias edit**（`supports_edit && !edits_in_place`，robit-qq：它的 `edit_message` 忽略
+//!   `msg_id` 退化成再发一条）：每次 flush 送**本次**缓冲，逐字节维持改动前的行为。
+//! - **no edit**（微信）：一次 flush 分成长度受限的多条消息（见 `MAX_OUTBOUND_SEGMENTS`）。
 //!
 //! # Outbound inventory
 //!
@@ -113,6 +119,13 @@ pub struct ChatbotFrontend {
     pub db: Arc<Mutex<rusqlite::Connection>>,
     /// Buffer to accumulate text until TurnComplete.
     pub buffer: Mutex<String>,
+    /// 本回合已产生的**全文**（设计 §6.6）：`buffer` 是"自上次 flush 起新增的部分"，
+    /// `turn_text` 跨 flush 累积，回合结束（TurnComplete / Error / 硬中止）清零。
+    /// 只有 `edits_in_place` 的平台会往里写——PATCH 整卡替换，载荷必须带全量。
+    turn_text: Mutex<String>,
+    /// 本回合的 in-place 编辑是否已经失败：失败即判死，剩余内容留在 `turn_text`，
+    /// 回合结束时最多补一条兜底（不得每次失败都立刻 send，§2 反目标）。
+    edit_broken: Mutex<bool>,
     /// ID of the last message sent (for edit-based updates, e.g., replacing a
     /// progress hint with the actual response).
     pub last_msg_id: Mutex<Option<String>>,
@@ -158,6 +171,8 @@ impl ChatbotFrontend {
             confirmer,
             db,
             buffer: Mutex::new(String::new()),
+            turn_text: Mutex::new(String::new()),
+            edit_broken: Mutex::new(false),
             last_msg_id: Mutex::new(None),
             progress_hint_sent: Mutex::new(false),
             hint_policy: HintPolicy::Always,
@@ -221,6 +236,11 @@ impl ChatbotFrontend {
     /// so session bookkeeping stays consistent.
     pub async fn notify_turn_aborted(&self) {
         self.busy.store(false, Ordering::Relaxed);
+        // 回合作废：卡片状态一并清掉，否则下一回合的首帧会 PATCH 这张旧卡，
+        // 并把上一回合没发出去的文本叠进去。
+        *self.last_msg_id.lock().await = None;
+        *self.turn_text.lock().await = String::new();
+        *self.edit_broken.lock().await = false;
         self.set_typing_state(false).await;
     }
 
@@ -300,8 +320,20 @@ impl ChatbotFrontend {
     }
 
     /// Flush the buffer: take all accumulated text, sanitize it, send it, and save to DB.
-    /// This ensures Markdown is parsed as a whole and we only send once per turn.
-    async fn flush_buffer(&self) {
+    /// `final_flush` = 这一次是回合的收尾（TurnComplete / Error），写不进去才允许补兜底。
+    async fn flush_buffer(&self, final_flush: bool) {
+        let caps = self.platform_sender.capabilities();
+
+        // 整卡替换的平台（飞书 `PATCH`：请求体就是卡片的新内容，没写的部分从屏幕上消失）
+        // 走回合级累积，见 [`Self::flush_in_place`] 与设计 §6.6。另外两族保持改动前的语义
+        // 一个字节不变：QQ 的 `edit_message` 忽略 msg_id、退化成再发一条
+        // （`crates/robit-qq/src/platform.rs:397-403`），带全量会把前一段重复印一遍；
+        // 微信根本不能编辑，走分段 send。
+        if caps.supports_edit && caps.edits_in_place {
+            self.flush_in_place(&caps, final_flush).await;
+            return;
+        }
+
         let mut buffer = self.buffer.lock().await;
         if buffer.is_empty() {
             return;
@@ -315,8 +347,6 @@ impl ChatbotFrontend {
             text.len()
         );
 
-        let caps = self.platform_sender.capabilities();
-
         // Shared outbound guard: content projection (platform readability)
         // followed by the length guard. Projection runs on EVERY platform —
         // all-false features mean plain-text projection, not "skip". It is
@@ -329,6 +359,7 @@ impl ChatbotFrontend {
         if caps.supports_edit {
             // Edit-capable platforms keep the single-message model: the first
             // message of the turn is edited in place into the final answer.
+            // （`edits_in_place = false` 的一族：载荷仍是**本次**缓冲，旧语义。）
             let prepared = &outbound.segments[0];
             match last_msg_id.clone() {
                 Some(msg_id) => {
@@ -391,6 +422,112 @@ impl ChatbotFrontend {
                         break;
                     }
                 }
+            }
+        }
+
+        // Save the original (un-truncated) message to database
+        if !text.is_empty() {
+            self.save_assistant_message(&text).await;
+        }
+    }
+
+    /// 整卡替换平台（`edits_in_place`）的 flush，设计 §6.6 + §2 反目标。
+    ///
+    /// 两条口径：
+    /// 1. **回合内累积**：`buffer` 每次 flush 清空，`turn_text` 保留到回合结束；编辑载荷
+    ///    取 `turn_text` 的全量（不是本次增量），否则已显示的前一段会被 PATCH 抹掉。
+    ///    长度/投影口径不变，仍只有 [`prepare_outbound`] 一处出口，取它的第一段
+    ///    （编辑型平台上它恒为一段——截断而不分段）。
+    /// 2. **编辑失败不回落 send**：一次失败即把本回合的编辑判死，剩余内容留在
+    ///    `turn_text` 里安静放弃（不再对同一条刷 PATCH，适配器侧 Task 10 也已经零请求拒）；
+    ///    只有回合收尾（`final_flush`）仍写不进去时才**补一条**兜底消息。一次回合最多一条：
+    ///    兜底之后 `turn_text` 在回合收尾处清零，再来一次收尾 flush 直接空转。
+    async fn flush_in_place(&self, caps: &PlatformCaps, final_flush: bool) {
+        let mut buffer = self.buffer.lock().await;
+        let text = std::mem::take(&mut *buffer);
+        drop(buffer);
+        if text.is_empty() && !final_flush {
+            // 没有新增内容、又不是回合收尾：无事可做（与"空缓冲直接返回"的旧形状一致）。
+            return;
+        }
+        if !text.is_empty() {
+            self.turn_text.lock().await.push_str(&text);
+        }
+        let full = self.turn_text.lock().await.clone();
+        if full.is_empty() {
+            // 整个回合一个字都没吐：不发空卡片。
+            return;
+        }
+        tracing::trace!(
+            "[chatbot] flush_buffer(in_place): chat_id='{}', delta_len={}, turn_len={}",
+            self.chat_id,
+            text.len(),
+            full.chars().count()
+        );
+        let prepared = prepare_outbound(&full, caps).segments[0].clone();
+
+        let mut last_msg_id = self.last_msg_id.lock().await;
+        let mut broken = self.edit_broken.lock().await;
+        let mut written = false;
+
+        if *broken {
+            tracing::debug!(
+                "[chatbot] 本回合编辑已判死，剩余 {} 字随回合累积等待收尾: chat_id='{}'",
+                full.chars().count(),
+                self.chat_id
+            );
+        } else if let Some(msg_id) = last_msg_id.clone() {
+            match self
+                .platform_sender
+                .edit(&self.chat_id, &msg_id, &prepared)
+                .await
+            {
+                Ok(()) => written = true,
+                Err(e) => {
+                    *broken = true;
+                    tracing::warn!(
+                        "[chatbot] in-place edit failed（不回落 send）: chat_id='{}', msg_id='{}', error={}",
+                        self.chat_id,
+                        msg_id,
+                        e
+                    );
+                }
+            }
+        } else {
+            // 回合首帧：这条 send 是**建卡**，不是兜底（卡片还不存在，无从编辑）。
+            match self.platform_sender.send(&self.chat_id, &prepared).await {
+                Ok(res) => {
+                    *last_msg_id = Some(res.msg_id);
+                    written = true;
+                    tracing::trace!(
+                        "[chatbot] card created: chat_id='{}', msg_len={}",
+                        self.chat_id,
+                        prepared.len()
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    "[chatbot] failed to create card: chat_id='{}', error={}",
+                    self.chat_id,
+                    e
+                ),
+            }
+        }
+
+        if !written && final_flush {
+            match self.platform_sender.send(&self.chat_id, &prepared).await {
+                Ok(res) => {
+                    *last_msg_id = Some(res.msg_id);
+                    tracing::warn!(
+                        "[chatbot] 编辑不可用，回合收尾补发一条兜底: chat_id='{}', msg_len={}",
+                        self.chat_id,
+                        prepared.len()
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    "[chatbot] 兜底发送也失败: chat_id='{}', error={}",
+                    self.chat_id,
+                    e
+                ),
             }
         }
 
@@ -496,7 +633,7 @@ impl Frontend for ChatbotFrontend {
                     self.chat_id, name, self.auto_approve
                 );
                 // Flush any buffered text before showing tool progress.
-                self.flush_buffer().await;
+                self.flush_buffer(false).await;
                 // In auto-approve mode, send a progress hint so the user knows
                 // the bot is working. In manual mode, the Confirmer already
                 // sends a confirm prompt — no extra hint needed.
@@ -534,11 +671,13 @@ impl Frontend for ChatbotFrontend {
                     "[chatbot] TurnComplete received: chat_id='{}', flushing buffered reply",
                     self.chat_id
                 );
-                self.flush_buffer().await;
+                self.flush_buffer(true).await;
                 self.log_thinking_summary();
                 // Reset per-turn state.
                 *self.progress_hint_sent.lock().await = false;
                 *self.last_msg_id.lock().await = None;
+                *self.turn_text.lock().await = String::new();
+                *self.edit_broken.lock().await = false;
                 self.busy.store(false, Ordering::Relaxed);
                 self.set_typing_state(false).await;
             }
@@ -547,8 +686,12 @@ impl Frontend for ChatbotFrontend {
                     "[chatbot] Error received: chat_id='{}', error={}",
                     self.chat_id, e
                 );
-                self.flush_buffer().await;
+                self.flush_buffer(true).await;
                 self.log_thinking_summary();
+                // Error 同样是回合结束：卡片状态不清，下一回合的首帧会去 PATCH 这张旧卡。
+                *self.last_msg_id.lock().await = None;
+                *self.turn_text.lock().await = String::new();
+                *self.edit_broken.lock().await = false;
                 self.busy.store(false, Ordering::Relaxed);
                 self.set_typing_state(false).await;
                 let msg = format!("❌ Error: {}", e);
@@ -569,8 +712,8 @@ impl Frontend for ChatbotFrontend {
                 // 兜底路径（范式 P3）：主路径是 Manager 层本地读 ContextWatcher
                 // 直接回复，不进 Agent。这里只服务「宿主把 `/context` 原样
                 // 转发进来」的场景。先 flush 已在流式的回合文本，避免报告
-                // 与回复混成一条消息。
-                self.flush_buffer().await;
+                // 与回复混成一条消息。回合还没结束 ⇒ 非收尾 flush。
+                self.flush_buffer(false).await;
                 let text = report.render(mode);
                 if let Err(e) = self.platform_sender.send(&self.chat_id, &text).await {
                     tracing::warn!(
@@ -668,6 +811,9 @@ mod tests {
         typing: StdMutex<Vec<(String, bool)>>,
         /// When true, `set_typing` records the call then returns an error.
         fail_typing: bool,
+        /// When true, `edit` records the attempt and returns `RateLimited`
+        /// (the platform-side "this card is dead" shape).
+        fail_edit: bool,
     }
 
     impl MockSender {
@@ -682,6 +828,7 @@ mod tests {
                 skip_best_effort,
                 typing: StdMutex::new(Vec::new()),
                 fail_typing: false,
+                fail_edit: false,
                 caps: PlatformCaps {
                     supports_edit: edit,
                     returns_msg_id: true,
@@ -703,7 +850,28 @@ mod tests {
                 skip_best_effort: false,
                 typing: StdMutex::new(Vec::new()),
                 fail_typing: false,
+                fail_edit: false,
                 caps: PlatformCaps::wechat(),
+            })
+        }
+        /// Feishu-shaped sender: 生产 caps（`supports_edit` **且** `edits_in_place`），
+        /// 编辑一律成功。用 `PlatformCaps::feishu()` 而不是手搓，口径就钉在基座取值上。
+        fn new_feishu() -> Arc<Self> {
+            Self::new_feishu_editing(true)
+        }
+        /// 同上，但 `edit` 回 `RateLimited`（Task 11 Step 4.5 的用例形状）。
+        fn new_feishu_edit_failing() -> Arc<Self> {
+            Self::new_feishu_editing(false)
+        }
+        fn new_feishu_editing(edit_ok: bool) -> Arc<Self> {
+            Arc::new(Self {
+                sent: StdMutex::new(Vec::new()),
+                edits: StdMutex::new(Vec::new()),
+                skip_best_effort: false,
+                typing: StdMutex::new(Vec::new()),
+                fail_typing: false,
+                fail_edit: !edit_ok,
+                caps: PlatformCaps::feishu(),
             })
         }
         /// Sender whose typing hook always fails (best-effort contract test).
@@ -714,11 +882,30 @@ mod tests {
                 skip_best_effort: false,
                 typing: StdMutex::new(Vec::new()),
                 fail_typing: true,
+                fail_edit: false,
                 caps: PlatformCaps::qq(),
             })
         }
         fn sent_texts(&self) -> Vec<String> {
             self.sent.lock().unwrap().iter().map(|(_, t)| t.clone()).collect()
+        }
+        /// 记录的编辑载荷（丢掉 chat_id / msg_id，专看送了什么文本）。
+        fn edit_texts(&self) -> Vec<String> {
+            self.edits
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, _, t)| t.clone())
+                .collect()
+        }
+        /// 记录的编辑目标 msg_id（专看是不是在同一条上刷）。
+        fn edit_msg_ids(&self) -> Vec<String> {
+            self.edits
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, m, _)| m.clone())
+                .collect()
         }
         fn typing_calls(&self) -> Vec<(String, bool)> {
             self.typing.lock().unwrap().clone()
@@ -747,11 +934,18 @@ mod tests {
             self.send(chat_id, text).await.map(Some)
         }
         async fn edit(&self, chat_id: &str, msg_id: &str, text: &str) -> Result<()> {
+            // 记的是**尝试**（含失败的这一次），用例数的是"有没有继续刷 PATCH"。
             self.edits.lock().unwrap().push((
                 chat_id.to_string(),
                 msg_id.to_string(),
                 text.to_string(),
             ));
+            if self.fail_edit {
+                return Err(robit_agent::AgentError::RateLimited {
+                    retry_after_secs: Some(1),
+                    message: "mock: patch refused".into(),
+                });
+            }
             Ok(())
         }
         async fn set_typing(&self, chat_id: &str, active: bool) -> Result<()> {
@@ -1080,6 +1274,291 @@ mod tests {
         let edits = sender.edits.lock().unwrap();
         assert_eq!(edits.len(), 1);
         assert!(edits[0].2.contains("最终答案"));
+    }
+
+    // ------------------------------------------------------------------
+    // 回合级累积（设计 §6.6）：整卡替换的平台每次编辑都带**本回合全文**
+    // ------------------------------------------------------------------
+
+    /// 测试用事件构造：一次工具调用 = 回合内的一次 flush 触发点（走 `on_event` 生产接缝）。
+    fn tool_call(id: &str) -> AgentEvent {
+        AgentEvent::ToolCallRequested {
+            tool_call_id: id.into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_platform_receives_monotonic_full_turn_text() {
+        let sender = MockSender::new_feishu();
+        let fe = make_frontend(sender.clone(), true).await; // auto_approve：提示消息当卡片
+        fe.on_event(tool_call("tc1")).await.unwrap(); // send #1 = 本回合的卡
+        fe.on_event(AgentEvent::TextDelta("A".into()))
+            .await
+            .unwrap();
+        fe.on_event(tool_call("tc2")).await.unwrap(); // flush → edit
+        fe.on_event(AgentEvent::TextDelta("B".into()))
+            .await
+            .unwrap();
+        // 第三次 flush：载荷必须仍是回合全文（"AB"），不是最后一段增量。
+        fe.on_event(tool_call("tc3")).await.unwrap();
+        // 单调性用**全量**断言：edits[1] == "AB"，不是 "B"。
+        assert_eq!(
+            sender.edit_texts(),
+            vec!["A".to_string(), "AB".to_string()],
+            "PATCH 是整卡替换，漏掉前一段就等于把已显示的文字从屏幕上抹掉"
+        );
+        assert_eq!(
+            sender.sent_texts().len(),
+            1,
+            "回合内不得因为 flush 而新增消息: {:?}",
+            sender.sent_texts()
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_complete_flush_is_final_and_full() {
+        let sender = MockSender::new_feishu();
+        let fe = make_frontend(sender.clone(), true).await;
+        fe.on_event(tool_call("tc1")).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("A".into()))
+            .await
+            .unwrap();
+        fe.on_event(tool_call("tc2")).await.unwrap(); // edit "A"
+        fe.on_event(AgentEvent::TextDelta("B".into()))
+            .await
+            .unwrap();
+        fe.on_event(AgentEvent::TurnComplete).await.unwrap(); // 末次 edit = 全量
+        let edits = sender.edit_texts();
+        assert_eq!(
+            edits.last(),
+            Some(&"AB".to_string()),
+            "TurnComplete 那一次必须是回合全文: {edits:?}"
+        );
+        assert_eq!(
+            edits.iter().filter(|e| e.as_str() == "AB").count(),
+            1,
+            "全量那一条只能出现一次（收尾不得重复刷两遍）: {edits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qq_alias_edit_keeps_per_flush_increment() {
+        // QQ 形（supports_edit=true，edits_in_place=false：它的 edit_message 忽略 msg_id、
+        // 退化成再发一条）。载荷必须仍是**增量**，否则后一条会把前一条重复印一遍。
+        let sender = MockSender::new_with_edit(true);
+        let fe = make_frontend(sender.clone(), false).await;
+        fe.on_event(AgentEvent::TextDelta("A".into()))
+            .await
+            .unwrap();
+        fe.on_event(tool_call("tc1")).await.unwrap(); // 无卡 ⇒ send 建条，载荷 "A"
+        fe.on_event(AgentEvent::TextDelta("B".into()))
+            .await
+            .unwrap();
+        fe.on_event(tool_call("tc2")).await.unwrap(); // edit=再发一条 ⇒ 只能带 "B"
+        assert_eq!(
+            sender.sent_texts(),
+            vec!["A".to_string()],
+            "首帧发送的必须是本段内容"
+        );
+        assert_eq!(
+            sender.edit_texts(),
+            vec!["B".to_string()],
+            "QQ 形平台第二次 flush 的载荷必须仍是增量"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_edit_platform_unchanged() {
+        // 微信形（supports_edit=false）：分段 send 一条不多一条不少，载荷与改前逐字节一致。
+        let sender = MockSender::new_wechat();
+        let fe = make_frontend(sender.clone(), false).await;
+        fe.on_event(AgentEvent::TextDelta("甲".repeat(1500)))
+            .await
+            .unwrap();
+        fe.on_event(tool_call("tc1")).await.unwrap();
+        let after_first = sender.sent_texts();
+        assert_eq!(after_first, vec!["甲".repeat(1500)], "第一段原样送出");
+        assert!(
+            sender.edits.lock().unwrap().is_empty(),
+            "非编辑平台不得走 edit 路径"
+        );
+
+        fe.on_event(AgentEvent::TextDelta("乙".repeat(1500)))
+            .await
+            .unwrap();
+        fe.on_event(AgentEvent::TurnComplete).await.unwrap();
+        let texts = sender.sent_texts();
+        assert_eq!(texts.len(), 2, "两次 flush ⇒ 两条消息，不叠加: {texts:?}");
+        assert_eq!(
+            texts[1],
+            "乙".repeat(1500),
+            "第二条只能有本段内容，混进回合累积就是回归"
+        );
+        assert_eq!(
+            fe.turn_text.lock().await.as_str(),
+            "",
+            "非整卡替换的平台不参与回合累积（不付这份内存）"
+        );
+
+        // 超长正文仍按 caps 分段（3 段封顶），与改动前同一形状。
+        let long = MockSender::new_wechat();
+        let fe2 = make_frontend(long.clone(), false).await;
+        fe2.on_event(AgentEvent::TextDelta("a".repeat(7000)))
+            .await
+            .unwrap();
+        fe2.on_event(AgentEvent::TurnComplete).await.unwrap();
+        let segs = long.sent_texts();
+        assert_eq!(segs.len(), 3, "7000 字必须分段而不是消息风暴: {segs:?}");
+        assert!(segs.iter().all(|s| s.chars().count() <= 2000));
+        assert!(segs.last().unwrap().contains("已截断"));
+    }
+
+    #[tokio::test]
+    async fn buffer_cleared_but_turn_text_kept_until_turn_end() {
+        let sender = MockSender::new_feishu();
+        let fe = make_frontend(sender.clone(), false).await;
+        fe.on_event(AgentEvent::TextDelta("甲".into()))
+            .await
+            .unwrap();
+        fe.on_event(tool_call("tc1")).await.unwrap(); // flush：建卡 + 累积保留
+        assert_eq!(
+            fe.buffer.lock().await.as_str(),
+            "",
+            "flush 必须清空增量缓冲"
+        );
+        assert_eq!(
+            fe.turn_text.lock().await.as_str(),
+            "甲",
+            "但回合全文要留到回合结束（下一次 flush 还得带上它）"
+        );
+        fe.on_event(AgentEvent::TurnComplete).await.unwrap();
+        assert_eq!(
+            fe.turn_text.lock().await.as_str(),
+            "",
+            "TurnComplete 之后清零，否则下一回合会叠加上一回合的文字"
+        );
+    }
+
+    #[tokio::test]
+    async fn error_flush_reuses_same_message() {
+        let sender = MockSender::new_feishu();
+        let fe = make_frontend(sender.clone(), true).await;
+        fe.on_event(tool_call("tc1")).await.unwrap(); // 建卡（send #1）
+        fe.on_event(AgentEvent::TextDelta("部分答案".into()))
+            .await
+            .unwrap();
+        fe.on_event(AgentEvent::Error(robit_agent::AgentError::ToolError(
+            "boom".into(),
+        )))
+        .await
+        .unwrap();
+        assert_eq!(
+            sender.edit_texts(),
+            vec!["部分答案".to_string()],
+            "Error 收尾的 flush 也要编辑同一条卡片"
+        );
+        assert_eq!(
+            sender.edit_msg_ids(),
+            vec!["msg-1".to_string()],
+            "编辑目标必须还是那张卡，不是新消息"
+        );
+        let texts = sender.sent_texts();
+        assert_eq!(texts.len(), 2, "只多一条错误通知：{:?}", texts);
+        assert!(texts[1].contains("Error"), "错误通知: {texts:?}");
+        assert_eq!(
+            fe.turn_text.lock().await.as_str(),
+            "",
+            "Error 也是回合结束：卡片状态必须清零，下一回合不能改这张卡"
+        );
+        assert!(fe.last_msg_id.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn edit_failure_does_not_fall_back_to_send() {
+        let sender = MockSender::new_feishu_edit_failing();
+        let fe = make_frontend(sender.clone(), true).await;
+        fe.on_event(tool_call("tc1")).await.unwrap(); // 建卡 send #1
+        for i in 0..4 {
+            fe.on_event(AgentEvent::TextDelta(format!("段{i}")))
+                .await
+                .unwrap();
+            fe.on_event(tool_call(&format!("tc{i}"))).await.unwrap(); // edit 失败
+        }
+        // 改前：每次失败立刻 send ⇒ 这里会多出一串新消息（§2 反目标）。
+        assert_eq!(
+            sender.sent_texts().len(),
+            1,
+            "编辑失败不得变成新消息: {:?}",
+            sender.sent_texts()
+        );
+        assert_eq!(
+            sender.edit_texts().len(),
+            1,
+            "判死之后本回合不再对同一条刷 PATCH"
+        );
+        let mut expect = String::new();
+        for i in 0..4 {
+            expect.push_str(&format!("段{i}"));
+        }
+        assert_eq!(
+            fe.turn_text.lock().await.as_str(),
+            expect.as_str(),
+            "写不进去的内容必须留在回合累积里，一个字都不能丢"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_failure_emits_exactly_one_final_fallback() {
+        let sender = MockSender::new_feishu_edit_failing();
+        let fe = make_frontend(sender.clone(), true).await;
+        fe.on_event(tool_call("tc1")).await.unwrap(); // 建卡 send #1
+        fe.on_event(AgentEvent::TextDelta("A".into()))
+            .await
+            .unwrap();
+        fe.on_event(tool_call("tc2")).await.unwrap(); // edit 失败
+        fe.on_event(AgentEvent::TextDelta("B".into()))
+            .await
+            .unwrap();
+        fe.on_event(AgentEvent::TurnComplete).await.unwrap();
+        let texts = sender.sent_texts();
+        assert_eq!(texts.len(), 2, "回合末最多补一条兜底: {texts:?}");
+        assert_eq!(
+            texts[1], "AB",
+            "兜底那条带的必须是回合全文（一条就把话说完）"
+        );
+        // 再来一次回合末 flush（Error 与 TurnComplete 前后相接的真实形状）：不得第二条。
+        fe.flush_buffer(true).await;
+        assert_eq!(
+            sender.sent_texts().len(),
+            2,
+            "兜底一条封顶: {:?}",
+            sender.sent_texts()
+        );
+    }
+
+    #[tokio::test]
+    async fn aborted_turn_resets_card_state() {
+        // manager 的硬中止路径不发 TurnComplete，卡片状态必须由 abort 自己清干净。
+        let sender = MockSender::new_feishu();
+        let fe = make_frontend(sender.clone(), true).await;
+        fe.on_event(tool_call("tc1")).await.unwrap();
+        fe.on_event(AgentEvent::TextDelta("半成品".into()))
+            .await
+            .unwrap();
+        fe.on_event(tool_call("tc2")).await.unwrap();
+        assert!(!fe.turn_text.lock().await.is_empty());
+        fe.notify_turn_aborted().await;
+        assert_eq!(
+            fe.turn_text.lock().await.as_str(),
+            "",
+            "中止即回合结束：文本没 flush 的那部分随回合作废，留着下一回合会和新书叠在一张卡里"
+        );
+        assert!(
+            fe.last_msg_id.lock().await.is_none(),
+            "下一回合必须新建卡片，不能 PATCH 上一回合那张"
+        );
     }
 
     // ------------------------------------------------------------------
