@@ -488,6 +488,54 @@ async fn observe_states(
     observed
 }
 
+/// **后台任务看门狗**（评审 I-1）。
+///
+/// 改前 `connect()` 把三个 `JoinHandle` 全丢了（`let (_pump, _states) = …` + 裸
+/// `tokio::spawn(supervisor_loop(…))`），而 vendored 层没有 `catch_unwind`：任何
+/// 一个任务 panic 都会**静默**打死它。最坏的那条路是 pump 死掉——`manager.run()`
+/// 从此永久等在 `recv_event()` 上（`adapter.tx` 还活着，通道永不关闭），进程带着
+/// 一条已经聋了的长连接继续跑，收到 SIGTERM 才以 **0** 退出，外部监督既看不见
+/// 告警也没有重启理由。
+///
+/// 处置复用 supervisor 永久拒绝那条已经有的接线（`LinkSignals::mark_fatal` +
+/// `Disconnected` + `shutdown.cancel()`），因此宿主侧只需认得"致命"这一个事实；
+/// 退出码本身归 `main.rs`（见 M-3 的分族）。
+///
+/// `biased` 让关停先于"任务结束"被看见：一次 Ctrl+C 会让三个任务都正常返回，
+/// 那是预期收尾，不是事故。返回值 `Some((名字, 是否 panic))` 只为可断言性——
+/// 副作用（标志 / 事件 / cancel）在返回前已经全部做完。
+async fn watch_links<A, B, C>(
+    pump: (&'static str, JoinHandle<A>),
+    observer: (&'static str, JoinHandle<B>),
+    supervisor: (&'static str, JoinHandle<C>),
+    links: LinkSignals,
+    events: mpsc::UnboundedSender<PlatformEvent>,
+    shutdown: CancellationToken,
+) -> Option<(&'static str, bool)> {
+    let (pump_name, mut pump) = pump;
+    let (observer_name, mut observer) = observer;
+    let (supervisor_name, mut supervisor) = supervisor;
+    let died = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return None,
+        r = &mut pump => (pump_name, r.is_err()),
+        r = &mut observer => (observer_name, r.is_err()),
+        r = &mut supervisor => (supervisor_name, r.is_err()),
+    };
+    let (name, panicked) = died;
+    error!(
+        "feishu: 后台链路任务 {name} 提前结束（{}）⇒ 判定长连接已失能，主动收摊\
+         （不收摊的话 manager.run 会永久挂在 recv_event 上，进程还以 0 退出）",
+        if panicked { "panic" } else { "意外返回" }
+    );
+    if events.send(PlatformEvent::Disconnected).is_err() {
+        debug!("feishu: manager 已退出，看门狗的 Disconnected 无人接收");
+    }
+    links.mark_fatal();
+    shutdown.cancel();
+    Some(died)
+}
+
 impl FeishuPlatformAdapter {
     /// 接上入站面：建适配器、**取走并消费两条通道**、起长连接 supervisor。
     ///
@@ -532,12 +580,12 @@ impl FeishuPlatformAdapter {
              跨目录并行部署不会被拦住"
         );
 
-        let (_pump, _states) = adapter.spawn_channels();
+        let (pump, observer) = adapter.spawn_channels();
 
         let bridge = adapter.bridge();
         let token = shutdown.clone();
         let events = adapter.tx.clone();
-        tokio::spawn(supervisor_loop(
+        let supervisor = tokio::spawn(supervisor_loop(
             events,
             move || {
                 let client = Arc::clone(&client);
@@ -545,8 +593,19 @@ impl FeishuPlatformAdapter {
                 let token = token.clone();
                 async move { client.run(bridge.as_ref(), token.cancelled()).await }
             },
-            shutdown,
+            shutdown.clone(),
             adapter.links.clone(),
+        ));
+
+        // 三个句柄一次交给看门狗（评审 I-1）：句柄只能有一个主人，所以这里
+        // **移动**进去，`connect()` 自己不再留副本。
+        tokio::spawn(watch_links(
+            ("pump", pump),
+            ("state observer", observer),
+            ("supervisor", supervisor),
+            adapter.links.clone(),
+            adapter.tx.clone(),
+            shutdown,
         ));
 
         Ok(adapter)
@@ -977,6 +1036,179 @@ pub(crate) mod tests {
             .count();
         assert_eq!(hits, 1, "永久错误后不得再打 endpoint，实际 {hits} 次");
         shutdown.cancel();
+    }
+
+    /// 代替"本该活到关停"的后台任务：永远等下去，直到被 drop。
+    async fn wait_forever<T>() -> T {
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+
+    /// **I-1 的核心**：三个后台任务里任何一个 panic，`manager.run()` 不会知道——
+    /// 它永久等在 `recv_event()` 上（泵死了但 `adapter.tx` 还活着），于是进程带着
+    /// 一个**已经聋了的长连接**继续跑，退出码还是 0。看门狗必须把它变成
+    /// `Disconnected` + 致命标志 + `shutdown.cancel()`。
+    ///
+    /// 断言的比较对象：看门狗返回的 `(名字, 是不是 panic)`、`links.is_fatal()`、
+    /// 事件通道里**真的取到**一条 `PlatformEvent::Disconnected`、以及 token 已取消。
+    ///
+    /// 测法是**真 spawn 一个 panic 的任务**再把它交给看门狗，不是喂假 future：
+    /// "任务 panic 只以 `JoinError` 回来、不会打死看门狗"这一环正是 spawn 边界提供的，
+    /// 也就是评审要的"钉在生产接缝上"。
+    #[tokio::test]
+    async fn watch_links_contains_a_panicking_pump() {
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let links = LinkSignals::default();
+        let pump = tokio::spawn(async {
+            panic!("故意让泵炸掉");
+        });
+        let observer = tokio::spawn(wait_forever::<usize>());
+        let supervisor = tokio::spawn(wait_forever::<()>());
+
+        let died = tokio::time::timeout(
+            Duration::from_secs(10),
+            watch_links(
+                ("pump", pump),
+                ("state observer", observer),
+                ("supervisor", supervisor),
+                links.clone(),
+                events,
+                shutdown.clone(),
+            ),
+        )
+        .await
+        .expect("看门狗必须在泵死掉后自己收摊，而不是永远等下去");
+        assert_eq!(
+            died,
+            Some(("pump", true)),
+            "要指名死的是哪一个，并认定它是 panic（不是干净返回）"
+        );
+        assert!(
+            links.is_fatal(),
+            "panic 必须置致命标志（宿主据此非 0 退出）"
+        );
+        assert!(
+            shutdown.is_cancelled(),
+            "致命路径必须自己 cancel，让其余任务走退出腿"
+        );
+        let got = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("必须给 manager 投一条 Disconnected（它靠这个从 recv_event 回来）")
+            .expect("通道没关");
+        assert!(matches!(got, PlatformEvent::Disconnected), "{got:?}");
+    }
+
+    /// 正常关停**不算事故**：`shutdown` 已取消时看门狗要安静退出，
+    /// 不得置致命标志、不得投 `Disconnected`（否则一次 Ctrl+C 就变成"永久离线"）。
+    #[tokio::test]
+    async fn watch_links_stays_quiet_on_intentional_shutdown() {
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let links = LinkSignals::default();
+        // 三个任务都跟着关停一起正常结束。
+        let closing = shutdown.clone();
+        let pump = tokio::spawn(async move {
+            closing.cancelled().await;
+        });
+        let closing = shutdown.clone();
+        let observer = tokio::spawn(async move {
+            closing.cancelled().await;
+            0usize
+        });
+        let closing = shutdown.clone();
+        let supervisor = tokio::spawn(async move {
+            closing.cancelled().await;
+        });
+        shutdown.cancel();
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            watch_links(
+                ("pump", pump),
+                ("state observer", observer),
+                ("supervisor", supervisor),
+                links.clone(),
+                events,
+                shutdown.clone(),
+            ),
+        )
+        .await
+        .expect("关停路径必须立刻返回");
+        assert!(outcome.is_none(), "关停不该报「有任务死了」: {outcome:?}");
+        assert!(
+            !links.is_fatal(),
+            "一次 Ctrl+C 不是永久离线，不许置致命标志"
+        );
+        assert!(rx.try_recv().is_err(), "关停不该给 manager 投 Disconnected");
+    }
+
+    /// 任务**自己干净返回**（没 panic、也没关停）同样是事故：这三个任务本该活到
+    /// 关停，提前返回意味着链路再也不会给 manager 投事件。看门狗要抓，但标成非 panic。
+    #[tokio::test]
+    async fn watch_links_flags_an_unexpected_clean_exit_too() {
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let links = LinkSignals::default();
+        let died = tokio::time::timeout(
+            Duration::from_secs(10),
+            watch_links(
+                ("pump", tokio::spawn(async {})),
+                ("state observer", tokio::spawn(async { 0usize })),
+                ("supervisor", tokio::spawn(async {})),
+                links.clone(),
+                events,
+                shutdown.clone(),
+            ),
+        )
+        .await
+        .expect("任务都返回了，看门狗必须收摊");
+        assert!(
+            matches!(died, Some((_, false))),
+            "意外干净退出也要被抓住并标成非 panic: {died:?}"
+        );
+        assert!(links.is_fatal(), "提前收摊同样要置致命标志");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("要投 Disconnected")
+                .expect("通道没关"),
+            PlatformEvent::Disconnected
+        ));
+    }
+
+    /// **生产接缝的半边**：`connect()` 必须把**三个**句柄都交给看门狗，
+    /// 而不是像改前那样 `let (_pump, _states) = ...` 丢掉。`--lib` 里跑不了真
+    /// `#[tokio::main]`，所以这里钉源码形状（同 `main_turns_a_fatal_supervisor_...` 的做法）；
+    /// 上面三条用例钉的是被接线的那个函数**真的**会 Disconnected + 置致命标志。
+    #[test]
+    fn connect_hands_all_three_handles_to_the_watchdog() {
+        let source = include_str!("platform.rs");
+        let start = source
+            .find("pub async fn connect(")
+            .expect("connect() 必须存在于 platform.rs");
+        let end = source[start..]
+            .find("Ok(adapter)")
+            .map(|at| start + at)
+            .expect("connect() 末尾应返回 adapter");
+        let wiring = &source[start..end];
+
+        // 改前的形状是 `let (_pump, _states) = adapter.spawn_channels();` + 裸 `tokio::spawn(supervisor_loop(...))`
+        assert!(
+            !wiring.contains("let (_pump"),
+            "句柄又被丢弃了：panic 会静默打死整条链路"
+        );
+        assert!(
+            wiring.contains("watch_links("),
+            "connect() 必须起看门狗，否则三个任务的 JoinHandle 没人看"
+        );
+        // 三个都要被看着：pump / observer / supervisor 各出现一次
+        for handle in ["pump", "observer", "supervisor"] {
+            assert!(
+                wiring.contains(handle),
+                "看门狗少看一个任务（{handle}）: {wiring}"
+            );
+        }
     }
 
     #[test]
