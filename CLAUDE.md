@@ -17,7 +17,7 @@
 | `crates/robit-tui` | 终端前端（`ratatui` + `crossterm`），crate 和二进制名均为 `robit`。实现 `Frontend` trait，依赖 `robit-agent` |
 | `crates/robit-gui` | 桌面 GUI 前端（React + Tauri v2），实现 `Frontend` trait。SQLite 持久化会话。依赖 `robit-agent` |
 | `crates/robit-chatbot` | 多会话 Bot 基础设施，提供 `PlatformAdapter` trait 和 `ChatbotManager`。QQ 和飞书等平台接入的共享基座。依赖 `robit-agent`、`robit-ai` |
-| `crates/robit-feishu` | _（计划）_ 飞书前端，实现 `PlatformAdapter` trait |
+| `crates/robit-feishu` | 飞书前端，实现 `PlatformAdapter` trait（飞书开放平台企业自建应用，长连接收事件 + 卡片 JSON 2.0 interactive 卡片发消息 + `PATCH` 原地编辑 + HTTP 媒体上传下载），二进制名 `robit-feishu`。长连接协议层 vendored（`src/feishu_ws/`，feishu-ws 0.1.0，MIT OR Apache-2.0，见 VENDOR.md）；无需公网地址，但**同一 app_id 只能跑一个实例**（长连接集群模式不广播）。依赖 `robit-chatbot` |
 | `crates/robit-qq` | QQ 前端，实现 `PlatformAdapter` trait（QQ 官方 Bot WebSocket 网关 + HTTP 发消息），二进制名 `robit-qq`。依赖 `robit-chatbot` |
 | `crates/robit-wechat` | 微信前端，实现 `PlatformAdapter` trait（微信官方 iLink Bot 渠道，长轮询收消息 + HTTP 发消息 + CDN 媒体 AES 解密），二进制名 `robit-wechat`。协议层 vendored（`src/weixin_agent/`，weixin-agent 0.3.0+typing，MIT，见 VENDOR.md）；`robit-wechat login` 扫码换取长期 `bot_token`（存 `.robit/wechat-state.json`）。依赖 `robit-chatbot` |
 | `crates/robit-web` | Web 前端桥基座：`AgentEvent` 官方 JSON 序列化 schema（`WebEvent`）、broadcast 扇出 + 工具确认槽位的通用 `Frontend` 实现（`WebFrontend`）、消息注入与接线约定（`WebBridge`）。SSE/WS 编码留给宿主，无 HTTP 框架依赖。依赖 `robit-agent` |
@@ -57,6 +57,7 @@
 | SSE 分帧 | `eventsource-stream` | robit-ai 流式旁路（`thinking = on/off` 时自收 SSE，捕获 async-openai typed 结构装不下的 `reasoning_content` 等厂商扩展字段） |
 | 微信协议 SDK | `weixin-agent` | robit-wechat 的 iLink Bot 协议层（长轮询/CDN/AES/扫码登录），不耦合 OpenClaw。**已 vendored**：源码内嵌于 `crates/robit-wechat/src/weixin_agent/`（MIT，基线 0.3.0+typing delta，见其 VENDOR.md 与 `docs/robit-rfc-weixin-agent-vendoring.md`）；上游改进先提 PR、经 `tools/revendor.ps1` 同步，上游 ≥0.4 发布后按 §9.2 回退 registry 依赖 |
 | 二维码渲染 | `qrcode` | robit-wechat 终端扫码登录 |
+| 飞书协议 SDK | `feishu-ws`（vendored） | robit-feishu 的长连接协议层（收事件/ACK/分片重组/重连），不耦合飞书全家桶。**已 vendored**：源码内嵌于 `crates/robit-feishu/src/feishu_ws/`（基线 crates.io 0.1.0 + delta 5 条，MIT OR Apache-2.0，是 OR 不是 AND，见其 VENDOR.md 与 `docs/robit-rfc-feishu-bot-design.md` §6.10）；信任库用 `webpki-roots`，与 robit-qq 的 `rustls-tls-native-roots` 故意不一致（vendored 层自包含）；revendor 走 `tools/revendor.ps1 -Package feishu-ws`，门禁 `tools/tests/revendor-package-table.ps1` |
 
 **后续版本待引入**：
 
@@ -265,6 +266,26 @@ app_secret = "${QQ_BOT_SECRET}"        # 支持 ${ENV_VAR} 替换
 # 读接口：adapter.outbound_state()（预算面）/ adapter.conversation_state(chat_id)（会话面：
 # token 有无、token 年龄、是否被闸门挡）。主动推送补投应挂该 peer 下次入站，纯时间退避无效。
 
+[channels.feishu_bot]                  # 飞书/Lark Bot 渠道（长连接收事件，无需公网地址；仅企业自建应用）
+app_id = "cli_xxxxxxxxx"
+app_secret = "${FEISHU_APP_SECRET}"    # 支持 ${ENV_VAR} 替换（robit-ai 侧逐字段接线，非递归）
+# domain = "https://open.larksuite.com"  # 缺省取 vendored 层常量 feishu_ws::FEISHU_DOMAIN（勿另写第二处常量）
+# edit_min_interval_ms = 250           # per-message 编辑节拍器，对齐"单条卡片更新 5 QPS"（**顶层键**，不在 rate_limit 子段里）
+
+[channels.feishu_bot.rate_limit]       # 出站反刷限流（缺省即启用，全部可选；键名复用 RateLimitSection 原生名）
+# enabled = true                       # 总开关
+# min_interval_ms = 250                # per-chat：相邻两条最小间隔（对齐"同一用户/群组 5 QPS"）
+# window_sends = 20                    # per-chat 滑动窗口内允许的条数
+# window_secs = 30                     # per-chat 滑动窗口长度（秒）
+# cooldown_secs = 15                   # 真机报频控时的本地冷却建议值（撞 429/99991400/11232/230020 时另读 x-ogw-ratelimit-reset 退避）
+# max_wait_ms = 5000                   # 必达出站最长排队时间（超过则返回 RateLimited）
+# 注意①：键名必须逐字照抄——`RateLimitSection` 不加 `deny_unknown_fields`（仓库惯例），写错的键被**静默忽略**，
+#   拿到的是死配置（设计 §6.7 r6）。
+# 注意②：`window_sends = 0` / `window_secs = 0` 会被基座防死锁回落到**微信口径常量**并 WARN 点名键名——
+#   "未配置走飞书默认、显式 0 走微信回落"，飞书默认值只对未配置字段成立。
+# 注意③：同一 app_id **不得并行跑两个实例**——飞书长连接是集群模式不广播，多实例只有其一收到事件（设计 C1），
+#   `DirectoryLock` 只锁同 workdir，锁不住跨目录并行部署；robit-feishu 启动时会 WARN 提醒。
+
 [app.bot]                              # Bot 平台共享设置（可选，以下为默认值）
 auto_approve = false                   # 自动批准工具调用（覆盖 app.auto_approve）
 confirm_timeout_secs = 60              # 工具确认超时（秒）
@@ -286,15 +307,15 @@ reject = ["取消", "拒绝", "no", "n", "reject", "cancel", "deny"]
 
 发布通过推送 `v*` 标签触发 `.github/workflows/release.yml`，自动完成两件事：
 
-1. **crates.io 发布**：按依赖顺序将库 crate（`robit-ai` → `robit-agent` → `robit-chatbot` → `robit-web` → `robit` → `robit-qq` → `robit-wechat`）发布到 crates.io，已存在的版本自动跳过。需要仓库设置 `CARGO_REGISTRY_TOKEN` secret。
-2. **GitHub Release 产物**：构建 `robit`（TUI）、`robit-qq`、`robit-wechat`、`robit-gui`（Tauri）三平台二进制产物并挂到 GitHub Release。
+1. **crates.io 发布**：按依赖顺序将库 crate（`robit-ai` → `robit-agent` → `robit-chatbot` → `robit-web` → `robit` → `robit-qq` → `robit-wechat` → `robit-feishu`）发布到 crates.io，已存在的版本自动跳过。需要仓库设置 `CARGO_REGISTRY_TOKEN` secret。
+2. **GitHub Release 产物**：构建 `robit`（TUI）、`robit-qq`、`robit-wechat`、`robit-feishu`、`robit-gui`（Tauri）三平台二进制产物并挂到 GitHub Release。
 
 ### 版本号
 
 - 全仓库统一版本，所有 crate 用 `version.workspace = true`，遵循[语义化版本](https://semver.org/lang/zh-CN/)（bug 修复 patch、新功能 minor、不兼容 major）。
 - bump 版本时**三处都要改**（第 2 处最易漏）：
   1. 根 `Cargo.toml` 中 `[workspace.package]` 的 `version`
-  2. 根 `Cargo.toml` 中 `[workspace.dependencies]` 里 3 个内部 crate 的 `version`（`robit-ai` / `robit-agent` / `robit-chatbot`）。`robit-web` / `robit-wechat` 暂无 workspace 内依赖方，不在此登记（登记会触发 cargo `unused_workspace_dependencies` 警告），版本经 `version.workspace = true` 自动跟随；将来有成员依赖它们时再加回并同步本清单
+  2. 根 `Cargo.toml` 中 `[workspace.dependencies]` 里 3 个内部 crate 的 `version`（`robit-ai` / `robit-agent` / `robit-chatbot`）。`robit-web` / `robit-wechat` / `robit-feishu` 暂无 workspace 内依赖方，不在此登记（登记会触发 cargo `unused_workspace_dependencies` 警告），版本经 `version.workspace = true` 自动跟随；将来有成员依赖它们时再加回并同步本清单
   3. 运行 `cargo check` 让 `Cargo.lock` 同步更新（各 workspace 成员的版本号）
 - 各 crate 的 `Cargo.toml` 用 `robit-xxx.workspace = true` 引用内部依赖，不要硬编码版本。
 - `crates/robit-gui/tauri.conf.json` **不要**写 `version` 字段：Tauri 会自动从 Cargo.toml 读版本（经 `CARGO_PKG_VERSION` 跟随 workspace），GUI 产物名（`Robit_X.Y.Z_*`）与运行时版本显示均由此而来。曾因硬编码 `0.1.1` 导致产物名长期停在 `Robit_0.1.1_*`，切勿加回。
@@ -319,6 +340,7 @@ reject = ["取消", "拒绝", "no", "n", "reject", "cancel", "deny"]
 - `robit-{linux,windows,macos}-x86_64.{tar.gz,zip}` — TUI CLI
 - `robit-qq-{linux,windows,macos}-x86_64.{tar.gz,zip}` — QQ Bot（Ubuntu 部署用 `robit-qq-linux-x86_64.tar.gz`）
 - `robit-wechat-{linux,windows,macos}-x86_64.{tar.gz,zip}` — 微信 Bot（macOS 产物为 aarch64）
+- `robit-feishu-{linux,windows,macos}-x86_64.{tar.gz,zip}` — 飞书 Bot（macOS 产物为 aarch64）
 - GUI 安装包：`.AppImage` / `.deb` / `.rpm` / `.dmg` / `.msi` / `.exe`
 
 ## 文档存储

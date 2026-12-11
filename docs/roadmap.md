@@ -102,12 +102,22 @@
 
 ### 多平台接入
 
-- [ ] 飞书前端（`robit-feishu`）
+- [x] 飞书前端（`robit-feishu`）— 长连接收事件（vendored feishu-ws）+ 卡片 JSON 2.0 发消息 + `PATCH` 原地编辑 + 媒体收发，设计见 [`robit-rfc-feishu-bot-design.md`](robit-rfc-feishu-bot-design.md)
 - [x] QQ 前端设计（`robit-qq`）— 详见 [`docs/superpowers/specs/2026-06-18-robit-chatbot-qq-design.md`](docs/superpowers/specs/2026-06-18-robit-chatbot-qq-design.md)
 - [x] QQ 前端实现（`robit-qq`）— QQ 官方 Bot WebSocket 网关 + HTTP 发消息，多会话管理
 - [x] Bot 共享基座设计（`robit-chatbot`）— 提取 QQ/飞书的通用多会话 Bot 逻辑
 - [x] Bot 共享基座实现（`robit-chatbot`）— `PlatformAdapter` trait + `ChatbotManager` + `ChatbotFrontend` + `Confirmer` + Markdown 清洗
 - [x] Web 前端桥（`robit-web`）— `AgentEvent` 官方 JSON schema（`WebEvent`）+ `WebFrontend`（broadcast 扇出 / 工具确认槽位）+ `WebBridge`（消息注入）；SSE/WS 编码留给宿主（v0.1.26，源自子木 StockAgent 共同演进沉淀）
+- [ ] **卡片按钮式工具确认（长连接 `card.action.trigger`）**——本期按范围判断未做（官方明确支持长连接接收新版卡片回传交互，技术可行；`robit-chatbot` 的 Confirmer 是关键字语义，按钮要新增卡片按钮 schema、回调→Confirmer 桥接、3 秒内响应（超时用回调 `token` 延时更新，有效期 30 分钟/最多 2 次），属独立能力线）。动手前先真机确认卡片回传帧在 WS 上的 `type` 头取值（设计 §2、§8-7）
+- [ ] **`prepare_outbound` 字节化口径（收编 feishu 的第二道闸门）**——基座长度闸门按 `chars().count()` 判定，而飞书限额是**字节**且按"渲染后消息体"计（设计 C6/C10），字符口径与之永远对不齐；本期在 robit-feishu 侧以"保守常数 7400 + 序列化后字节复核"绕过（§6.3 r5 两道闸门），根治在基座（QQ/微信侧同样存在，只是限额宽松撞不到）
+- [ ] **给 robit-qq 显式 `Connector::Rustls(Arc<ClientConfig>)`（native roots）**——使 workspace 的 `tokio-tungstenite` feature 列表对它不再有语义：robit-feishu vendored 层把 `rustls-tls-webpki-roots` 带进共享 feature 后，qq 的不带 Connector 调用（`crates/robit-qq/src/platform.rs:205`）走 tokio-tungstenite 自动装配，信任库从此是 native ∪ webpki 并集（实际无害，但这是对另一平台的行为变更；Task 2 I-1 的后端项，`crates/robit-feishu/src/feishu_ws/VENDOR.md` 信任库一节的指向以本条为准，根治后删根 `Cargo.toml` 的 shortcut 注释）
+- [ ] **`--global-storage` 回填或删除**——`robit-qq`/`robit-wechat` 声明了该 flag 却从不读（`crates/robit-qq/src/main.rs:29`、`crates/robit-wechat/src/main.rs:35`），`robit-feishu` 是唯一真生效的（`ChatbotManager` 读 `config.app.global_storage`）
+- [ ] **投影丢 raw HTML**——`robit-chatbot/src/markdown.rs` 的 `is_plain_text` 把 `<` 当 Markdown 触发字符，而 matcher **没有 `Event::Html`/`InlineHtml` 臂**（兜底 `_ => {}` 丢弃）⇒ 任何尖括号片段走投影都会被静默吃掉（本期靠"`<at>` 后于收缩拼接"绕开，见设计 §6.3 r15）
+- [ ] **空正文口径统一**——微信丢弃（`crates/robit-wechat/src/platform.rs:1097-1099`）、QQ 与基座 `handle_message` 无判断（空串原样进模型）、飞书起回合 + 中文提示（用户裁定 r7）⇒ 三平台三样，需定一个全局策略
+- [ ] **vendored `token.rs:292` 的 `response.text()` 无界读收口**——`read_capped_to()` 已备好，是一行改动；同批：`msg_kind`/`send_limiters` 按会话无界增长（代码里已留 `shortcut:` 与升级路径）
+- [ ] **CI 补最小测试步骤 + 排查 robit-wechat 两条既有失败**——`release.yml` 不跑任何测试/clippy/fmt；且 `robit-wechat` 有 1 条既有确定性失败测试 `weixin_agent::api::client::tests::send_message_surfaces_server_ret_as_api_error`（`crates/robit-wechat/src/weixin_agent/api/client.rs:520`，早于 feishu 分支，`git diff main..HEAD` 对该文件为空）+ 1 条既有 doctest 失败（`crates/robit-wechat/src/weixin_agent/messaging/outbound_run.rs:46` `unresolved import weixin_agent`）⇒ 建议加最小 CI 测试步骤并单独排查这两条
+- [ ] **给 robit-qq 补真 in-place 编辑**——现在 `edit_message` 忽略 `msg_id` 退化成再发一条（`crates/robit-qq/src/platform.rs:397-403`），而 `PlatformCaps::qq()` 仍报 `supports_edit = true`；基座已为此新增能力位 `PlatformCaps::edits_in_place`（`crates/robit-chatbot/src/adapter.rs:53`），QQ 补真编辑后**只需把这个位翻成 true**，基座的回合内全量语义自动生效（设计 §6.6 r19；届时 `frontend.rs` 的 `qq_alias_edit_keeps_per_flush_increment` 应改写成"翻位之后变全量"）
+- [ ] **`ChatbotFrontend` 回合收尾可能对同内容卡片多打一次 PATCH**——未加"载荷未变则跳过"去重位（YAGNI 本期不做）；真机若见 5 QPS / 20 次编辑额度吃紧，先查这里（加一个 `last_written` 记忆位即可）
 
 ### 基础设施
 

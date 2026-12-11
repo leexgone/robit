@@ -13,6 +13,7 @@ This repository is a Rust monorepo focused on personal automation, programming a
 - **Multi-session Bot framework**: `robit-chatbot` provides platform-agnostic Bot infrastructure with independent Agent sessions per chat.
 - **QQ Bot frontend**: `robit-qq` implements QQ Official Bot integration (WebSocket gateway + HTTP messaging), supporting both group and private chats.
 - **WeChat Bot frontend**: `robit-wechat` implements the official WeChat iLink Bot channel (long-poll messaging, QR-code login, encrypted CDN media) for 1:1 chats.
+- **Feishu/Lark Bot frontend**: `robit-feishu` implements the official Feishu Open Platform channel (events over a WebSocket long connection — no public webhook needed; interactive-card replies with full Markdown that grow **in place** via card `PATCH` edits; media upload/download). Run only **one instance per `app_id`** (Feishu long connections are cluster mode and do not broadcast).
 - **Web frontend bridge**: `robit-web` provides an official JSON wire schema for `AgentEvent`, a broadcast fan-out `Frontend` with tool-confirmation slots, and a message-injection contract for web hosts (axum/actix/…).
 - **Tool system**: Built-in tools include `read`, `bash`, `write`, `edit`, `grep`, `find`, and `ls`; tools can be enabled or disabled through configuration.
 - **Skill system**: Load predefined prompt templates from Markdown/YAML files and trigger them with slash commands.
@@ -29,6 +30,7 @@ crates/
   robit-chatbot  # Multi-session Bot infrastructure (PlatformAdapter trait, ChatbotManager)
   robit-qq       # QQ Official Bot frontend (WebSocket + HTTP API), binary command robit-qq
   robit-wechat   # WeChat iLink Bot frontend (long-poll + HTTP API), binary command robit-wechat
+  robit-feishu   # Feishu/Lark Bot frontend (long-connection events + card PATCH edits), binary command robit-feishu
   robit-web      # Web frontend bridge (AgentEvent JSON schema, SSE/WS-ready Frontend, confirmation slots)
 docs/            # Architecture, protocol, roadmap, and implementation plans
 ```
@@ -128,6 +130,38 @@ cargo run -p robit-wechat -- --workdir /path/to/project
 
 `robit-wechat` speaks the official WeChat iLink Bot channel (long-poll `getUpdates`; no public webhook needed, so intranet deployments work) and creates an independent Agent session per WeChat peer. Tool confirmation works the same as QQ. Media (images/videos/files/voice) is downloaded and decrypted from the encrypted WeChat CDN automatically; run `robit-wechat login` again if the token ever goes stale (errcode -14).
 
+### Run the Feishu Bot
+
+Real-machine prerequisites on the [Feishu Open Platform](https://open.feishu.cn) (enterprise self-built app only):
+
+1. Create a **企业自建应用** (self-built application) and note its `App ID` / `App Secret`.
+2. In the app's **事件订阅** (event subscription) settings, choose **使用长连接接收事件** ("receive events over WebSocket long connection") as the subscription mode, and subscribe to IM message events (e.g. `im.message.receive_v1`).
+3. Grant the bot the **`im:message`** (send/receive messages) and **`im:resource`** (download message resources such as images and files) permissions, then publish a released version of the app.
+
+Keep the secret out of the config file — `app_secret` supports `${ENV_VAR}` substitution, so put it in `.robit/.env` (or the environment):
+
+```toml
+# .robit/config.toml
+[channels.feishu_bot]
+app_id = "cli_xxxxxxxxx"
+app_secret = "${FEISHU_APP_SECRET}"   # resolved from the environment
+```
+
+```bash
+# .robit/.env
+FEISHU_APP_SECRET=your-app-secret
+```
+
+Then start the bot:
+
+```bash
+cargo run -p robit-feishu -- --workdir /path/to/project
+```
+
+`robit-feishu` receives events over the long connection (no public URL, intranet-friendly) and creates an independent Agent session per Feishu chat (1:1 or group). Replies are Feishu interactive cards that render full Markdown — tables included — and **grow in place** via card edits (`PATCH`), so a multi-tool turn stays one message; tool confirmation works the same as QQ (inline keywords). In group chats the reply is prefixed with an @mention of the asking user. Media: inbound images/files are downloaded to `media/` for the Agent, outbound images/files upload via the bot's own app (files ≤ 30 MB, images ≤ 10 MB).
+
+> **One instance per app_id.** Feishu long-connection delivery is cluster mode, **not** broadcast: when several processes share one `app_id`, exactly one connection receives each event (design constraint C1). `robit-feishu` warns about this at startup — its directory lock only guards two instances inside the same workdir, not cross-machine duplicates. Do not point a second deployment (e.g. staging) at the same app credentials.
+
 ## Configuration
 
 robit uses a unified `config.toml` file. The lookup order is:
@@ -199,6 +233,20 @@ app_secret = "${QQ_BOT_SECRET}"
 # in .robit/wechat-state.json; set bot_token here only to override, e.g. CI)
 # [channels.wechat_bot]
 # bot_token = "${WECHAT_BOT_TOKEN}"
+
+# Feishu Bot configuration (required when using robit-feishu). app_secret
+# supports ${ENV_VAR}; see "Run the Feishu Bot" for the Open Platform setup.
+# One instance per app_id — Feishu long connections do not broadcast events.
+[channels.feishu_bot]
+app_id = "cli_xxxxxxxxx"
+app_secret = "${FEISHU_APP_SECRET}"
+# edit_min_interval_ms = 250                    # top-level per-message edit beat (5 QPS per card)
+# [channels.feishu_bot.rate_limit]              # outbound throttling (on by default, all optional)
+# min_interval_ms = 250                         # per-chat send beat
+# window_sends = 20                             # per-chat sliding window count
+# window_secs = 30                              # per-chat sliding window seconds
+# cooldown_secs = 15                            # local cooldown suggestion after a 429
+# max_wait_ms = 5000                            # max queue time for must-deliver sends
 
 # Bot platform shared configuration (optional)
 [app.bot]
