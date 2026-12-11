@@ -169,6 +169,8 @@ crates/robit-feishu/
 - 首条：`POST /open-apis/im/v1/messages?receive_id_type=chat_id`（单聊用 `open_id`），`msg_type="interactive"`，
   `content = {"schema":"2.0","config":{"update_multi":true},"body":{"elements":[{"tag":"markdown","content": <text>}]}}`。
   - 群聊回复形态（MVP 判断，可推翻）：统一 `create`（不挂 thread）+ 群聊前缀 `<at id=open_id></at>`。若真机观感串话严重，再切 `reply`（改动只在 `send_message` 一处）。
+  - **`<at>` 前缀的两条硬边界（r15，Task 10 实读代码发现）**：① 前缀**必须在 `shrink_to_card_budget` 之后**再拼——`robit-chatbot/src/markdown.rs` 的 `is_plain_text` 把 `<` 当作 Markdown 触发字符，而投影 matcher **没有 `Event::Html`/`InlineHtml` 臂**（兜底 `_ => {}` 丢弃），先拼进正文会被投影**静默吃掉**；前缀字节计入 L2 终闸复核（约 30B，`REQUEST_ENVELOPE_ALLOWANCE = 512` 装得下，但净头寸算式须点名"不含出站 at 前缀"）。② **编辑必须复用同一条前缀**：PATCH 是整卡替换，edit 不带 `<at>` 会让第一次原地刷新就把 @ 弄丢；前缀在发送时确定并存进该 `msg_id` 的元数据，**不得在 edit 时重查 `last_inbound_msg`**（期间同会话可能又来新消息 ⇒ @ 错人）。回归用例 `edit_preserves_the_at_prefix`。
+  - 同一条发现暴露基座更宽的问题：**任何 raw HTML/尖括号片段走投影都会被丢**（不只 `<at>`）——属基座待办而非本特性缺陷，已记 roadmap 候选。
 - 编辑：`PATCH /im/v1/messages/{msg_id}` 整卡替换。
   - **适配器记住每条出站 msg 的 msg_type**（`HashMap<msg_id, Kind>`），不把类型塞进 `SendResult`——避免动 `robit-chatbot` 公共类型。
   - **`edit_message` 同样必须调 `prepare_outbound`**（"有 `max_message_length` 宣称就要强制"的既有纪律）；重复投影幂等，所以 send/edit 两侧各调一次是字节级 no-op。默认 trait 实现会把 edit 退化成 send（多一条消息），**必须覆写**。
