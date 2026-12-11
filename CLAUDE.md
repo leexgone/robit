@@ -57,7 +57,7 @@
 | SSE 分帧 | `eventsource-stream` | robit-ai 流式旁路（`thinking = on/off` 时自收 SSE，捕获 async-openai typed 结构装不下的 `reasoning_content` 等厂商扩展字段） |
 | 微信协议 SDK | `weixin-agent` | robit-wechat 的 iLink Bot 协议层（长轮询/CDN/AES/扫码登录），不耦合 OpenClaw。**已 vendored**：源码内嵌于 `crates/robit-wechat/src/weixin_agent/`（MIT，基线 0.3.0+typing delta，见其 VENDOR.md 与 `docs/robit-rfc-weixin-agent-vendoring.md`）；上游改进先提 PR、经 `tools/revendor.ps1` 同步，上游 ≥0.4 发布后按 §9.2 回退 registry 依赖 |
 | 二维码渲染 | `qrcode` | robit-wechat 终端扫码登录 |
-| 飞书协议 SDK | `feishu-ws`（vendored） | robit-feishu 的长连接协议层（收事件/ACK/分片重组/重连），不耦合飞书全家桶。**已 vendored**：源码内嵌于 `crates/robit-feishu/src/feishu_ws/`（基线 crates.io 0.1.0 + delta 5 条，MIT OR Apache-2.0，是 OR 不是 AND，见其 VENDOR.md 与 `docs/robit-rfc-feishu-bot-design.md` §6.10）；信任库用 `webpki-roots`，与 robit-qq 的 `rustls-tls-native-roots` 故意不一致（vendored 层自包含）；revendor 走 `tools/revendor.ps1 -Package feishu-ws`，门禁 `tools/tests/revendor-package-table.ps1` |
+| 飞书协议 SDK | `feishu-ws`（vendored） | robit-feishu 的长连接协议层（收事件/ACK/分片重组/重连），不耦合飞书全家桶。**已 vendored**：源码内嵌于 `crates/robit-feishu/src/feishu_ws/`（基线 crates.io 0.1.0 + delta 5 条，MIT OR Apache-2.0，是 OR 不是 AND，见其 VENDOR.md 与 `docs/robit-rfc-feishu-bot-design.md` §6.10）；信任库用 `webpki-roots`，与 robit-qq 的 `rustls-tls-native-roots` 故意不一致（vendored 层自包含）；revendor 走 `tools/revendor.ps1 -Package feishu-ws -Repo <上游解包目录>`（基线无 git ref，源与步骤见其 VENDOR.md runbook 第 1 步），门禁 `tools/tests/revendor-package-table.ps1` |
 
 **后续版本待引入**：
 

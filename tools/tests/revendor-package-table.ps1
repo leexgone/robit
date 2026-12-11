@@ -84,22 +84,43 @@ function Cut-Lines([string[]]$Lines, $Regions, [string]$Key) {
     return $out.ToArray()
 }
 
-# Byte-level twin of Cut-Lines for manual-delta files (Task 12 ruling 9):
-# drop the registered 1-based inclusive line spans from RAW text keeping each
-# line's terminator attached, so the remainder can be hashed byte-for-byte.
-# Get-Content strips EOLs, so an extra trailing blank line, a missing final
-# newline, or any content-byte drift OUTSIDE the regions passes the line
-# comparison above invisibly — the zero-diff Get-FileHash checks never run on
-# these files. EOL CAVEAT (measured 2026-12-12, `git ls-files --eol`): the
-# blobs are `i/lf`; a working tree checked out with core.autocrlf=true carries
-# `w/crlf`, so raw hand-vs-replay bytes would be machine-dependent. Undoing
-# CRLF->LF on BOTH sides removes exactly that one conversion variable: trailing
-# blank lines, the final newline, stray lone CRs and every content byte stay
-# pinned. (BOM caveat: Get-Content -Raw decodes away a leading BOM; BOM
-# fidelity stays with the whole-file Get-FileHash checks of zero-diff files.)
-function Remove-Regions([string]$Raw, $Regions, [string]$Key) {
-    $Raw = $Raw -replace "`r`n", "`n"
-    $segs = @([regex]::Split($Raw, '(?<=\n)'))
+# Byte-level twin of Cut-Lines for manual-delta files. Task 12 review round (C-1):
+# the normalisation lives at the BYTE layer, not the string layer — reading raw
+# bytes means a leading BOM and any non-UTF-8 bytes reach the hash verbatim
+# instead of being decoded away (Get-Content -Raw would silently turn both sides'
+# invalid bytes into U+FFFD and mask their difference). Only the 0x0D of a CRLF
+# pair is removed: blobs are `i/lf` (git ls-files --eol, measured 2026-12-12) and
+# a core.autocrlf=true checkout rewrites the working tree to `w/crlf`, so that
+# one conversion is machine-dependent; everything else — stray lone CRs, old-Mac
+# endings, trailing blank lines, the final newline, every content byte — stays
+# pinned by the digest.
+function Convert-CrlfToLf([byte[]]$Bytes) {
+    $out = New-Object System.Collections.Generic.List[byte]
+    for ($i = 0; $i -lt $Bytes.Length; $i++) {
+        if ($Bytes[$i] -eq 0x0D -and $i + 1 -lt $Bytes.Length -and $Bytes[$i + 1] -eq 0x0A) { continue }
+        $out.Add($Bytes[$i])
+    }
+    return $out.ToArray()
+}
+
+# Split at 0x0A keeping the terminator on each line (plus the unterminated tail
+# line if any — that is exactly the "missing final newline" the line array
+# cannot see), drop the registered 1-based spans, return the kept bytes.
+function Remove-RegionsBytes([byte[]]$Bytes, $Regions, [string]$Key) {
+    $segs = New-Object System.Collections.Generic.List[byte[]]
+    $start = 0
+    for ($i = 0; $i -lt $Bytes.Length; $i++) {
+        if ($Bytes[$i] -eq 0x0A) {
+            $seg = New-Object byte[] ($i - $start + 1)
+            [Array]::Copy($Bytes, $start, $seg, 0, $seg.Length)
+            $segs.Add($seg); $start = $i + 1
+        }
+    }
+    if ($start -lt $Bytes.Length) {
+        $seg = New-Object byte[] ($Bytes.Length - $start)
+        [Array]::Copy($Bytes, $start, $seg, 0, $seg.Length)
+        $segs.Add($seg)
+    }
     $drop = New-Object bool[] $segs.Count
     foreach ($r in $Regions) {
         $span = $r.$Key
@@ -107,9 +128,11 @@ function Remove-Regions([string]$Raw, $Regions, [string]$Key) {
             $drop[$i - 1] = $true
         }
     }
-    $out = New-Object System.Collections.Generic.List[string]
-    for ($i = 0; $i -lt $segs.Count; $i++) { if (-not $drop[$i]) { $out.Add($segs[$i]) } }
-    return ($out -join '')
+    $out = New-Object System.Collections.Generic.List[byte]
+    for ($i = 0; $i -lt $segs.Count; $i++) {
+        if (-not $drop[$i]) { foreach ($b in $segs[$i]) { $out.Add($b) } }
+    }
+    return $out.ToArray()
 }
 
 $clone = $null   # synthetic weixin-agent git clone, reused by phase [5]
@@ -295,18 +318,20 @@ try {
                     if ($firstDiff -gt 0) {
                         "`n  first difference at line $firstDiff`n  hand:   $($kept[$firstDiff - 1])`n  replay: $($base[$firstDiff - 1])"
                     }))
-            # Byte-level twin (Task 12 ruling): the line array from Get-Content
-            # drops terminators, so an EOL flip or a trailing-newline difference
-            # OUTSIDE the regions would pass the assertion above. Hash the kept
-            # raw segments instead — the shape the removed zero-diff line had.
-            $handKept = Remove-Regions (Get-Content -Raw -LiteralPath $f.hand) $f.regions 'hand'
-            $genKept = Remove-Regions (Get-Content -Raw -LiteralPath $f.gen) $f.regions 'replay'
+            # Byte-level twin (Task 12 ruling, review round C-1): the line array
+            # above drops terminators, so EOL-adjacent / trailing-byte drift OUTSIDE
+            # the regions hides from it; and a string-layer twin would decode away
+            # BOM bytes and non-UTF-8 bytes alike. Work on raw bytes: strip only the
+            # 0x0D of CRLF pairs (the single core.autocrlf checkout variable),
+            # drop the regions line-wise, hash the remainder.
+            $handKept = Remove-RegionsBytes (Convert-CrlfToLf ([IO.File]::ReadAllBytes($f.hand))) $f.regions 'hand'
+            $genKept = Remove-RegionsBytes (Convert-CrlfToLf ([IO.File]::ReadAllBytes($f.gen))) $f.regions 'replay'
             $hk = Join-Path $tmp "kept-$name-hand.bin"
             $gk = Join-Path $tmp "kept-$name-gen.bin"
-            [IO.File]::WriteAllBytes($hk, [Text.Encoding]::UTF8.GetBytes($handKept))
-            [IO.File]::WriteAllBytes($gk, [Text.Encoding]::UTF8.GetBytes($genKept))
+            [IO.File]::WriteAllBytes($hk, $handKept)
+            [IO.File]::WriteAllBytes($gk, $genKept)
             Assert ((Get-FileHash -LiteralPath $hk).Hash -eq (Get-FileHash -LiteralPath $gk).Hash) `
-                "$name outside its registered delta regions is the replay byte-for-byte (EOL / trailing newline included)" `
+                "$name outside its registered delta regions is the replay byte-for-byte (trailing newline / stray CR / content bytes included; EOL style normalised (i/lf + autocrlf))" `
                 ("hand: $((Get-FileHash -LiteralPath $hk).Hash)`n  replay: $((Get-FileHash -LiteralPath $gk).Hash)")
         }
 

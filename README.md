@@ -135,7 +135,7 @@ cargo run -p robit-wechat -- --workdir /path/to/project
 Real-machine prerequisites on the [Feishu Open Platform](https://open.feishu.cn) (enterprise self-built app only):
 
 1. Create a **企业自建应用** (self-built application) and note its `App ID` / `App Secret`.
-2. In the app's **事件订阅** (event subscription) settings, choose **使用长连接接收事件** ("receive events over WebSocket long connection") as the subscription mode, and subscribe to IM message events (e.g. `im.message.receive_v1`).
+2. In the app's **事件与回调 / Events & Callbacks** settings, choose **使用长连接接收事件** ("receive events over the WebSocket long connection") as the subscription mode, and subscribe to IM message events (e.g. `im.message.receive_v1`). (The console uses both "事件订阅" and "事件与回调" across versions — go by what your console actually shows; to be verified on a real tenant in Task 13.)
 3. Grant the bot the **`im:message`** (send/receive messages) and **`im:resource`** (download message resources such as images and files) permissions, then publish a released version of the app.
 
 Keep the secret out of the config file — `app_secret` supports `${ENV_VAR}` substitution, so put it in `.robit/.env` (or the environment):
@@ -158,7 +158,7 @@ Then start the bot:
 cargo run -p robit-feishu -- --workdir /path/to/project
 ```
 
-`robit-feishu` receives events over the long connection (no public URL, intranet-friendly) and creates an independent Agent session per Feishu chat (1:1 or group). Replies are Feishu interactive cards that render full Markdown — tables included — and **grow in place** via card edits (`PATCH`), so a multi-tool turn stays one message; tool confirmation works the same as QQ (inline keywords). In group chats the reply is prefixed with an @mention of the asking user. Media: inbound images/files are downloaded to `media/` for the Agent, outbound images/files upload via the bot's own app (files ≤ 30 MB, images ≤ 10 MB).
+`robit-feishu` receives events over the long connection (no public URL, intranet-friendly) and creates an independent Agent session per Feishu chat (1:1 or group). Replies are Feishu interactive cards that render full Markdown — tables included — and **grow in place** via card edits (`PATCH`), so a multi-tool turn stays one message; tool confirmation works the same as QQ (inline keywords). In group chats the reply is prefixed with an @mention of the asking user. Media: inbound images/files are downloaded to `media/` for the Agent, outbound images/files upload via the bot's own app — locally pre-checked (images ≤ 10 MB, files ≤ 30 MB; over the limit the upload is rejected **without sending any request**).
 
 > **One instance per app_id.** Feishu long-connection delivery is cluster mode, **not** broadcast: when several processes share one `app_id`, exactly one connection receives each event (design constraint C1). `robit-feishu` warns about this at startup — its directory lock only guards two instances inside the same workdir, not cross-machine duplicates. Do not point a second deployment (e.g. staging) at the same app credentials.
 
