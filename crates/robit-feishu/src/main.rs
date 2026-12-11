@@ -96,8 +96,7 @@ async fn main() {
     };
     if cli.global_storage {
         // 命令行覆盖 `[app] global_storage`：`ChatbotManager` 只读配置，所以这里落到配置里。
-        // robit-qq / robit-wechat 的 `--global-storage` 声明了却没接（inert flag），
-        // 这里不复制那个缺陷。
+        // robit-qq / robit-wechat 是同口径接法，三处保持一份形状。
         config
             .app
             .get_or_insert_with(Default::default)

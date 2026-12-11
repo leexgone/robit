@@ -63,7 +63,16 @@ async fn main() {
         }
     };
 
-    let config = load_config(Some(&working_dir)).expect("Failed to load config.toml");
+    let mut config = load_config(Some(&working_dir)).expect("Failed to load config.toml");
+
+    if cli.global_storage {
+        // 命令行覆盖 `[app] global_storage`：`ChatbotManager` 只读配置，所以这里落到配置里。
+        // 早先这个 flag 声明了却没接（inert flag），传上去等于没传。
+        config
+            .app
+            .get_or_insert_with(Default::default)
+            .global_storage = Some(true);
+    }
 
     // Login subcommand: only needs config + interactive QR flow.
     if let Some(Command::Login) = cli.command {
@@ -151,4 +160,32 @@ async fn main() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     tracing::info!("robit-wechat bot has stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    /// `--global-storage` 必须真的落到 `[app] global_storage` 上。`ChatbotManager` 只读
+    /// 配置，flag 声明了却不接线就是一场"看着能用其实没用"的静默失效——二进制跑不了
+    /// `--lib` 用例，所以按源码顺序钉形状（同 robit-feishu 对 `main.rs` 的做法）。
+    ///
+    /// 三条断言各自比较的是字符偏移：声明 < 赋值 < 交给 manager，缺任何一环都会红。
+    /// 只动 `src/main.rs`：`api/client.rs` 与 `VENDOR.md` 正由 `fix/wechat-tests` 改。
+    #[test]
+    fn global_storage_flag_reaches_config_before_manager() {
+        let source = include_str!("main.rs");
+        let declared = source
+            .find("global_storage: bool")
+            .expect("Cli 应声明 --global-storage");
+        let assigned = source
+            .find(".global_storage = Some(true)")
+            .expect("--global-storage 必须写进 config.app.global_storage");
+        let used = source
+            .find("ChatbotManager::new")
+            .expect("入口必须构造 ChatbotManager");
+        assert!(
+            declared < assigned && assigned < used,
+            "覆盖必须发生在读 Cli 之后、把 config 交给 ChatbotManager 之前：\
+             declared={declared} assigned={assigned} used={used}"
+        );
+    }
 }
