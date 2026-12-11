@@ -258,7 +258,7 @@ app_secret = "${FEISHU_APP_SECRET}"      # 支持 ${ENV_VAR} 替换（robit-ai �
 | `crates/robit-ai/src/logging.rs` | 平台 target 白名单加 `robit_feishu`（照 wechat 那两行） |
 | `crates/robit-chatbot/src/adapter.rs` | 只改 `feishu()` 构造器取值（§6.5）+ 文档注释（C13 行为变更） |
 | `crates/robit-chatbot/src/frontend.rs` | §6.6 turn 级累积串；**新增**（不是"更新"）两条 caps 回归 pin：`max_message_length == 7400`、`progress_hints == BestEffort`（现有 pin 只断言 `supports_typing`/`supports_edit`） |
-| `CLAUDE.md` | 包表 `robit-feishu` 去掉"（计划）"；技术选型表加一行"飞书长连接协议层 = vendored feishu-ws 0.1.0（MIT OR Apache-2.0）"；`config.toml` 样例加 `[channels.feishu_bot]`；产物命名加 `robit-feishu-*` |
+| `CLAUDE.md` | 包表 `robit-feishu` 去掉"（计划）"；技术选型表加一行"飞书长连接协议层 = vendored feishu-ws 0.1.0（MIT OR Apache-2.0）"；**`config.toml` 样例段加 `[channels.feishu_bot]`，键名/位置必须照 §6.7 r6 落地版**（`min_interval_ms`/`window_sends`/`window_secs` 在 `[channels.feishu_bot.rate_limit]`、`edit_min_interval_ms` 在顶层；写错会被**静默忽略**，仓库惯例不加 `deny_unknown_fields`）；"发版流程"两处：crates.io 发布顺序尾追 `robit-feishu`、产物命名加 `robit-feishu-{linux,windows,macos}-x86_64.{tar.gz,zip}`；**版本号三处清单本身不用改**（feishu 无 workspace 内依赖方，不进"内部 crate 三件套"） |
 | `README.md` + `README.cn.md` | 特性列表 / "Run the Feishu Bot" / 配置段（**两版都改**：微信当年漏了中文版，这次补上） |
 | `docs/architecture.md` | 前端表 `robit-feishu（计划）` → 实装；**确认方式改为"内联关键字（卡片按钮回调为后续，见本设计 §2）"**（原表写的是"消息卡片按钮"，与本期范围不符）；分层图加 feishu 分支 |
 | `docs/roadmap.md` | `- [ ] 飞书前端` → `- [x]` 并链接本设计；新增两条待办："卡片按钮式工具确认（长连接 `card.action.trigger`）"、"`prepare_outbound` 字节化口径" |
