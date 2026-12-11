@@ -411,7 +411,9 @@
   3. **`prepare_outbound` 字节化**：字符口径与"渲染后消息体字节"永远对不齐（C6），Task 6 的双闸门是平台侧 workaround，根治在基座。
   4. **空正文口径统一**：微信丢弃（`robit-wechat/src/platform.rs:1097-1099`）、QQ 与基座 `handle_message` 无判断（空串原样进模型）、飞书起回合 + 中文提示（用户裁定 r7）⇒ 三平台三样，需定一个全局策略。
   5. **vendored `token.rs:292` 的 `response.text()` 无界读**收口（`read_capped_to()` 已备好，是一行改动）；`msg_kind`/`send_limiters` 按会话无界增长（已留 `shortcut:`）。
-  6. 仓库既有、与本特性无关但必须有人知道：**`release.yml` 不跑任何测试/clippy/fmt**，且 `robit-wechat` 有 1 条确定性失败测试 `weixin_agent::api::client::tests::send_message_surfaces_server_ret_as_api_error`（`api/client.rs:520`，早于本分支，我核过 `git diff main..HEAD` 对该文件为空）⇒ 建议加一个最小 CI 测试步骤并单独排查该失败。
+  6. 仓库既有、与本特性无关但必须有人知道：**`release.yml` 不跑任何测试/clippy/fmt**，且 `robit-wechat` 有 1 条既有确定性失败测试 `weixin_agent::api::client::tests::send_message_surfaces_server_ret_as_api_error`（`api/client.rs:520`，早于本分支，我核过 `git diff main..HEAD` 对该文件为空）**+ 1 条既有 doctest 失败**（`outbound_run.rs:46` `unresolved import weixin_agent`，Task 11 实测改前改后一致）⇒ 建议加一个最小 CI 测试步骤并单独排查这两条。
+  7. **给 `robit-qq` 补真 in-place 编辑**：现在 `edit_message` 忽略 `msg_id` 退化成再发一条（`robit-qq/src/platform.rs:397-403`），而 `PlatformCaps::qq()` 仍报 `supports_edit = true`；Task 11 为此新增能力位 `edits_in_place`（`adapter.rs:39-48`），QQ 补真编辑后**只需把这个位翻成 true**，基座的回合内全量语义会自动生效（设计 §6.6 r19）。
+  8. **`ChatbotFrontend` 回合收尾可能对同内容卡片多打一次 PATCH**（Task 11 未加"内容未变则跳过"去重位，YAGNI）；真机若见 5 QPS 撞限，先查这里。
 
 - [ ] **Step 9: `CHANGELOG.md` 的 `[Unreleased]`**：Added（robit-feishu 及其能力）+ **Changed 三项行为变更**（`PlatformCaps::feishu()` 取值、`ChatbotFrontend` 编辑语义、feishu 平台侧字节复核），并写"升级提示"给依赖 `robit-chatbot` 的外部宿主。
 - [ ] **Step 10: 验证**：`cargo test -p robit-ai --lib logging` 全绿；`pwsh -c "Select-String -Path .github/workflows/release.yml -Pattern 'robit-feishu' | Measure-Object | Select -Expand Count"` > 6；`git diff --stat` 覆盖全部 §6.8 行。

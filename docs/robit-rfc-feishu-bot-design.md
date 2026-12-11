@@ -222,6 +222,8 @@ crates/robit-feishu/
 
 **改动**：`ChatbotFrontend` 增加 **turn 级累积串**，`flush_buffer` 在 `supports_edit` 分支改为"编辑同一条消息 = 本回合累积全文"，`mem::take` 只清"自上次 flush 起新增的部分"，累积串保留到回合结束（`TurnComplete`/`Error`/回合切换时清）。
 
+- **r19 前提订正（Task 11 实测推翻本节上一句的判据）**：本节的**前提**（:221）早就写明 QQ 的 `edit_message` 忽略 `msg_id` 退化成再发一条，但**判据**却写"在 `supports_edit` 分支"——这两句自相矛盾：`PlatformCaps::qq()` 正是 `supports_edit: true`。照字面实现会让 QQ 每帧重印前文（把"一条不丢"变成"复读机"），与本节 :225 的"QQ 观感不变"直接冲突。落地改法：**新增公开能力位 `PlatformCaps::edits_in_place`**（`feishu = true`；`qq`/`wechat = false` 走 `Default`），基座只在 `edits_in_place` 为真时走"回合内全量累积"；`supports_edit` 继续只管"要不要走编辑通道"这一旧语义。`PlatformCaps` 是 `#[non_exhaustive]` + `Default`，新增位对既有实现方非破坏。**"零回归"判据据此重述**：`edits_in_place = false` ⇒ 与今天逐字节同路。日后给 QQ 补真 in-place 编辑，**翻这一个位即可**（已记 roadmap 候选）。
+
 - **QQ 观感不变**：它的 `edit_message` 仍是"再发一条新增片段"（不改 robit-qq），所以每段照旧独立成消息——除非日后给 QQ 补真编辑能力，那时它自动继承正确的全量语义。
 - 影响面：`frontend.rs` 的 buffer 生命周期 + `PlatformSender::capabilities` 使用点；需重写/新增回归例（现有 `frontend.rs` 的缓冲与 flush 测试）；**CHANGELOG 记为行为变更**。
 - 这是本设计中**唯一动基座**的项，且是被 C9 逼出来的：不改基座则 G2 与 §2 反目标互斥（用户明确选择"改基座"）。
