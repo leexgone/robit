@@ -23,6 +23,12 @@
 
 ### Changed
 
+- **robit-feishu / 退出码分流（评审 M-3）**：改前四种终局里有两条落在 **1**（工作目录锁被占、supervisor 致命放弃），另两条以 **101** 收场（缺 config / LLM 初始化失败，都是 `.expect()` 打出一屏 panic 回溯）。运维按退出码分不出"我配错了、重启无用"和"平台把我们踢了、值得重启"，而 `Restart=on-failure` 对两者一视同仁地拉起——配置没填对时就是一场纯重启风暴。现在：`111` 锁被占、`112` 缺配置/配置非法/首次连接失败/manager 构造失败（五处 `.expect()` 全换成一句人话 + 该码）、`203` 长连接致命放弃；三者**刻意避开 `1`**，因为 `spawn_shutdown_watch` 的"第二次 Ctrl+C 强退"用的就是 1，人为停止不该看起来像崩溃。真二进制实测：无配置 → `112`、锁被活实例占住 → `111`、凭据被永久拒 → `203`。README ×2 与冒烟清单同步改了 `Restart=` 建议（清单原来那句"两者同值只能靠日志区分"已不成立）。pin `exit_codes_are_split_apart_and_first_run_does_not_panic`（新增）与 `main_turns_a_fatal_supervisor_into_a_nonzero_exit_code`（改钉 `LINK_FATAL`）。
+- **robit-feishu / `edit_min_interval_ms` 有了下限 50ms（评审 M-4）**：改前无下限，`edit_min_interval_ms = 0` 一路走到 `Duration::ZERO`，节拍器等于关掉——一次回合每帧 flush 都立刻打一发 PATCH，直接撞穿 C8 的"单卡片更新 5 QPS"；而编辑侧按裁定 5 不回落 send，用户看到的是卡片冻在半途而不是报错。现在低于 50ms 一律钳到 50ms 并 `warn!` 点名键名与实际生效值（与 `rate_limit.min_interval_ms` 同一处置形状）；上界不动，把节拍调慢是合法诉求；缺省仍 250ms。pin `from_config_clamps_edit_min_interval_floor`。
+- **robit-ai / `[channels.feishu_bot] domain` 接上 `${ENV_VAR}` 替换（评审 M-5）**：改前 `app_id`/`app_secret` 做了替换、`domain` 漏做，于是 `domain = "${FEISHU_DOMAIN}"` 被原样当成主机名，失败点跑到 TLS/URL 解析里（`invalid peer certificate` 一类），完全看不出根因是配置没填。现在三个字段同口径；变量确实没设时，`robit-feishu` 的 `from_config` 直接拒绝未解析的占位符并点名 `channels.feishu_bot.domain`（不回显取值，占位符里可能夹着内网主机名）。pin `test_feishu_bot_domain_resolves_env_var`、`test_feishu_bot_domain_keeps_placeholder_when_env_missing`、`from_config_rejects_unresolved_domain_placeholder`。
+- **robit-feishu / 同内容 PATCH 不再重复发出（评审 M-1）**：基座在回合收尾会拿同一份 `turn_text` 再刷一次，内容与上一次成功上线的那帧逐字节相同——这一发 PATCH 对用户零可见变化，却白烧一格"单卡片 5 QPS"的编辑额度。去重落在适配器（`OutboundMsg::last_wire` 存 `(字节长度, FNV-1a 64)` 指纹，不存整条体，因为只有适配器知道自己往线上写了什么串）；**失败不登记**，否则一次 500 会把后续同样的重试误吃掉。pin `identical_patch_payload_is_sent_only_once`、`a_failed_patch_is_not_treated_as_already_sent`。
+
+
 > ⚠️ 本批含**基座行为变更**（`robit-chatbot`）。设计 C13：`T::capabilities()` 是 associated fn 且 `ChatbotManager::new` 只在构造时取一次快照——**caps 无法运行期切换**，它描述的是"卡片形态"这一类型级事实。嵌入 `robit-chatbot` 的外部宿主必读本节与文末升级提示。
 
 - **`PlatformCaps::feishu()` 三项取值落地**（0.6.0 的预留值 → 设计 §6.5 实值）：`max_message_length` **30000 → 7400**（字符；飞书限额按**字节**计且卡片正文要穿两层 JSON 转义，UTF-8 scalar 最坏 4 字节——`101 + 147 + 4×7400 = 29848 < 30000`，C6/C10 算术）、`progress_hints` **Always → BestEffort**（提示可丢不可占 per-chat 发送额度）、`max_upload_size` **50MB → 30MB**（C12 文件上限；图片另按 10MB 在 `upload_media` 入口本地预检——超限**连上传请求都不发**，`IMAGE_UPLOAD_MAX_BYTES` 常量 + caps 字段自此互为文件/图片两级真守卫，Task 12 评审轮补）。该构造器此前"reserved for future use"，凡按旧预留值做假设的宿主需重看。

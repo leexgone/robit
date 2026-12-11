@@ -25,6 +25,26 @@ use robit_chatbot::ChatbotManager;
 use robit_feishu::{FeishuConfig, FeishuPlatformAdapter};
 use tokio_util::sync::CancellationToken;
 
+/// 退出码分类（评审 M-3）。
+///
+/// 改前四条完全不同的结局都落在 **1** 上（工作目录锁被占、supervisor 致命放弃），
+/// 外加两条 `.expect()` 的 **101**（config 缺失 / LLM 初始化失败）——运维侧看退出码
+/// 分不出"我配错了、别重启"和"平台把我们踢了、值得重启"，而
+/// `Restart=on-failure` 对两者都会一视同仁地拉起，形成崩溃循环。
+///
+/// 约定：**1xx = 操作者要动手，重启无用**；**2xx = 环境/平台侧，重启可能有用**。
+/// `spawn_shutdown_watch` 的二次 Ctrl+C 强退仍用它自己的 1（在 robit-chatbot 里，
+/// 本文件不碰），所以这里刻意避开 1。
+mod exit_code {
+    /// 工作目录已被另一实例锁住。重启无用（另一实例还在跑）。
+    pub const LOCK_HELD: i32 = 111;
+    /// 缺配置 / 配置非法 / LLM 初始化失败 / 平台段缺失。重启无用，要改 config.toml。
+    pub const CONFIG: i32 = 112;
+    /// 长连接被永久拒绝，supervisor 已放弃重连。重启**可能**有用（换凭据 / 平台恢复后），
+    /// 但必须与"用户自己按了两下 Ctrl+C"区分开。
+    pub const LINK_FATAL: i32 = 203;
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "robit-feishu")]
 #[command(about = "Robit AI Agent - Feishu/Lark Bot")]
@@ -56,11 +76,24 @@ async fn main() {
         Ok(lock) => lock,
         Err(e) => {
             eprintln!("无法锁定工作目录 {}：{e}", working_dir.display());
-            std::process::exit(1);
+            std::process::exit(exit_code::LOCK_HELD);
         }
     };
 
-    let mut config = load_config(Some(&working_dir)).expect("Failed to load config.toml");
+    // 首次运行最常见的失败就是"没有 config.toml"。用 `.expect()` 会让首次启动打出一屏
+    // Rust panic 回溯（`thread 'main' panicked at ...`），而这不是 bug，是用户还没配文件。
+    // 改成一句人话 + 专属退出码，systemd 侧也能据此判定"重启无用"。
+    let mut config = match load_config(Some(&working_dir)) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("无法加载配置文件：{e}");
+            eprintln!(
+                "请在工作目录下创建 .robit/config.toml（含 [channels.feishu_bot] 段），\
+                 或用 --workdir 指定项目目录。完整样例见 README 的「运行飞书 Bot」一节。"
+            );
+            std::process::exit(exit_code::CONFIG);
+        }
+    };
     if cli.global_storage {
         // 命令行覆盖 `[app] global_storage`：`ChatbotManager` 只读配置，所以这里落到配置里。
         // robit-qq / robit-wechat 的 `--global-storage` 声明了却没接（inert flag），
@@ -75,8 +108,17 @@ async fn main() {
     init_logging(config.app.as_ref(), "robit_feishu", &working_dir, &[]);
 
     // 2. Initialize the LLM client.
-    let llm_client =
-        Arc::new(LlmClient::from_config(&config, None).expect("Failed to initialize LLM client"));
+    // 与 config 同族：凭据/供应商配错属于"操作者要动手"，不该以 panic 收尾。
+    let llm_client = match LlmClient::from_config(&config, None) {
+        Ok(client) => Arc::new(client),
+        Err(e) => {
+            eprintln!("初始化 LLM 客户端失败：{e}");
+            eprintln!(
+                "请检查 config.toml 的 default_model / providers 配置与 .robit/.env 里的 API key。"
+            );
+            std::process::exit(exit_code::CONFIG);
+        }
+    };
 
     // 3. Bootstrap tools and skills (with custom tool registration).
     let base_tool_names = ["read", "bash", "write", "edit"];
@@ -97,7 +139,14 @@ async fn main() {
     //    缺配置在这里就报错（明确文案），不会走到连接阶段才炸。
     //    秘密卫生：只取需要的两个运行期值，整份 `RobitConfig` 不进日志——它的
     //    `FeishuBotConfig` 是 derive 的 `Debug`，打出来就是 `app_secret` 原值。
-    let feishu_config = FeishuConfig::from_config(&config).expect("Feishu Bot config not found");
+    //    `from_config` 的错误串本身就只点字段名（凭据与占位符都不回显），可以直接打印。
+    let feishu_config = match FeishuConfig::from_config(&config) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(exit_code::CONFIG);
+        }
+    };
     let max_media_bytes = config
         .app
         .as_ref()
@@ -106,27 +155,40 @@ async fn main() {
         .unwrap_or(robit_agent::context::DEFAULT_MAX_MEDIA_BYTES);
 
     let shutdown = CancellationToken::new();
-    let platform = FeishuPlatformAdapter::connect(
+    // 首次连接失败最常见的原因是凭据不对或域名填错，同样不是 bug，不该一屏回溯。
+    let platform = match FeishuPlatformAdapter::connect(
         feishu_config,
         working_dir.clone(),
         max_media_bytes,
         shutdown.clone(),
     )
     .await
-    .expect("Failed to connect to Feishu long connection");
+    {
+        Ok(adapter) => adapter,
+        Err(e) => {
+            eprintln!("连接飞书长连接失败：{e}");
+            eprintln!("请核对 [channels.feishu_bot] 的 app_id / app_secret / domain。");
+            std::process::exit(exit_code::CONFIG);
+        }
+    };
     // `ChatbotManager::new` 拿走 `platform` 的所有权，先留一份句柄给退出码判定（见步骤 6）。
     let supervisor = Arc::clone(&platform);
 
     // 5. Create the manager and run.
-    let manager = ChatbotManager::new(
+    let manager = match ChatbotManager::new(
         platform,
         config,
         working_dir,
         llm_client,
         tool_registry,
         skill_registry,
-    )
-    .expect("Failed to create ChatbotManager");
+    ) {
+        Ok(manager) => manager,
+        Err(e) => {
+            eprintln!("初始化 ChatbotManager 失败：{e}");
+            std::process::exit(exit_code::CONFIG);
+        }
+    };
 
     tracing::info!("robit-feishu bot is running");
 
@@ -157,7 +219,10 @@ async fn main() {
         tracing::error!("ChatbotManager error: {}", e);
     }
     if fatal {
-        tracing::error!("feishu: 长连接被永久拒绝，supervisor 已放弃重连；进程以退出码 1 结束");
+        tracing::error!(
+            "feishu: 长连接被永久拒绝或后台链路任务已死，supervisor 已放弃重连；进程以退出码 {} 结束",
+            exit_code::LINK_FATAL
+        );
     }
 
     // Give background tasks a moment to flush (SQLite WAL, etc.)
@@ -165,7 +230,11 @@ async fn main() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     if fatal {
-        std::process::exit(1);
+        // **不占用 1**：`spawn_shutdown_watch` 的"第二次 Ctrl+C 强退"用的就是 1
+        // （robit-chatbot/src/shutdown.rs），工作目录锁被占用也是 1（见 `exit_code`）。
+        // 运维按退出码分诊时，203 = "平台把我们踢了/链路任务死了，重启可能有意义"，
+        // 1 = "用户自己强退的，别重启"。
+        std::process::exit(exit_code::LINK_FATAL);
     }
 
     tracing::info!("robit-feishu bot has stopped");

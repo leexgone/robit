@@ -270,7 +270,7 @@ app_secret = "${QQ_BOT_SECRET}"        # 支持 ${ENV_VAR} 替换
 app_id = "cli_xxxxxxxxx"
 app_secret = "${FEISHU_APP_SECRET}"    # 支持 ${ENV_VAR} 替换（robit-ai 侧逐字段接线，非递归）
 # domain = "https://open.larksuite.com"  # 缺省取 vendored 层常量 feishu_ws::FEISHU_DOMAIN（勿另写第二处常量）
-# edit_min_interval_ms = 250           # per-message 编辑节拍器，对齐"单条卡片更新 5 QPS"（**顶层键**，不在 rate_limit 子段里）
+# edit_min_interval_ms = 250           # per-message 编辑节拍器，对齐"单条卡片更新 5 QPS"（**顶层键**，不在 rate_limit 子段里；**下限 50**，低于它一律钳到 50 并 WARN——配 0 等于关掉节拍器，每帧 flush 都打一发 PATCH 撞穿 5 QPS，而编辑失败不回落 send，症状是卡片冻住而不是报错）
 
 [channels.feishu_bot.rate_limit]       # 出站反刷限流（缺省即启用，全部可选；键名复用 RateLimitSection 原生名）
 # enabled = true                       # 总开关
@@ -285,6 +285,10 @@ app_secret = "${FEISHU_APP_SECRET}"    # 支持 ${ENV_VAR} 替换（robit-ai 侧
 #   "未配置走飞书默认、显式 0 走微信回落"，飞书默认值只对未配置字段成立。
 # 注意③：同一 app_id **不得并行跑两个实例**——飞书长连接是集群模式不广播，多实例只有其一收到事件（设计 C1），
 #   `DirectoryLock` 只锁同 workdir，锁不住跨目录并行部署；robit-feishu 启动时会 WARN 提醒。
+
+# 注意④：`domain` 同样支持 `${ENV_VAR}` 替换（与 app_id/app_secret 同口径）。变量没设时
+#   占位符**不会**被当成主机名用——`FeishuConfig::from_config` 直接报错点名该键，
+#   否则失败点会跑到 TLS 里（invalid peer certificate 一类），看不出是配置没填。
 
 [app.bot]                              # Bot 平台共享设置（可选，以下为默认值）
 auto_approve = false                   # 自动批准工具调用（覆盖 app.auto_approve）
@@ -302,6 +306,18 @@ max_files = 0                          # 按 mtime 保留最新 N 个文件；0 
 approve = ["确认", "同意", "yes", "y", "approve", "ok", "允许"]
 reject = ["取消", "拒绝", "no", "n", "reject", "cancel", "deny"]
 ```
+
+### robit-feishu 退出码（评审 M-3）
+
+| 码 | 含义 | 重启有用吗 |
+| --- | --- | --- |
+| `0` | 正常停止（Ctrl+C / SIGTERM） | 不适用 |
+| `1` | 第二次 Ctrl+C 强退 | 无用——这是有人主动要求的 |
+| `111` | 工作目录被另一实例锁住 | 无用——另一实例还在跑 |
+| `112` | 缺配置 / 配置非法 / 首次连接失败 / manager 构造失败 | 无用——要改 config.toml |
+| `203` | 长连接被永久拒绝，supervisor 已放弃重连 | **可能有用**——换凭据或平台恢复之后 |
+
+`1` 由 `robit-chatbot::spawn_shutdown_watch` 固定占用，**平台宿主不得复用**（人为强退不该看起来像崩溃）；`111`/`112` 用 1xx 表示"操作者要动手"，`203` 用 2xx 表示"环境/平台侧"。因此 systemd **不要**无脑配 `Restart=on-failure`——它连 `111`/`112` 一起拉起，配置没填对时就是一场纯重启风暴；推荐 `Restart=always` + `RestartSec`，或在 `ExecStopPost` 里按码分诊。qq / wechat 宿主暂未分流（仍共用 1），改它们属于 roadmap。
 
 ## 发版流程
 

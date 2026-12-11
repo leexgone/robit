@@ -1688,10 +1688,14 @@ pub(crate) mod tests {
         assert!(matches!(got, PlatformEvent::Disconnected), "{got:?}");
     }
 
-    /// 退出码的另一半在 `main.rs`：把致命标志变成非 0。钉的是 main 判定分支的**源码形状**
-    /// （`--lib` 里跑不了 `#[tokio::main] fn main`）；真二进制的 exit code 属 Task 13 冒烟。
-    /// 也就是说：这条证明"main 读了标志、且在优雅收尾之后按标志 exit(1)"这段代码存在且顺序对，
-    /// **不**证明真进程实测退出码。
+    /// 退出码的另一半在 `main.rs`：把致命标志变成**专属**非 0 码。钉的是 main 判定分支的
+    /// **源码形状**（`--lib` 里跑不了 `#[tokio::main] fn main`）；真二进制的 exit code 属
+    /// Task 13 冒烟。也就是说：这条证明"main 读了标志、且在优雅收尾之后按标志退出"这段
+    /// 代码存在且顺序对，**不**证明真进程实测退出码。
+    ///
+    /// 评审 M-3 之后要求的是**分流**而不只是"非 0"：致命链路必须与"用户按了两下
+    /// Ctrl+C"（`spawn_shutdown_watch` 自己的 `exit(1)`）以及"工作目录锁被占"分开，
+    /// 否则 `Restart=on-failure` 会把一次人为强退当成崩溃反复拉起。
     #[test]
     fn main_turns_a_fatal_supervisor_into_a_nonzero_exit_code() {
         let source = include_str!("main.rs");
@@ -1704,7 +1708,7 @@ pub(crate) mod tests {
             "supervisor_fatal()",
             "if fatal {",
             "Duration::from_millis(200)",
-            "std::process::exit(1)",
+            "std::process::exit(exit_code::LINK_FATAL)",
         ] {
             let at = after_run[cursor..]
                 .find(step)
@@ -1712,8 +1716,70 @@ pub(crate) mod tests {
             cursor += at + 1;
         }
         assert!(
-            after_run.matches("std::process::exit(1)").count() == 1,
-            "非 0 退出只能挂在 fatal 分支上，Ctrl+C 那条腿必须仍是 0"
+            after_run
+                .matches("std::process::exit(exit_code::LINK_FATAL)")
+                .count()
+                == 1,
+            "LINK_FATAL 只能挂在 fatal 分支上，Ctrl+C 那条腿必须仍是 0"
+        );
+    }
+
+    /// **M-3 的分流本身**：三个终局各自有自己的码，且都不与强退的 1 相撞；
+    /// 首次运行缺配置不得再以 panic（101）收场。
+    ///
+    /// 断言的比较对象是 `main.rs` 的源码：常量取值互不相同、四处退出点各用自己的常量、
+    /// 启动段不再有 `.expect(`。
+    #[test]
+    fn exit_codes_are_split_apart_and_first_run_does_not_panic() {
+        let source = include_str!("main.rs");
+        let table = |name: &str| -> i64 {
+            let at = source
+                .find(&format!("pub const {name}"))
+                .unwrap_or_else(|| panic!("main.rs 少了退出码常量 {name}"));
+            let rest = &source[at..];
+            let eq = rest.find('=').expect("常量应有赋值");
+            let digits: String = rest[eq + 1..]
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits
+                .parse()
+                .unwrap_or_else(|_| panic!("{name} 的退出码应是十进制整数"))
+        };
+        let lock = table("LOCK_HELD");
+        let config = table("CONFIG");
+        let fatal = table("LINK_FATAL");
+        assert!(
+            lock != config && lock != fatal && config != fatal,
+            "三个终局必须可区分，got lock={lock} config={config} fatal={fatal}"
+        );
+        // 刻意避开 1：robit-chatbot 的二次 Ctrl+C 用的就是 1，撞了就分不开"人为强退"。
+        for (name, code) in [
+            ("LOCK_HELD", lock),
+            ("CONFIG", config),
+            ("LINK_FATAL", fatal),
+        ] {
+            assert_ne!(code, 1, "{name} 不得与强退的 1 相撞");
+            assert!(code > 1, "{name} 应在 1 之外，got {code}");
+        }
+
+        // 启动段不得再 panic：五处 `.expect(...)` 全部换成 eprintln! + exit(CONFIG)。
+        // （`current_dir().expect` 不在其列：那是 OS 层面的"拿不到工作目录"，真发生就是
+        //  环境坏了，panic 反而合适。）
+        let startup = &source[..source.find("let mut config =").expect("config 装载点")];
+        let wiring = &source[startup.len()..source.find("manager.run(").expect("run 点")];
+        assert!(
+            !wiring.contains(".expect("),
+            "装载与连接段里还有 .expect()，首次运行会以 panic(101) 收场而不是人话 + 专属码"
+        );
+        assert_eq!(
+            wiring
+                .matches("std::process::exit(exit_code::CONFIG)")
+                .count(),
+            5,
+            "缺配置 / LLM 初始化失败 / 飞书段缺失 / 首次连接失败 / manager 构造失败 \
+             五处都要走 CONFIG，实测不是 5 处"
         );
     }
 

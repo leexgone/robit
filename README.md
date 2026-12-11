@@ -164,6 +164,18 @@ cargo run -p robit-feishu -- --workdir /path/to/project
 
 > **One instance per app_id.** Feishu long-connection delivery is cluster mode, **not** broadcast: when several processes share one `app_id`, exactly one connection receives each event (design constraint C1). `robit-feishu` warns about this at startup — its directory lock only guards two instances inside the same workdir, not cross-machine duplicates. Do not point a second deployment (e.g. staging) at the same app credentials.
 
+**Exit codes.** Each terminal outcome has its own code, so an orchestrator can triage without grepping logs:
+
+| Code | Meaning | Does restarting help? |
+| --- | --- | --- |
+| `0` | Clean stop (Ctrl+C / SIGTERM) | n/a |
+| `1` | Second Ctrl+C forced quit | No — someone asked for it |
+| `111` | Working directory is locked by another instance | No — the other instance is running |
+| `112` | Missing/invalid `config.toml`, or the first connection attempt failed | No — fix the configuration |
+| `203` | Long connection permanently refused; supervisor gave up reconnecting | **Maybe** — after credentials or a platform outage are fixed |
+
+Because of this split, **do not** use `Restart=on-failure` blindly: it also relaunches on `111` and `112`, which is a pure restart storm while the config is still wrong. Prefer `Restart=always` with a sane `RestartSec`; if you want restarts only for the case where a restart can actually help, keep `Restart=no` and triage on the code yourself (e.g. an `ExecStopPost` script that relaunches only on `203`). (`1` is deliberately reserved for the forced quit, so a deliberate stop never looks like a crash.)
+
 ## Configuration
 
 robit uses a unified `config.toml` file. The lookup order is:
