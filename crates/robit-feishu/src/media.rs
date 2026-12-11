@@ -106,7 +106,16 @@ impl FeishuPlatformAdapter {
                 .ok()
                 .and_then(|v| v.get("code").and_then(Value::as_i64))
                 .unwrap_or(0);
-            let family = match classify_reject(code, status.as_u16(), None) {
+            let reject = classify_reject(code, status.as_u16(), None);
+            // Step 0.5：命中 token 失效族**必须**作废缓存，否则被提前踢掉的 token
+            // 要等到自己的 TTL（最长 6900s）才换新的，这期间每一条入站媒体都失败，
+            // 而且日志和"应用没进群"（234004，NotWritable 族）长得一模一样。
+            // 其余四族一律不作废：频控要等、不可写要人来处理、Permanent 是我们的
+            // bug、Unknown 是猜的——重取 token 对这四族同样无效，白打端点。
+            if matches!(reject, Reject::TokenInvalid) {
+                self.tokens.invalidate();
+            }
+            let family = match reject {
                 Reject::RateLimited { .. } => "rate-limited",
                 Reject::TokenInvalid => "token-invalid",
                 Reject::NotWritable(_) => "not-writable",
@@ -254,6 +263,7 @@ fn extension_for(content_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use robit_chatbot::adapter::{MediaAttachment, PlatformAdapter, PlatformEvent};
@@ -781,5 +791,126 @@ mod tests {
         assert_eq!(msg.text, "[图片]", "正文占位必须留着: {:?}", msg.text);
         assert_eq!(dir_count(media.path()), 0, "403 之后不该留下文件");
         handle.abort();
+    }
+
+    /// Step 0.5 的钉子：入站媒体命中 `Reject::TokenInvalid` 必须作废 token 缓存。
+    ///
+    /// 不作废的后果：token 被提前踢掉（改密 / 后台停用 / 租户切换）之后，缓存要等到
+    /// 自己的 TTL（最长 6900s）才刷新，这期间**每一条**入站媒体都失败；而日志里它
+    /// 长得和"应用没进群"（234004）一模一样，运维只能瞎猜。
+    ///
+    /// 断言的比较对象是 token 端点的**命中次数**与两次下载各自带的
+    /// **Authorization 值**：令牌按请求轮换（t-1 / t-2），作废生效 ⇒ 第二次下载是
+    /// `Bearer t-2`；不作废 ⇒ 缓存还在用死 token，端点只被打过一次、两次下载同值。
+    /// 单看"下载失败"证不出这条（两个世界都失败）。
+    #[tokio::test]
+    async fn media_download_token_invalid_invalidates_the_cached_token() {
+        let server = MockServer::start().await;
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        Mock::given(method("POST"))
+            .and(path("/open-apis/auth/v3/tenant_access_token/internal"))
+            .respond_with(move |_: &wiremock::Request| {
+                let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "code": 0, "msg": "ok",
+                    "tenant_access_token": format!("t-{n}"), "expire": 7200,
+                }))
+            })
+            .mount(&server)
+            .await;
+        // 资源端点恒拒 401 + 99991663（invalid access token）。
+        Mock::given(method("GET"))
+            .and(path("/open-apis/im/v1/messages/om_1/resources/img_v2_abc"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "code": 99991663, "msg": "invalid access token"
+            })))
+            .mount(&server)
+            .await;
+
+        let media = TempDir::new("inval");
+        let adapter = FeishuPlatformAdapter::for_test_media(
+            feishu_config(&server.uri()),
+            media.path().to_path_buf(),
+            1 << 20,
+        );
+        let att = image_attachment();
+
+        adapter
+            .save_inbound_media("om_1", &att, 0)
+            .await
+            .expect_err("token 被拒必须报失败");
+        adapter
+            .save_inbound_media("om_1", &att, 1)
+            .await
+            .expect_err("假服务器恒拒，重取后的 token 同样被拒");
+
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "第一次被拒后必须 invalidate() 让第二次下载重取 token；只取一次说明缓存还在用死 token"
+        );
+        let auths: Vec<String> = server
+            .received_requests()
+            .await
+            .expect("有请求记录")
+            .iter()
+            .filter(|r| r.url.path().contains("/resources/"))
+            .filter_map(|r| {
+                r.headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            })
+            .collect();
+        assert_eq!(
+            auths,
+            vec!["Bearer t-1".to_string(), "Bearer t-2".to_string()],
+            "两次下载必须带不同的 token（第二次是重取来的）"
+        );
+    }
+
+    /// 对照臂：**非** token 失效族（234004 = 机器人不在会话内）不得作废缓存。
+    /// 作废一次就多打一次 token 端点，而"没进群"重取一万次 token 也不会好——
+    /// 两个家族的处置互斥（设计 §6.4）。断言的比较对象还是 token 端点命中次数。
+    #[tokio::test]
+    async fn media_download_not_writable_does_not_invalidate_token() {
+        let server = fake_feishu().await;
+        Mock::given(method("GET"))
+            .and(path("/open-apis/im/v1/messages/om_1/resources/img_v2_abc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 234004, "msg": "Bot should be in the chat to access the resource"
+            })))
+            .mount(&server)
+            .await;
+        let media = TempDir::new("notinval");
+        let adapter = FeishuPlatformAdapter::for_test_media(
+            feishu_config(&server.uri()),
+            media.path().to_path_buf(),
+            1 << 20,
+        );
+        let att = image_attachment();
+
+        adapter
+            .save_inbound_media("om_1", &att, 0)
+            .await
+            .unwrap_err();
+        let err = adapter
+            .save_inbound_media("om_1", &att, 1)
+            .await
+            .unwrap_err();
+
+        let token_hits = server
+            .received_requests()
+            .await
+            .expect("有请求记录")
+            .iter()
+            .filter(|r| r.url.path().contains("tenant_access_token"))
+            .count();
+        assert_eq!(
+            token_hits, 1,
+            "不可写族不得重取 token（重取同样无效，白打端点）"
+        );
+        assert!(err.to_string().contains("234004"), "{err}");
     }
 }
