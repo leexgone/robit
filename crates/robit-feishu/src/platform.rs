@@ -32,7 +32,7 @@ use robit_agent::error::{AgentError, Result};
 use robit_chatbot::adapter::{
     ChatMessage, PlatformAdapter, PlatformCaps, PlatformEvent, SendResult, UploadResult,
 };
-use robit_chatbot::throttle::{SendLimiter, WaitMode};
+use robit_chatbot::throttle::WaitMode;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -42,7 +42,7 @@ use crate::config::FeishuConfig;
 use crate::dedup::{SeenEvents, DEDUP_CAP, DEDUP_WINDOW};
 use crate::feishu_ws::{Client, Config as WsConfig, Error as WsError, State};
 use crate::inbound::{InboundBridge, InboundFrame};
-use crate::outbound::OutboundMsg;
+use crate::outbound::{LimiterSlot, OutboundMsg};
 use crate::token::TokenCache;
 
 /// chat_id → 最近一条触发消息的定位信息（泵登记、出站读取）。
@@ -89,17 +89,16 @@ pub struct FeishuPlatformAdapter {
     /// 其中 `last_edit_ms` 就是节拍读数。裁定 2 把"形态"与"上次编辑时刻"合成一条记录，
     /// 所以不再有独立的第二张节拍表——同一份状态一次加锁读写，不会出现两表各自演化。
     ///
-    /// `shortcut:` 这张表**只插不删**（全文无 prune 路径，已核），键是每一条出站卡片的
-    /// `message_id`，所以它比 `send_limiters`（按会话数增长）**涨得快一个量级**：一个长期
-    /// 运行的群机器人每条回复都留 一项、且永不清理。本期不收口是因为判死/节拍都必须跨
-    /// 回合记忆，而消息 id 的唯一可靠淘汰依据是飞书 14 天编辑窗（§6.3 C7）——那需要一个
-    /// 时间轮或按 `created_ms` 的窗口表，与 `dedup::SeenEvents` 同一口径。**收口见 `docs/roadmap.md`**；
-    /// 升级时顺带把 `at_prefix` 的 String 换成 `Box<str>` 或直接丢弃不再被编辑的条目。
+    /// 有界：三个登记点都走 `outbound` 里的 `remember_outbound_msg`，它按 `created_ms`
+    /// 收口在飞书 14 天可编辑窗（§6.3 C7）与 `OUTBOUND_MSG_CAP` 之内，口径同
+    /// `dedup::SeenEvents`。过窗的 id 再 PATCH 本来就会被平台拒，淘汰它是纯赚。
     pub(crate) outbound_msgs: Mutex<HashMap<String, OutboundMsg>>,
     /// **节流面 1**（per-chat 令牌桶，C8 同一用户/群组 5 QPS）：chat_id → limiter。
     /// `SendLimiter` 不是 `Clone`，所以存 `Arc`；按 chat 懒建。
     /// **与 edit 节拍互不共享**：edit 从不 `reserve`，send 从不看 `last_edit_ms`。
-    pub(crate) send_limiters: Mutex<HashMap<String, Arc<SendLimiter>>>,
+    /// 有界：`send_limiter` 按"闲了多久"收口在 `SEND_LIMITER_IDLE_MS` + `SEND_LIMITER_CAP`
+    /// 之内，命中即续命——挤掉一个活跃会话的桶等于把它的滑动窗口清零，那是真能超发。
+    pub(crate) send_limiters: Mutex<HashMap<String, LimiterSlot>>,
     /// `send_uuid` 的 seq：每次发送调用 +1。与回合标签合起来保证"同一次逻辑发送
     /// （含 token 重取那一次重试）uuid 相同，不同发送必不同"。
     pub(crate) send_seq: AtomicU32,

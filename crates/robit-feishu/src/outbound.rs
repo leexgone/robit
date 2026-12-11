@@ -11,6 +11,7 @@
 //! 回合累积口径（为什么每次 PATCH 都带全文）见 `robit-chatbot/src/frontend.rs` 的
 //! `ChatbotFrontend::turn_text` 与设计 §6.6。
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,6 +81,11 @@ pub(crate) struct OutboundMsg {
     /// 而这个表是按 `msg_id` 常驻的。长度 + 64 位哈希对"同一回合内相邻两帧"这种
     /// 比较面足够，且假阳性只会少发一次**内容本来就相同**的 PATCH。
     pub(crate) last_wire: Option<(usize, u64)>,
+    /// 登记进表的 unix-ms，**淘汰判据**。
+    ///
+    /// 不能用 `last_edit_ms` 代替：从未编辑过的卡片那一列恒为 0，拿它排序会把
+    /// 刚发出去的首帧当成最旧条目丢掉。
+    pub(crate) created_ms: u64,
 }
 
 /// 一条请求体的廉价指纹：`(字节长度, FNV-1a 64)`。
@@ -91,6 +97,55 @@ pub(crate) fn wire_fingerprint(body: &str) -> (usize, u64) {
     (body.len(), h)
 }
 
+/// `outbound_msgs` 的时间窗：飞书卡片的可编辑窗（§6.3 C7 的 14 天）。过窗的 `msg_id`
+/// 再 PATCH 必被平台拒，留着只是占内存，所以它天然就是"最旧条目该让位"的那一刻。
+pub(crate) const OUTBOUND_MSG_WINDOW_MS: u64 = 14 * 24 * 3600 * 1000;
+
+/// `outbound_msgs` 的条数上界。与去重表同量级：一条记录几十字节到几百字节，4096 条是
+/// 几 MB 顶；再往上就是"机器人进过的历史消息数"，没有留着的理由。
+pub(crate) const OUTBOUND_MSG_CAP: usize = 4096;
+
+/// `send_limiters` 的闲置窗：滑动窗口最长也就配置里那几十秒，闲满一小时之后桶里已经
+/// 没有任何状态可保留，重建一个的成本近似为零。
+pub(crate) const SEND_LIMITER_IDLE_MS: u64 = 3600 * 1000;
+
+/// `send_limiters` 的会话数上界（活跃面，不是历史面）。
+pub(crate) const SEND_LIMITER_CAP: usize = 1024;
+
+/// per-chat 令牌桶的表值：桶本身 + **最近一次被摸到的 unix-ms**。
+///
+/// 淘汰判据必须是"闲了多久"而不是"哪年建的"：一个持续发消息的会话，它的桶建得再早
+/// 也得活着——提前丢掉等于把它的滑动窗口清零，那是真的可以超发。
+pub(crate) struct LimiterSlot {
+    pub(crate) limiter: Arc<SendLimiter>,
+    pub(crate) last_used_ms: u64,
+}
+
+/// 按时刻把一张表收口在"窗口 + 容量"之内：先 `retain` 掉过窗的，仍超容量就逐个淘汰
+/// 最旧的。与 `dedup::SeenEvents::seen` 同一口径（同一个 `retain` + `min_by_key` 循环），
+/// 区别只是时刻由调用方从条目里取，于是两张形状不同的表共用一份淘汰纪律。
+fn prune_by_age<V>(
+    table: &mut HashMap<String, V>,
+    now: u64,
+    window_ms: u64,
+    cap: usize,
+    mut stamp: impl FnMut(&V) -> u64,
+) {
+    table.retain(|_, v| now.saturating_sub(stamp(v)) < window_ms);
+    while table.len() > cap {
+        match table
+            .iter()
+            .min_by_key(|(_, v)| stamp(v))
+            .map(|(k, _)| k.clone())
+        {
+            Some(oldest) => {
+                table.remove(&oldest);
+            }
+            None => break,
+        }
+    }
+}
+
 impl OutboundMsg {
     fn new(kind: OutboundKind, at_prefix: String) -> Self {
         Self {
@@ -99,6 +154,7 @@ impl OutboundMsg {
             last_edit_ms: 0,
             continuations: Vec::new(),
             last_wire: None,
+            created_ms: now_ms(),
         }
     }
 
@@ -297,17 +353,49 @@ impl FeishuPlatformAdapter {
     /// 同一群组 5 QPS"。接口级的 1000 次/分是全应用共享的，本地不建模（真撞到走
     /// `x-ogw-ratelimit-reset` 起冷却）。
     ///
-    /// `shortcut:` 这张表按 chat 无界增长，每条是一个 `Arc<SendLimiter>`，量级是
-    /// "机器人进过的会话数"。真要收口，升级办法是照 `dedup::SeenEvents` 上窗口 + 容量，
-    /// 不是在这里塞 LRU（设计 §6.2 对去重表同一口径）。
+    /// 这张表按 chat 增长，收口在 [`SEND_LIMITER_IDLE_MS`] + [`SEND_LIMITER_CAP`] 之内
+    /// （`dedup::SeenEvents` 的窗口 + 容量口径，不是塞一个 LRU）：判据是"闲了多久"，
+    /// 命中即续命，所以一个一直在发的会话永远不会被自己的老建表时刻挤掉。
+    /// **读路径不经过这里**（`outbound_state` 只看已有条目），一次快照不会把表撑大。
     async fn send_limiter(&self, chat_id: &str) -> Arc<SendLimiter> {
         let mut map = self.send_limiters.lock().await;
-        if let Some(existing) = map.get(chat_id) {
-            return Arc::clone(existing);
+        let now = now_ms();
+        if let Some(slot) = map.get_mut(chat_id) {
+            slot.last_used_ms = now;
+            return Arc::clone(&slot.limiter);
         }
-        let created = Arc::new(SendLimiter::new(self.config.throttle.clone()));
-        map.insert(chat_id.to_string(), Arc::clone(&created));
-        created
+        let limiter = Arc::new(SendLimiter::new(self.config.throttle.clone()));
+        map.insert(
+            chat_id.to_string(),
+            LimiterSlot {
+                limiter: Arc::clone(&limiter),
+                last_used_ms: now,
+            },
+        );
+        prune_by_age(
+            &mut map,
+            now,
+            SEND_LIMITER_IDLE_MS,
+            SEND_LIMITER_CAP,
+            |slot| slot.last_used_ms,
+        );
+        limiter
+    }
+
+    /// 登记一条出站消息，并顺手把 `outbound_msgs` 收口在窗口 + 容量之内。
+    ///
+    /// 三个登记点（首卡 / 续卡 / 媒体）都走这里，淘汰纪律因此只有一份。判据是
+    /// `created_ms`，理由见该字段的注释——不要换成 `last_edit_ms`。
+    async fn remember_outbound_msg(&self, msg_id: String, msg: OutboundMsg) {
+        let mut registry = self.outbound_msgs.lock().await;
+        registry.insert(msg_id, msg);
+        prune_by_age(
+            &mut registry,
+            now_ms(),
+            OUTBOUND_MSG_WINDOW_MS,
+            OUTBOUND_MSG_CAP,
+            |m| m.created_ms,
+        );
     }
 
     /// 剥前缀 + 定 `receive_id_type`：`chat:x` → `("chat_id", "x")`，
@@ -589,7 +677,12 @@ impl FeishuPlatformAdapter {
             // 一次密集的卡片刷新顺带禁掉后续答案的发送——正是裁定 4 要避免的串面。
             return;
         }
-        let limiter = self.send_limiters.lock().await.get(ctx.chat_id).cloned();
+        let limiter = self
+            .send_limiters
+            .lock()
+            .await
+            .get(ctx.chat_id)
+            .map(|slot| Arc::clone(&slot.limiter));
         let Some(limiter) = limiter else {
             // 桶还没建（例如还没 reserve 就被拒）：没有本地配额域可冷却。下一次真发送
             // 再撞 429 时会建桶并起冷却，服务端该告诉我们的时刻我们已经读过了。
@@ -675,18 +768,11 @@ impl FeishuPlatformAdapter {
             );
             return Ok(Some(SendResult { msg_id }));
         }
-        self.outbound_msgs.lock().await.insert(
-            msg_id.clone(),
-            OutboundMsg {
-                kind: OutboundKind::Card,
-                at_prefix: at_prefix.clone(),
-                last_edit_ms: 0,
-                continuations: Vec::new(),
-                // 建卡那一次上线的就是这个体，记下来。（POST 信封与 PATCH 信封不同串，
-                // 所以这条只在"同一张卡后续又 POST 同体"时命中，去重的主要战场还是 PATCH。）
-                last_wire: Some(sent),
-            },
-        );
+        let mut registered = OutboundMsg::new(OutboundKind::Card, at_prefix.clone());
+        // 建卡那一次上线的就是这个体，记下来。（POST 信封与 PATCH 信封不同串，
+        // 所以这条只在"同一张卡后续又 POST 同体"时命中，去重的主要战场还是 PATCH。）
+        registered.last_wire = Some(sent);
+        self.remember_outbound_msg(msg_id.clone(), registered).await;
         self.deliver_overflow(chat_id, &msg_id, &at_prefix, &card_text, text)
             .await;
         Ok(Some(SendResult { msg_id }))
@@ -918,10 +1004,11 @@ impl FeishuPlatformAdapter {
             return None;
         }
         // 登记成 Card（续卡同样是卡片，下一次 flush 要能 PATCH 它）；没有 at 前缀。
-        self.outbound_msgs.lock().await.insert(
+        self.remember_outbound_msg(
             id.clone(),
             OutboundMsg::new(OutboundKind::Card, String::new()),
-        );
+        )
+        .await;
         Some(id)
     }
 
@@ -977,10 +1064,11 @@ impl FeishuPlatformAdapter {
             return Ok(SendResult { msg_id });
         }
         // 登记成非卡片：飞书没有媒体消息的原地更新接口，edit 会零请求拒掉。
-        self.outbound_msgs.lock().await.insert(
+        self.remember_outbound_msg(
             msg_id.clone(),
             OutboundMsg::new(OutboundKind::Media, String::new()),
-        );
+        )
+        .await;
         Ok(SendResult { msg_id })
     }
 }
@@ -1191,7 +1279,7 @@ impl FeishuPlatformAdapter {
             window_len_ms: cfg.window_len.as_millis() as u64,
         };
         let limiter = match self.send_limiters.lock().await.get(chat_id) {
-            Some(limiter) => Arc::clone(limiter),
+            Some(slot) => Arc::clone(&slot.limiter),
             None => return base,
         };
         OutboundState {
@@ -3392,6 +3480,101 @@ mod tests {
         assert_ne!(
             uuids[0], uuids[1],
             "同回合两条发送的 uuid 相同 ⇒ 第二条会被服务端当重复丢弃"
+        );
+    }
+
+    /// 出站登记表必须有上界：长期运行的群里每条回复都留一项，不收口就是无界增长。
+    /// 断言的对象是**表的长度与留下的到底是哪一批键**，不是源码里有没有 prune 调用。
+    #[tokio::test]
+    async fn outbound_msgs_table_is_bounded_by_cap() {
+        let server = fake_feishu().await;
+        let adapter = tight_adapter(&server);
+        let now = now_ms();
+        let n = OUTBOUND_MSG_CAP + 64;
+
+        for i in 0..n {
+            let mut msg = OutboundMsg::card();
+            // 全部落在窗口内，彼此只差"谁更旧"：这一条测的是容量，不是时间窗。
+            msg.created_ms = now - ((n - i) * 1000) as u64;
+            adapter
+                .remember_outbound_msg(format!("om_{i:05}"), msg)
+                .await;
+        }
+
+        let registry = adapter.outbound_msgs.lock().await;
+        assert_eq!(
+            registry.len(),
+            OUTBOUND_MSG_CAP,
+            "超出容量的部分应逐个淘汰最旧，表长收口在上界"
+        );
+        assert!(
+            registry.contains_key("om_04159") && registry.contains_key("om_00064"),
+            "留下的应是最新一批：om_00064..om_04159 都得在"
+        );
+        assert!(
+            !registry.contains_key("om_00063") && !registry.contains_key("om_00000"),
+            "最旧的 64 条（om_00000..om_00063）应已被淘汰"
+        );
+    }
+
+    /// 过窗条目即便没挤满容量也要走：飞书 14 天之后 PATCH 必被拒，留着只是占内存。
+    #[tokio::test]
+    async fn outbound_msgs_drop_entries_past_the_edit_window() {
+        let server = fake_feishu().await;
+        let adapter = tight_adapter(&server);
+        let now = now_ms();
+
+        let mut stale = OutboundMsg::card();
+        stale.created_ms = now - (OUTBOUND_MSG_WINDOW_MS + 1000);
+        adapter
+            .remember_outbound_msg("om_stale".into(), stale)
+            .await;
+        adapter
+            .remember_outbound_msg("om_fresh".into(), OutboundMsg::card())
+            .await;
+
+        let registry = adapter.outbound_msgs.lock().await;
+        assert!(!registry.contains_key("om_stale"), "过窗条目必须被剔掉");
+        assert!(
+            registry.contains_key("om_fresh"),
+            "窗口内的条目不得被顺带清掉"
+        );
+    }
+
+    /// per-chat 令牌桶表也要有上界，且**刚用过的会话必须活着**：淘汰一个正活跃的桶
+    /// 等于把它的滑动窗口清零，那是真的可以超发。
+    #[tokio::test]
+    async fn send_limiters_are_bounded_and_keep_recently_used_chats() {
+        let server = fake_feishu().await;
+        let adapter = tight_adapter(&server);
+
+        for i in 0..(SEND_LIMITER_CAP + 16) {
+            adapter.send_limiter(&format!("chat:oc_{i:05}")).await;
+        }
+        assert_eq!(
+            adapter.send_limiters.lock().await.len(),
+            SEND_LIMITER_CAP,
+            "令牌桶表应收口在容量上界"
+        );
+
+        // 把整张表调成闲过了空窗，只留一个刚摸过的会话，再建一个新桶触发收口：
+        // 闲掉的那批必须走，活着的那个必须留下——判据是闲置时长，不是建表时刻。
+        {
+            let mut map = adapter.send_limiters.lock().await;
+            for (chat, slot) in map.iter_mut() {
+                if chat != "chat:oc_live" {
+                    slot.last_used_ms = now_ms() - (SEND_LIMITER_IDLE_MS + 5000);
+                }
+            }
+        }
+        adapter.send_limiter("chat:oc_live").await;
+        let map = adapter.send_limiters.lock().await;
+        assert!(map.contains_key("chat:oc_live"), "刚用过的会话桶不得被淘汰");
+        assert_eq!(
+            map.len(),
+            1,
+            "闲过了空窗的桶里已无状态可留，应当整批清掉，实测 {}",
+            map.len()
         );
     }
 }
