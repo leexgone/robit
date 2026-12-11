@@ -258,7 +258,7 @@ app_secret = "${FEISHU_APP_SECRET}"      # 支持 ${ENV_VAR} 替换（robit-ai �
 | 文件 | 改动 |
 |---|---|
 | `Cargo.toml` | `members += "crates/robit-feishu"`；`[workspace.dependencies]` 新增 **`prost = "0.14"`** 与 **`webpki-roots = "1"`**（上游 `tls.rs:18` 直接用；robit `Cargo.lock` 现无）；**不加 `flate2`**（上游依赖清单里没有）；`robit-feishu` **无 workspace 内依赖方 → 不登记进内部 crate 三件套**（同 `robit-web`/`robit-wechat`，避免 `unused_workspace_dependencies`） |
-| `.rustfmt.toml` | `exclude += ["crates/robit-feishu/src/feishu_ws"]`——否则 `cargo fmt` 会重排 659 行 vendored 代码，"diff 只含 VENDOR.md 所列 delta"这条验收当场失效（先例 `exclude = ["crates/robit-wechat/src/weixin_agent"]`） |
+| `.rustfmt.toml` | `exclude += ["crates/robit-feishu/src/feishu_ws"]`——**r21 订正：`exclude` 是 nightly-only 选项，stable rustfmt 1.11 只报 `Unknown configuration option 'exclude'` 并照常格式化（取证见 `crates/robit-feishu/src/feishu_ws/VENDOR.md` 硬纪律节），所以这行只是给未来 nightly 的备注，不是防线。真守卫是 `src/lib.rs` 里 vendored 模块声明上的 `#[rustfmt::skip]`（Task 2/5 两轮实测证明它会递归护住子模块文件）**。先例 `exclude = ["crates/robit-wechat/src/weixin_agent"]` 同样只是备注；**两侧的 `#[rustfmt::skip]` 现均已就位**（`robit-wechat/src/lib.rs:23` 与 `robit-feishu/src/lib.rs:18/:27`，后者两处分别护 vendored 模块与测试模块）。 |
 | `.github/workflows/release.yml` | `CRATES` 尾追 `crates/robit-feishu:robit-feishu`；新增 `build-feishu` job（三平台矩阵，macOS aarch64，整段照 `build-wechat` 复制） |
 | `crates/robit-ai/src/config.rs` | `ChannelsConfig` 加 `feishu_bot`（`FeishuBotConfig` + `rate_limit`）；确认 env 解析覆盖新字段 |
 | `crates/robit-ai/src/logging.rs` | 平台 target 白名单加 `robit_feishu`（照 wechat 那两行） |
@@ -267,7 +267,7 @@ app_secret = "${FEISHU_APP_SECRET}"      # 支持 ${ENV_VAR} 替换（robit-ai �
 | `CLAUDE.md` | 包表 `robit-feishu` 去掉"（计划）"；技术选型表加一行"飞书长连接协议层 = vendored feishu-ws 0.1.0（MIT OR Apache-2.0）"；**`config.toml` 样例段加 `[channels.feishu_bot]`，键名/位置必须照 §6.7 r6 落地版**（`min_interval_ms`/`window_sends`/`window_secs` 在 `[channels.feishu_bot.rate_limit]`、`edit_min_interval_ms` 在顶层；写错会被**静默忽略**，仓库惯例不加 `deny_unknown_fields`）；"发版流程"两处：crates.io 发布顺序尾追 `robit-feishu`、产物命名加 `robit-feishu-{linux,windows,macos}-x86_64.{tar.gz,zip}`；**版本号三处清单本身不用改**（feishu 无 workspace 内依赖方，不进"内部 crate 三件套"） |
 | `README.md` + `README.cn.md` | 特性列表 / "Run the Feishu Bot" / 配置段（**两版都改**：微信当年漏了中文版，这次补上） |
 | `docs/architecture.md` | 前端表 `robit-feishu（计划）` → 实装；**确认方式改为"内联关键字（卡片按钮回调为后续，见本设计 §2）"**（原表写的是"消息卡片按钮"，与本期范围不符）；分层图加 feishu 分支 |
-| `docs/roadmap.md` | `- [ ] 飞书前端` → `- [x]` 并链接本设计；新增两条待办："卡片按钮式工具确认（长连接 `card.action.trigger`）"、"`prepare_outbound` 字节化口径" |
+| `docs/roadmap.md` | `- [ ] 飞书前端` → `- [x]` 并链接本设计；新增待办**若干条，以 `docs/roadmap.md` §多平台接入 为准**（原写"两条"已被 Step 8.8 / r17 的记账项取代，重叠项如 `prepare_outbound` 字节化只登记一次，别再往本设计写死条数） |
 | `CHANGELOG.md` | 新增 robit-feishu；**三项行为变更**：`PlatformCaps::feishu()` 取值调整、`ChatbotFrontend` 编辑语义改为回合内全量、`prepare_outbound` 契约不变但 feishu 侧多出字节复核 |
 | `tools/revendor.ps1` | 见 §6.10——脚本现在是**单包硬编码、且没有 delta 应用机制**，改造量比"加个开关"大 |
 | `.gitignore` | 无需新增（`media/`、`.robit/` 已覆盖）。注意仓库历史踩过"目录名撞被全局 ignore 的 `media`"（`.gitignore:42`），`src/feishu_ws/` 下别建同名目录 |
