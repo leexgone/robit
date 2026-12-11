@@ -56,6 +56,22 @@
 - 副作用（记录，非问题）：`tokio-tungstenite` 的 `rustls-tls-webpki-roots` 带来 `webpki-roots v0.26.11`，与 workspace `webpki-roots = "1"`（`tls.rs` 建根证书库用的那份，v1.0.12）并存 → `cargo tree -p robit-feishu -d` 会列出 webpki-roots 双版本。0.26.11 在 `Cargo.lock` 里的唯一依赖就是 1.0.12（它已退化成再导出的兼容壳），所以增量近似为零；同理树里本就存在 base64 / getrandom / rand / syn / winnow 的双版本。
 - **重测触发条件**：workspace 的 reqwest feature 改动（尤其换成 `rustls-no-provider`）、或 rustls 大版本变动、或新成员只带 `ring` provider 时，必须重跑上面两条命令并重评 delta 3。
 
+### 复测（Task 13 全工作区验证，2026-12-11，各为单次运行）
+
+本节把上面那条"收尾实测"从**单次叙述**升级为"可逐条点数"的复核，并**收紧两处口径**；上面一节的结论方向不变。
+
+| 命令 | 单次实测输出要点 | 对上节的影响 |
+|---|---|---|
+| `cargo tree -p robit-feishu -e features -i reqwest` | `reqwest v0.13.5`，被列出的 feature 共 8 项：`__rustls`、`__rustls-aws-lc-rs`、`__tls`、`json`、`multipart`、`query`、`rustls`、`stream`；`__rustls-aws-lc-rs` 的来路是 `reqwest/rustls` ← `robit-agent` / `robit-ai` / `robit-feishu` / `async-openai/rustls` | 与上节一致（aws-lc-rs 经 workspace reqwest 带入） |
+| `cargo tree -p robit-feishu -e features -i rustls` | 图内只有一个 `rustls v0.23.46`；被启用的 feature 去重后共 **7 项**：`std`、`tls12`、`logging`、`log`、`aws-lc-rs`、`aws_lc_rs`、`http1`；子串 `rustls feature "ring"` 匹配行数 = **0**（`(Select-String … \| Measure-Object).Count`） | 上节列的 feature 集**漏了 `http1`**，此处补全；"ring 出现 0 次"复核成立 |
+| `cargo tree -p robit-feishu -i ring` | **`warning: nothing to print.`** —— `ring` 根本不在 `robit-feishu` 的解析树里 | **比"provider feature 数 0"更强的结论**：本 crate 图上 rustls 只有一个候选 provider，不存在"两个 provider 并存让 rustls 无法选择"的可能 |
+| `cargo tree --workspace -i ring` | 同样 **`nothing to print`** | 上节"`Cargo.lock` 里 ring 的依赖方是 `quinn-proto` 与 `rustls-webpki`"仍然成立（lock 边：`Cargo.lock:4042`、`:4733`，包体在 `:4376`），但**在本机 target 下 ring 不参与构建**——那两条边是被 target 过滤掉的。读法应为"lock 有记录、树里没有" |
+| `cargo tree -p robit-feishu -i webpki-roots@1.0.12` | `webpki-roots v1.0.12` 的直接消费者：`robit-feishu`（`tls.rs` 建根证书库用的那份）与 `webpki-roots v0.26.11`；`-i webpki-roots@0.26.11` 只有 `tokio-tungstenite v0.30.0` | 与上节"0.26.11 已退化成再导出兼容壳"一致 |
+
+> 注：不带版本号的 `cargo tree -p robit-feishu -i webpki-roots` 会直接报 `error: specification \`webpki-roots\` is ambiguous`（树里两个版本），复测时必须带 `@` 版本号。
+>
+> **delta 3 的失败模式复核**：若将来 workspace 的 reqwest 换成不带 provider（`rustls-no-provider`），`tls.rs:33-34` 的 `rustls::crypto::aws_lc_rs::default_provider()` 会**编译失败**（找不到该模块），不是运行期静默降级——与"信任库与依赖登记说明"第 3 条同口径。触发时按上节"重测触发条件"重跑本表全部命令。
+
 ## 信任库与依赖登记说明
 
 - **共享 feature 的副作用落在 robit-qq 上（重要）**：`rustls-tls-webpki-roots` 加进 workspace 的 `tokio-tungstenite` 后，robit-qq 经 `.workspace = true` 一并继承；而 robit-qq 调的是**不带显式 Connector** 的 `connect_async`（`crates/robit-qq/src/platform.rs:205`），走的是 tokio-tungstenite 的自动装配路径（`tokio-tungstenite-0.30.0/src/tls.rs:95-123`）→ 它的信任库从此是 **native roots ∪ webpki roots**，并且"OS 信任库为空即硬错"那条保护（同文件 `:110-113` 的 `#[cfg(not(feature = "rustls-tls-webpki-roots"))]`）被编译掉。实际无害（Mozilla roots 就是 web 信任基线，且并集只会更宽），但**这是对另一个平台的行为变更**，不属于本任务该决定的范围；根治办法（给 robit-qq 显式注入 `Connector::Rustls(Arc<ClientConfig>)`，native roots，让这份 feature 列表对它不再有语义）由控制器登记在 Task 12 的 roadmap 改动计划里，本任务**只记录事实、未改 robit-qq 代码**。
@@ -108,3 +124,20 @@
 #       两者不在本机时相关阶段会 SKIP 并打印 "degraded: N skipped"（exit 仍是 0）——
 #       那表示重放比对没跑，先把 .crate 解进 registry 再跑一次才算数。
 ```
+
+## 验证记录
+
+**登记口径**：每条都是**一次运行的可点数事实**（命令 + 该次输出里的原样数字/字符串），不写"共跑 N 次"、不写"每次都绿"这类累计叙述。完整原样转录见 `.superpowers/sdd/2026-12-08-robit-feishu/raw/` 与 `task-13-report.md`。
+
+### 2026-12-11 · Task 13 全工作区验证（HEAD `052f78b`，分支末态）
+
+- `cargo test --workspace --no-fail-fast` 单次运行内，`robit-feishu` 的两个 target：
+  - `Running unittests src\lib.rs (…robit_feishu-0cf752e9ec4af16e.exe)` → `running 175 tests` → **`test result: ok. 175 passed; 0 failed; 0 ignored`**（`finished in 2.40s`）。
+  - `Running unittests src\main.rs (…robit_feishu-ffb7c7b59fb06f4f.exe)` → `test result: ok. 0 passed; 0 failed`。
+  - 上面 175 里含本目录的 vendored 测试；两个端到端用例在该次运行里逐条出现为 ok：`test fake_feishu::refused_apps_stop_instead_of_retrying ... ok`、`test fake_feishu::receives_acknowledges_pings_and_reconnects ... ok` ⇒ **本机 127.0.0.1 临时端口 bind 未被拒**（"测试：本地门禁"一节的 2026-12-10 结论复现）。
+- `Doc-tests robit_feishu` 同一轮：`test result: ok. 0 passed; 0 failed; 1 ignored`。那个 **1 ignored 就是 delta 1**（```` ```no_run ```` → ```` ```ignore ````）在起作用；若它变成 `1 passed` 或报 `unresolved crate feishu_ws`，说明 delta 1 掉了，按 delta 1 重打。
+- `cargo clippy --workspace --all-targets` 单次：exit **0**；本 crate 无告警归属（输出里 `robit-feishu` 只出现为 `Checking robit-feishu …`）。根 `Cargo.toml` 新登记的 `prost` / `webpki-roots` **没有**触发 `unused_workspace_dependencies`（该字符串在本次输出中匹配行数 = 0）——原因是二者确有 workspace 内消费者：`cargo tree -p robit-feishu -i prost` → `prost v0.14.6 └── robit-feishu`；`-i webpki-roots@1.0.12` → 直接消费者含 `robit-feishu`（`tls.rs`）。
+- `cargo fmt -p robit-feishu -- --check` 单次：**exit 0**（含 vendored 目录，全部靠 `lib.rs` 的 `#[rustfmt::skip]` 护住；见"硬纪律"第 15-19 行）。`cargo fmt --all -- --check` 整仓 exit 1 属既有状态，本 crate 贡献 **0 个 hunk**（详见 `task-13-report.md` 的 fmt 差集表）。
+- provider 合并复测：见上一节"复测（Task 13…）"表格，5 条命令各为单次输出。
+- revendor 门禁单次：`pwsh -NoProfile -File tools/tests/revendor-package-table.ps1` → exit **0**，原样尾行 **`all assertions passed (0 skipped)`**（阶段 [1]–[6] 全 `ok`、零 SKIP ⇒ 重放比对**确实跑了**，不是该节末尾警告的"降级绿"）。跑完 `git status --porcelain` 只剩本次两份交付改动（`M` 本文件、`?? docs/robit-plan-feishu-smoke-checklist.md`），脚本没往仓库里落临时文件。
+- revendor 门禁单次：`pwsh -File tools/tests/revendor-package-table.ps1` 的结果与原样尾行登记在 `task-13-report.md` B.7。
