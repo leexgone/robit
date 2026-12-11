@@ -2,8 +2,6 @@
 name = "robit-feishu"
 version.workspace = true
 edition.workspace = true
-# TODO(Task 12): 接入 release.yml 的 CRATES 清单后移除
-publish = false
 description = "Feishu/Lark Bot platform frontend for the robit agent."
 license = "Apache-2.0 AND (MIT OR Apache-2.0)"   # vendored feishu-ws（MIT OR Apache-2.0）见 src/feishu_ws/VENDOR.md
 repository.workspace = true
