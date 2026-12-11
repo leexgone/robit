@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -63,6 +63,9 @@ impl InboundRef {
         }
     }
 }
+
+/// 一条入站媒体车道的登记表项：投递端 + 车道任务句柄（评审 I-4）。
+type MediaLane = (mpsc::UnboundedSender<InboundFrame>, JoinHandle<()>);
 
 /// 飞书平台适配器。入站面见 `inbound` / `media` 两个私有模块，出站面见
 /// [`crate::outbound`]（trait impl 留在这里，按行转发过去）。
@@ -114,6 +117,24 @@ pub struct FeishuPlatformAdapter {
     pub(crate) media_dir: PathBuf,
     /// 单次媒体下载上限（`[app.context] max_media_bytes`，缺省 20MB）。
     pub(crate) max_media_bytes: u64,
+    /// 入站媒体车道表：`chat_id` → (投递端, 车道任务句柄)（评审 I-4）。
+    ///
+    /// 只在"这条会话此刻有媒体要下（或排队中）"时存在条目，队列排空且通道断开即摘除，
+    /// 所以这张表的规模是**同时在飞的会话数**，不是历史会话数。
+    pub(crate) media_lanes: Mutex<HashMap<String, MediaLane>>,
+    /// 同时在飞的媒体下载上限（评审 I-4 的"小全局并发帽"）。
+    ///
+    /// 取 3：足够让一个会话的下载不成为全局串行的头，又足够小，不至于让
+    /// `N 个会话 × 20MB` 同时占住内存/带宽。
+    pub(crate) media_permits: Arc<tokio::sync::Semaphore>,
+    /// 单条入站媒体的硬上限（评审 I-4）：**这道界不看 `max_media_bytes == 0`**。
+    ///
+    /// `shortcut:` 触发条件：本项一旦被产品侧改成"允许 0 = 不限"的真需求，就要
+    /// 换成按队列水位动态收紧，而不是把这个常数调大。升级前它一直是常数。
+    /// `AtomicU64` 只是为了让用例能把上限压到 KB 级（适配器活在 `Arc` 后面）。
+    pub(crate) media_hard_bytes: AtomicU64,
+    /// 单次入站媒体下载（含排队）的硬超时，毫秒（评审 I-4）。理由同 `media_hard_bytes`。
+    pub(crate) media_timeout_ms: AtomicU64,
 }
 
 impl FeishuPlatformAdapter {
@@ -183,6 +204,10 @@ impl FeishuPlatformAdapter {
             links: LinkSignals::default(),
             media_dir,
             max_media_bytes,
+            media_lanes: Mutex::new(HashMap::new()),
+            media_permits: Arc::new(tokio::sync::Semaphore::new(MEDIA_CONCURRENCY)),
+            media_hard_bytes: AtomicU64::new(robit_agent::context::DEFAULT_MAX_MEDIA_BYTES),
+            media_timeout_ms: AtomicU64::new(MEDIA_DOWNLOAD_TIMEOUT.as_millis() as u64),
         })
     }
 
@@ -207,7 +232,13 @@ impl FeishuPlatformAdapter {
     /// 事件泵：从桥上取帧，**在这里**下载入站媒体（C11/C12），再交给 manager。
     ///
     /// 媒体下载在泵里而不是 `on_event` 里，是因为 `on_event` 是同步 fn 且坐在 C2 的
-    /// 3 秒 ACK 路径上。泵串行处理，因此同一会话的回合顺序不变。
+    /// 3 秒 ACK 路径上。
+    ///
+    /// **评审 I-4 之后的形状**：泵本身**不再等下载**。带附件的帧被派给该会话的
+    /// 串行"车道"（lane）任务，泵立刻回去收下一帧；同一会话的后续帧（哪怕只是纯文本）
+    /// 只要车道还活着就排进同一条队列，所以**回合顺序不变**，而**别的会话不再被一次
+    /// 20MB 下载挡住**（改前整个入站面是一条串行任务，一个慢文件停摆所有聊天）。
+    /// 车道跑完且队列空了就在锁内自我摘除，不常驻。
     pub(crate) async fn run_inbound_pump(
         self: Arc<Self>,
         mut frames: mpsc::UnboundedReceiver<InboundFrame>,
@@ -218,20 +249,136 @@ impl FeishuPlatformAdapter {
                 maybe = frames.recv() => maybe,
                 _ = self.shutdown.cancelled() => None,
             };
-            let Some(InboundFrame { message_id, event }) = frame else {
-                break;
+            let Some(frame) = frame else { break };
+            let chat_id = match &frame.event {
+                PlatformEvent::Message(message) if !message.attachments.is_empty() => {
+                    message.sender.chat_id.clone()
+                }
+                // 没有附件要下：会话车道空着的话直接转发（零额外排队）。
+                _ => {
+                    if self.tx.send(frame.event).is_err() {
+                        break; // manager 已退出
+                    }
+                    continue;
+                }
             };
-            let event = match event {
+            self.dispatch_media_lane(chat_id, frame).await;
+        }
+        // 关停：车道任务各自挂在 shutdown 上，会自己走退出腿。
+    }
+
+    /// 把这帧排进该会话的媒体车道；没有车道就新建一条。
+    ///
+    /// **取表、建道、投递必须在一把锁里做完**：车道任务的退出判定是"锁内看见队列空
+    /// ⇒ 摘掉条目"，如果这里先释放锁再 send，就可能把帧投给一条刚刚被摘掉、马上就要
+    /// 退出的车道——帧会永远躺在没人收的通道里，用户消息静默消失（这一版第一稿就是这么
+    /// 写的，用例直接把它抓出来了）。`UnboundedSender::send` 是同步且永不阻塞的，
+    /// 所以持锁投递不会把泵卡住。
+    async fn dispatch_media_lane(self: &Arc<Self>, chat_id: String, frame: InboundFrame) {
+        let mut lanes = self.media_lanes.lock().await;
+        if let Some(existing) = lanes.get(&chat_id) {
+            // 车道活着 ⇒ 排队（同会话的纯文本也一样排队，否则它会插到媒体前面）。
+            // 条目在表里就意味着 `tx` 还活着，`send` 不可能失败（收端只有摘条目时才 drop）。
+            let _ = existing.0.send(frame);
+            return;
+        }
+        let (tx, rx) = mpsc::unbounded_channel::<InboundFrame>();
+        let lane = Arc::clone(self);
+        let id = chat_id.clone();
+        let handle = tokio::spawn(async move { lane.run_media_lane(id, rx).await });
+        // **先登记再投帧**。反过来写有个真竞态：车道任务收完这一帧就走到"队列空 ⇒ 摘条目"，
+        // 而条目还没被插进去 → 摘掉的是空气，随后我们插进去一条已经没有人在收的条目，
+        // 该会话之后的每一帧都永远躺在死通道里（消息静默消失）。
+        lanes.insert(chat_id, (tx.clone(), handle));
+        // 同锁内投递：条目对本次 send 可见，摘除判定不可能插到中间。
+        // 唯一的失败来源是 `run_media_lane` 已经因 `shutdown` 取消而返回（rx 随之 drop）；
+        // 那种情况下进程正在下线，这一帧没人收是预期行为，不是静默丢消息的 bug。
+        if tx.send(frame).is_err() {
+            debug!("feishu: 媒体车道已随关停退出，本帧不再投递（进程在下线）");
+        }
+    }
+
+    /// 单次入站媒体下载的硬超时（含排队）。用例靠改 `media_timeout_ms` 压缩等待。
+    pub(crate) fn media_timeout(&self) -> Duration {
+        Duration::from_millis(self.media_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// 一条会话车道：**串行**处理该会话的帧（下载受全局并发闸门 + 硬超时约束），
+    /// 处理完即转发。
+    ///
+    /// 摘除判定必须在 `media_lanes` 锁内做：泵插帧也持同一把锁，所以"我们看见队列空"
+    /// 与"泵把新帧交进这条车道"不可能同时成立——要么它先插（我们 `try_recv` 看得见、
+    /// 带着那帧继续跑），要么它后插（看不见条目，自然新建一条车道）。
+    ///
+    /// 退出条件：`shutdown` 取消（进程在下线，扔下队列），或通道断开且队列空。
+    async fn run_media_lane(
+        self: Arc<Self>,
+        chat_id: String,
+        mut rx: mpsc::UnboundedReceiver<InboundFrame>,
+    ) {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                maybe = rx.recv() => maybe,
+                _ = self.shutdown.cancelled() => None,
+            };
+            let Some(InboundFrame { message_id, event }) = frame else {
+                return;
+            };
+            match event {
                 PlatformEvent::Message(mut message) => {
                     self.record_inbound(&message, message_id.as_deref()).await;
-                    self.attach_media(&mut message, message_id.as_deref()).await;
-                    PlatformEvent::Message(message)
+                    // 全局并发闸门：拿不到就一直排队的等于没有上限，所以它自己也要有界。
+                    let permit = match tokio::time::timeout(
+                        self.media_timeout(),
+                        self.media_permits.acquire(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(permit)) => Some(permit),
+                        _ => {
+                            warn!(
+                                "feishu: 媒体下载并发闸门排队超 {:?}，本条按无附件转发: chat_id={chat_id}",
+                                self.media_timeout()
+                            );
+                            None
+                        }
+                    };
+                    // 整个下载带硬超时：一条永远不结束的流不能把这条车道（= 该会话的
+                    // 后续回合）永久占住。
+                    let outcome = tokio::time::timeout(
+                        self.media_timeout(),
+                        self.attach_media(&mut message, message_id.as_deref()),
+                    )
+                    .await;
+                    drop(permit);
+                    if outcome.is_err() {
+                        warn!(
+                            "feishu: 入站媒体下载超时 {:?}，本条按无附件转发: chat_id={chat_id}",
+                            self.media_timeout()
+                        );
+                        message.attachments.clear();
+                    }
+                    if self.tx.send(PlatformEvent::Message(message)).is_err() {
+                        return; // manager 已退出
+                    }
                 }
-                other => other,
-            };
-            if self.tx.send(event).is_err() {
-                break; // manager 已退出
+                other => {
+                    if self.tx.send(other).is_err() {
+                        return;
+                    }
+                }
             }
+            // 摘除判定必须在 `media_lanes` 锁内做，且与泵的投递共用同一把锁：
+            // 泵"看见条目 → 投帧"与本函数"看见队列空 → 摘条目"不可能交叉发生，
+            // 所以既不会把帧投给正在退出的车道，也不会留下没人收的条目。
+            let mut lanes = self.media_lanes.lock().await;
+            if rx.is_empty() {
+                lanes.remove(&chat_id);
+                return;
+            }
+            // 队列里还有东西 ⇒ 条目留着，下一轮 `rx.recv()` 直接取到它。
+            drop(lanes);
         }
     }
 
@@ -290,6 +437,17 @@ impl FeishuPlatformAdapter {
 // ===========================================================================
 // 接线：`connect()`、两条通道的消费任务、长连接 supervisor（设计 §6.1 / §6.2）
 // ===========================================================================
+
+/// 入站媒体下载的**全局**并发上限（评审 I-4）。3 条同时在飞：再多就是拿
+/// 带宽和内存换一个本来就串行落盘的目录。
+const MEDIA_CONCURRENCY: usize = 3;
+
+/// 单条入站媒体从排队到落盘的硬上限（评审 I-4）。
+///
+/// `reqwest` 侧已有 connect 10s / read 空闲 90s（`with_http`），但那是**单次操作**的
+/// 界；一条"每隔 89s 吐一个字节"的流可以合法地永远不结束，把该会话的车道永久占住。
+/// 这一层是**整次下载**的界。
+const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 一次长连接尝试的结果：`Client::run` 的原样返回。抽成别名是为了让
 /// [`supervisor_loop`] 的四条出口（正常收尾 / 重连预算试尽 / 永久拒绝 / 瞬时重试）能在

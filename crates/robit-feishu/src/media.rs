@@ -204,23 +204,46 @@ impl FeishuPlatformAdapter {
         })
     }
 
+    /// 这条下载**实际生效**的字节上限（评审 I-4）。
+    ///
+    /// `[app.context] max_media_bytes` 的 `0` 在基座语义里是"不限"（CLAUDE.md 也这么写），
+    /// 但**入站媒体这条路不接受"不限"**：一个超大资源会把磁盘和这条会话车道一起打爆，
+    /// 而"超限拒收"在这里是唯一防线。所以 `0` 在这条路上取硬上限；显式配的值原样生效
+    /// （**不**被抬高，也**不**被压低——配了 1GB 就按 1GB，那是操作者的选择）。
+    ///
+    /// `shortcut:` 触发条件：`max_media_bytes = 0` 目前只在 feishu 这条路被解释成
+    /// "默认上限"，基座其他消费者（vision url 兜底编码）仍按"不限"处理。真要统一，
+    /// 升级做法是把 0 从配置语义里去掉（基座侧改默认值 + CHANGELOG 记行为变更），
+    /// 不是在这里再叠一层特判。
+    fn media_byte_cap(&self) -> u64 {
+        if self.max_media_bytes == 0 {
+            self.media_hard_bytes
+                .load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            self.max_media_bytes
+        }
+    }
+
     fn exceeds_limit(&self, total: u64) -> bool {
-        self.max_media_bytes > 0 && total > self.max_media_bytes
+        total > self.media_byte_cap()
     }
 
     fn over_limit_message(&self) -> String {
-        format!(
-            "feishu: 媒体超过单次下载上限 {} 字节，已拒收",
-            self.max_media_bytes
-        )
+        let cap = self.media_byte_cap();
+        if self.max_media_bytes == 0 {
+            format!(
+                "feishu: 媒体超过入站硬上限 {} 字节（max_media_bytes=0 在这条路上按硬上限处理，\
+                 不是不限），已拒收",
+                cap
+            )
+        } else {
+            format!("feishu: 媒体超过单次下载上限 {} 字节，已拒收", cap)
+        }
     }
 
     fn check_advertised_length(&self, response: &reqwest::Response) -> Result<()> {
-        if self.max_media_bytes == 0 {
-            return Ok(());
-        }
         match response.content_length() {
-            Some(len) if len > self.max_media_bytes => Err(internal(self.over_limit_message())),
+            Some(len) if len > self.media_byte_cap() => Err(internal(self.over_limit_message())),
             _ => Ok(()),
         }
     }
@@ -918,5 +941,302 @@ mod tests {
             "不可写族不得重取 token（重取同样无效，白打端点）"
         );
         assert!(err.to_string().contains("234004"), "{err}");
+    }
+
+    // ==================================================== 评审 I-4: 头部阻塞与硬上限
+
+    /// 把一条消息映射到指定会话并塞一个 file 附件（走真实映射层，不手搓 ChatMessage）。
+    ///
+    /// 注意 `file` 类型的**正文由映射层生成** `[文件: {file_name}]`（`inbound_map.rs:157`），
+    /// 事件里原本的 text 会被丢掉——所以下面几条用例都用**文件名**当身份标记，
+    /// 而不是自己造的文本。
+    fn file_event(chat_id: &str, key: &str) -> serde_json::Value {
+        let mut event = with_event_id(
+            crate::inbound_map::tests::message_event(serde_json::json!({"x": 1})),
+            key,
+        );
+        if chat_id != "ou_sender" {
+            event["event"]["message"]["chat_id"] = serde_json::json!(chat_id);
+            event["event"]["message"]["chat_type"] = serde_json::json!("group");
+        }
+        event["event"]["message"]["message_id"] = serde_json::json!(format!("om_{key}"));
+        event["event"]["message"]["message_type"] = serde_json::json!("file");
+        event["event"]["message"]["content"] =
+            serde_json::json!({"file_key": key, "file_name": format!("{key}.bin")});
+        event
+    }
+
+    /// `message_event` 写死 `event_id = "evt-fixed-1"`，而 dedup 认的就是它——多条事件
+    /// 的用例必须各给一个 id，否则第二条会被**正确地**当重投丢掉，测的就不是车道了。
+    fn with_event_id(mut event: serde_json::Value, id: &str) -> serde_json::Value {
+        event["header"]["event_id"] = serde_json::json!(format!("evt-{id}"));
+        event
+    }
+
+    fn file_attachment(key: &str) -> MediaAttachment {
+        MediaAttachment {
+            content_type: "application/octet-stream".into(),
+            url: key.into(),
+            filename: Some(format!("{key}.bin")),
+            size: None,
+            width: None,
+            height: None,
+            local_path: None,
+        }
+    }
+
+    /// **I-4 (1)**：一条慢下载不得把**别的会话**的纯文本事件拖住。
+    ///
+    /// 改前整个入站面是一条串行任务（`run_inbound_pump` 里 inline 下载），一个 20MB
+    /// 的文件能让所有聊天一起停摆。断言的比较对象是**从 `recv_event()` 先取到哪一条**，
+    /// 不是任何内部状态。
+    #[tokio::test(start_paused = false)]
+    async fn slow_download_does_not_stall_another_chats_text() {
+        let server = fake_feishu().await;
+        Mock::given(method("GET"))
+            .and(path("/open-apis/im/v1/messages/om_slow/resources/slow"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .set_delay(std::time::Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let work = TempDir::new("hol");
+        let adapter = FeishuPlatformAdapter::for_test_media(
+            feishu_config(&server.uri()),
+            work.path().to_path_buf(),
+            1 << 20,
+        );
+        let frames = adapter.take_pump_receiver().expect("泵通道可取一次");
+        tokio::spawn(Arc::clone(&adapter).run_inbound_pump(frames));
+
+        adapter
+            .bridge()
+            .on_event(ws_event(file_event("ocA", "slow")));
+        // 让第一条真的进车道并开始下载，否则"没挡住"只是排队顺序的运气。
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        adapter.bridge().on_event(ws_event(with_event_id(
+            crate::inbound_map::tests::message_event(serde_json::json!({"text": "别的会话"})),
+            "otherChat",
+        )));
+
+        let got = tokio::time::timeout(std::time::Duration::from_secs(3), adapter.recv_event())
+            .await
+            .expect("另一条会话的文本不该被慢下载挡住（改前要等到 30s 超时）")
+            .expect("recv_event 应成功");
+        match got {
+            PlatformEvent::Message(msg) => assert_eq!(msg.text, "别的会话"),
+            other => panic!("应是 Message, got {other:?}"),
+        }
+    }
+
+    /// **I-4 (2)**：同一条会话连着两个附件，先到的必须先交给 manager（回合顺序不变）。
+    ///
+    /// 断言的比较对象是两次 `recv_event()` 取到的**文件名**的先后次序。前一条故意慢、
+    /// 后一条快——并行化之后若没有 per-chat 串行，快的会插到前面。
+    #[tokio::test(start_paused = false)]
+    async fn same_chat_keeps_order_across_two_attachments() {
+        let server = fake_feishu().await;
+        for (key, delay) in [
+            ("first", std::time::Duration::from_millis(700)),
+            ("second", std::time::Duration::from_millis(0)),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/open-apis/im/v1/messages/om_{key}/resources/{key}"
+                )))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/octet-stream")
+                        .set_delay(delay)
+                        .set_body_bytes(vec![b'x'; 16]),
+                )
+                .mount(&server)
+                .await;
+        }
+        let work = TempDir::new("order");
+        let adapter = FeishuPlatformAdapter::for_test_media(
+            feishu_config(&server.uri()),
+            work.path().to_path_buf(),
+            1 << 20,
+        );
+        let frames = adapter.take_pump_receiver().expect("泵通道可取一次");
+        tokio::spawn(Arc::clone(&adapter).run_inbound_pump(frames));
+
+        for key in ["first", "second"] {
+            adapter
+                .bridge()
+                .on_event(ws_event(file_event("ocOrder", key)));
+            // 让第一条先真正入队，否则两条同 tick 入队没有"顺序"可验。
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+
+        let name = |ev: PlatformEvent| match ev {
+            PlatformEvent::Message(msg) => msg.text,
+            other => panic!("应是 Message, got {other:?}"),
+        };
+        let first = tokio::time::timeout(std::time::Duration::from_secs(15), adapter.recv_event())
+            .await
+            .expect("第一条必须到达")
+            .expect("recv_event 应成功");
+        let second = tokio::time::timeout(std::time::Duration::from_secs(15), adapter.recv_event())
+            .await
+            .expect("第二条必须到达")
+            .expect("recv_event 应成功");
+        assert!(
+            name(first).contains("first"),
+            "同会话的回合顺序不得被并行下载打乱"
+        );
+        assert!(name(second).contains("second"), "次序颠倒");
+    }
+
+    /// **I-4 (3)**：下载超时也必须把**消息转发出去**，只是没有附件——一条都不能吞。
+    ///
+    /// 断言的比较对象：取到的那条消息带文件名占位正文、`attachments` 空，
+    /// 且等待时间由硬超时决定而不是 mock 的 30s 延时。
+    #[tokio::test(start_paused = false)]
+    async fn timed_out_media_still_forwards_the_text() {
+        let server = fake_feishu().await;
+        Mock::given(method("GET"))
+            .and(path("/open-apis/im/v1/messages/om_hang/resources/hang"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .set_delay(std::time::Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let work = TempDir::new("timeout");
+        let adapter = FeishuPlatformAdapter::for_test_media(
+            feishu_config(&server.uri()),
+            work.path().to_path_buf(),
+            1 << 20,
+        );
+        // 把硬超时压到 300ms：这是本用例唯一依赖的量，断言不写死秒级等待。
+        adapter
+            .media_timeout_ms
+            .store(300, std::sync::atomic::Ordering::Relaxed);
+        let frames = adapter.take_pump_receiver().expect("泵通道可取一次");
+        tokio::spawn(Arc::clone(&adapter).run_inbound_pump(frames));
+
+        adapter
+            .bridge()
+            .on_event(ws_event(file_event("ocTimeout", "hang")));
+
+        let started = std::time::Instant::now();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(15), adapter.recv_event())
+            .await
+            .expect("超时必须自己收场，不能永远占住车道")
+            .expect("recv_event 应成功");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "等了 mock 的整 30s 延时而不是硬超时 ⇒ 超时没生效，实测 {:?}",
+            started.elapsed()
+        );
+        match got {
+            PlatformEvent::Message(msg) => {
+                assert!(
+                    msg.text.contains("hang.bin"),
+                    "超时也得把这条消息交给 Agent: {:?}",
+                    msg.text
+                );
+                assert!(msg.attachments.is_empty(), "超时的附件必须丢掉，不留半截");
+            }
+            other => panic!("应是 Message, got {other:?}"),
+        }
+    }
+
+    /// **I-4 (4)**：`max_media_bytes = 0`（文档口径"不限"）在这条路上不等于不限。
+    ///
+    /// 断言的比较对象是落盘结果：拒收 ⇒ 目录里一个文件都不留（不留半截）。
+    #[tokio::test(start_paused = false)]
+    async fn zero_max_media_bytes_still_caps_inbound_media() {
+        let server = fake_feishu().await;
+        Mock::given(method("GET"))
+            .and(path("/open-apis/im/v1/messages/om_zero/resources/zero"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .set_body_bytes(vec![b'z'; 4096]),
+            )
+            .mount(&server)
+            .await;
+        let work = TempDir::new("zerocap");
+        let adapter = FeishuPlatformAdapter::for_test_media(
+            feishu_config(&server.uri()),
+            work.path().to_path_buf(),
+            0, // CLAUDE.md 口径：0 = 不限
+        );
+        // 默认硬上限是 20MB，夹具不跑那么大：把硬上限压到 1KB。
+        // 这条用例钉的是"0 在这条路上不再等于不限"这件事本身。
+        adapter
+            .media_hard_bytes
+            .store(1024, std::sync::atomic::Ordering::Relaxed);
+
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            adapter.save_inbound_media("om_zero", &file_attachment("zero"), 0),
+        )
+        .await
+        .expect("不得挂死");
+        assert!(
+            got.is_err(),
+            "max_media_bytes=0 在这条路上不是不限：4KB 超过 1KB 硬上限必须拒收"
+        );
+        assert!(
+            got.is_err(),
+            "max_media_bytes=0 在这条路上不是不限：4KB 超过 1KB 硬上限必须拒收"
+        );
+        let left = std::fs::read_dir(work.path())
+            .map(|it| it.count())
+            .unwrap_or(0);
+        assert_eq!(left, 0, "拒收不得留下半截文件，实留 {left} 个");
+    }
+
+    /// **I-4 的泄漏半边**：车道必须在队列排空后自我摘除，否则每条聊过天的会话都留下
+    /// 一个常驻任务 + 一对通道（长期跑的群机器人会攒出成千上万个空转任务）。
+    ///
+    /// 断言的比较对象是 `media_lanes` 表的长度：处理完 → 0。
+    #[tokio::test(start_paused = false)]
+    async fn media_lanes_drain_back_to_zero_after_processing() {
+        let server = fake_feishu().await;
+        Mock::given(method("GET"))
+            .and(path("/open-apis/im/v1/messages/om_l1/resources/file_l1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .set_body_bytes(vec![b'q'; 32]),
+            )
+            .mount(&server)
+            .await;
+        let work = TempDir::new("drain");
+        let adapter = FeishuPlatformAdapter::for_test_media(
+            feishu_config(&server.uri()),
+            work.path().to_path_buf(),
+            1 << 20,
+        );
+        let frames = adapter.take_pump_receiver().expect("泵通道可取一次");
+        tokio::spawn(Arc::clone(&adapter).run_inbound_pump(frames));
+
+        adapter
+            .bridge()
+            .on_event(ws_event(file_event("ocDrain", "l1")));
+        let got = tokio::time::timeout(std::time::Duration::from_secs(15), adapter.recv_event())
+            .await
+            .expect("消息必须到达")
+            .expect("recv_event 应成功");
+        assert!(matches!(got, PlatformEvent::Message(_)));
+
+        // 车道是"处理完 → 下一轮取帧前发现队列空 → 摘除"，所以要再给它一次被唤醒的机会；
+        // 用轮询而不是睡固定时长，避免把用例做成 flake。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !adapter.media_lanes.lock().await.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "车道处理完之后没有自我摘除 ⇒ 每条会话留一个常驻任务"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 }
