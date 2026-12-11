@@ -17,6 +17,7 @@
 2. **路径重写**（vendoring 机械变换）：所有 `crate::` → `crate::weixin_agent::`；`lib.rs` → `mod.rs`（crate 级 lint 属性替换为 mod 级 allow 集，doc 头改写）。
 3. **依赖对齐**（manifest 层，见 robit-wechat/Cargo.toml）：reqwest 改用 workspace 的 `default-features=false + rustls`（上游 manifest 含 default-tls）+ 显式 `gzip`；base64 0.22 → workspace 0.23（所用 API 相同）。
 4. **typing 端点日志降级**（robit 侧日志策略，revendor 后需重新套用）：`api/client.rs` **纯新增** `post_raw_traced`/`post_json_traced`（tracing 宏调用点要求 const level，无法参数化，故以孪生函数替代；上游 `post_raw`/`post_json` 零修改），`sendtyping` 与 `getconfig` 两个调用点改走 traced 变体——请求/响应日志 DEBUG → TRACE，10s 刷新节奏不再刷 DEBUG 日志；其余端点行为不变，失败路径（`log_transport_failure` 与上层熔断 warn）不受影响。
+5. **出站单测的假服务器需先读请求**（`api/client.rs` 测试 `send_message_surfaces_server_ret_as_api_error`；robit 侧测试卫生修复，**只改测试、不改被测代码**，revendor 后需重新套用）：上游版本 `accept()` 后直接写响应并关闭（原注释 "No need to drain the request; reply and close."）：客户端还没把请求写完，服务端就已经应答并断开，二者形成竞态——hyper 侧报 `Canceled`/`UnexpectedMessage`，`send_message` 返回 `Error::Http`，响应体根本没进 `validate_send_message_response`，被测的 ret 映射因此从未执行（Windows 上稳定复现）。修法照抄本仓库既有 mock（`robit-agent/src/media.rs::spawn_http_server`）：读到 `\r\n\r\n` 再应答，随后 `shutdown()`；并把 `assert!(matches!(...))` 改为带实际值的 `assert!(..., "actual result: {got:?}")`。被测行为本身经证明无误：`send_message_rejects_non_zero_ret_with_errcode_and_msg` 等纯函数单测（同一映射）一直绿。
 
 ## 上游文档的一处不完整（**记录，非代码 delta**）
 
