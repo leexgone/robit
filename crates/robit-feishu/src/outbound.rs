@@ -131,6 +131,12 @@ const RATELIMIT_RESET_HEADER: &str = "x-ogw-ratelimit-reset";
 /// [`crate::outbound_budget::bounded_card_body`] 的文档。
 const JSON_CONTENT_TYPE: &str = "application/json";
 
+/// 图片上传的本地预检上限（字节）：**10MB**，C12"上传图片 ≤10MB"。
+/// 文件侧不设本文件常量——`PlatformCaps::feishu().max_upload_size`（30MB，C13 落地值）
+/// 就是唯一权威，预检直接读它，避免两处 30MB 漂移。图片单列是因为 caps 的
+/// `max_upload_size` 只有文件口径一个数（图片更严）。
+pub(crate) const IMAGE_UPLOAD_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
 /// 群聊 open_id 的字符集守卫。
 ///
 /// 长度上限 **64 是保守上界，不是官方口径**（评审第 6 条要我写清来源）：飞书文档里
@@ -738,6 +744,27 @@ impl FeishuPlatformAdapter {
         } else {
             (files_url(&self.config.domain), "file_key")
         };
+
+        // C12 本地预检：超限的媒体**一个请求都不发**——不拦的后果是"12MB 的图先完整
+        // 上传再被飞书拒"，白烧上行带宽与用户等待，结局仍是同一个错误。限额口径：
+        // 图片 = [`IMAGE_UPLOAD_MAX_BYTES`]（10MB）；文件 = `capabilities().max_upload_size`
+        // （30MB，C13——caps 那个字段的生产消费者就是这里，别再抄一份 30MB 字面量）。
+        // metadata 读不到（不存在/无权限）不在此处报错，让下面的 `fs::read` 走既有错误路径。
+        let limit = if is_image {
+            IMAGE_UPLOAD_MAX_BYTES
+        } else {
+            <Self as PlatformAdapter>::capabilities().max_upload_size
+        };
+        if let Ok(meta) = tokio::fs::metadata(file_path).await {
+            if meta.len() > limit {
+                return Err(internal(format!(
+                    "feishu: {}体积超过上传限额（{}B > {}B），未发送上传请求（C12）",
+                    if is_image { "图片" } else { "文件" },
+                    meta.len(),
+                    limit
+                )));
+            }
+        }
 
         // `Form::file` 在 reqwest 里挂在 `stream` feature 上，本 workspace 没开；
         // 所以自己读字节再用 `Part::bytes`（顺带让"重取 token 后重建 multipart"成为可能，
@@ -1808,6 +1835,81 @@ mod tests {
 
         // 秘密卫生：multipart 里不得出现 app_secret。
         assert!(!body.contains("secret_test"), "上传体不得带密钥: {body}");
+    }
+
+    /// **C12 本地预检（图片支）**：钉"超过 10MB 的图片根本不发上传请求"。
+    /// 比较对象是 `server.received_requests()`（连 token 拉取都没有），不是仅错误类型——
+    /// "先完整上传再被飞书拒"正是要修掉的后果，只断 `Err` 会让"发出去了才报错"的
+    /// 实现蒙混过关。夹具是稀疏文件（`set_len`），预检在 read 之前，不会真读 10MB。
+    #[tokio::test]
+    async fn oversized_image_upload_is_rejected_locally_without_http() {
+        let server = fake_feishu().await;
+        // 挂一个成功 mock：若预检缺失，上传会成功 → 错误断言先红（RED 的失败原因必须是
+        // "功能不存在"，不能是"mock 没挂导致 404"）。
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/images"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 0, "msg": "success", "data": {"image_key": "img_v2_too_big"}
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new("upload-cap-image");
+        let png = dir.path().join("huge.png");
+        let f = std::fs::File::create(&png).expect("建稀疏测试图");
+        f.set_len(crate::outbound::IMAGE_UPLOAD_MAX_BYTES + 1)
+            .expect("设为限额+1");
+
+        let adapter = outbound_adapter(&server);
+        let err = adapter
+            .upload_file("chat:oc_chat", png.to_str().unwrap(), "image")
+            .await
+            .expect_err("限额+1 的图片必须被本地预检拒绝");
+        assert!(
+            matches!(err, AgentError::InternalError(_)),
+            "本地尺寸预检走 InternalError 族（is_rate_limited/is_conversation_not_ready 都为 false），got {err:?}"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "预检必须发生在任何 HTTP 之前（含 token 拉取）"
+        );
+    }
+
+    /// **C12 本地预检（文件支）**：同一形状，限额取 `capabilities().max_upload_size`
+    /// （= `PlatformCaps::feishu()` 的 30MB，C13 行为变更的那个字段自此有了第一个
+    /// 生产消费者——限额值改动会自动流到这里，不在本处重复 30MB 字面量）。
+    #[tokio::test]
+    async fn oversized_file_upload_is_rejected_locally_without_http() {
+        let server = fake_feishu().await;
+        Mock::given(method("POST"))
+            .and(path("/open-apis/im/v1/files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 0, "msg": "success", "data": {"file_key": "file_v2_too_big"}
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new("upload-cap-file");
+        let doc = dir.path().join("huge.bin");
+        let cap = <FeishuPlatformAdapter as PlatformAdapter>::capabilities().max_upload_size;
+        assert_eq!(
+            cap,
+            30 * 1024 * 1024,
+            "文件限额应取 caps 的 30MB（C12/C13），got {cap}"
+        );
+        let f = std::fs::File::create(&doc).expect("建稀疏测试文件");
+        f.set_len(cap + 1).expect("设为限额+1");
+
+        let adapter = outbound_adapter(&server);
+        let err = adapter
+            .upload_file("chat:oc_chat", doc.to_str().unwrap(), "file")
+            .await
+            .expect_err("限额+1 的文件必须被本地预检拒绝");
+        assert!(matches!(err, AgentError::InternalError(_)), "got {err:?}");
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "预检必须发生在任何 HTTP 之前（含 token 拉取）"
+        );
     }
 
     #[tokio::test]
