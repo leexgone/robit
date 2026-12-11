@@ -72,14 +72,14 @@
     —— 构造在 `crates/robit-feishu/src/protocol.rs:64-71`（`message_resource_url`，`type` query **必填**，C12）；黄金断言 `protocol.rs:433-437`。调用侧 `crates/robit-feishu/src/media.rs:64-76`。
   - 落盘目标：`media.rs:154`（`self.media_dir.join(&name)`）→ `local_path` 填入 `media.rs:196-203`。
   - 基座因此**跳过通用下载**：`crates/robit-chatbot/src/manager.rs:504-533`（`att.local_path.is_some()` 则 `clone` 并跳过 `robit_agent::media::download_media_with_opts`）。**这条是本项的核心机制**：若飞书侧没填 `local_path`，基座会拿飞书 URL 去走通用下载并**失败**（要鉴权），日志会打出 `Failed to download media ...`（`manager.rs:525`）。
-  - 目录一致性：`crates/robit-feishu/src/platform.rs:513` 传 `working_dir.join("media")`；契约注释在 `platform.rs:494-496` 与 `platform.rs:117-118`，对端 `manager.rs:494`。
+  - 目录一致性：`platform.rs::connect` 传 `working_dir.join("media")`；契约注释在 `platform.rs::FeishuPlatformAdapter::new 的 media_dir 契约注释` 与 `platform.rs 的 media_dir 字段注释`，对端 `manager.rs:494`。
   - 保留策略扫描点：`manager.rs:1518`（`rotate_media`）、`manager.rs:1519-1521`（`retention_days == 0 && max_files == 0` 直接不做事）、`:1542`（按 mtime 年龄）、`:1553-1556`（按数量保留最新 N 个）；触发节奏 `manager.rs:1463-1464`（`CLEANUP_INTERVAL` = 300s，`manager.rs:40`）。
 - **若不符要改哪里**
   - 报 `234004` → 机器人不在该会话内（C11）；换单聊或先拉机器人进群。这不是代码问题。
   - 下载 4xx 权限类 → P3 缺 `im:resource`。
-  - 超 20MB 被拒 → `[app.context] max_media_bytes`（缺省 `DEFAULT_MAX_MEDIA_BYTES`，接线在 `main.rs:101-106`、透传 `platform.rs:506-514`），流式累加判定 `media.rs:208`。
-  - **`local_path` 填了但 `<WD>/media` 为空** → `media_dir` 与 manager 的目录不同名，改 `platform.rs:513`（**必须**保持与 `manager.rs:494` 同式）。
-  - 保留策略扫不到 → 同样先查 `platform.rs:513` 是否等于 `manager.rs:494`。
+  - 超 20MB 被拒 → `[app.context] max_media_bytes`（缺省 `DEFAULT_MAX_MEDIA_BYTES`，接线在 `main.rs 取 [app.context] max_media_bytes 那段`、透传 `platform.rs::connect 的透传段`），流式累加判定 `media.rs::attach_media`。
+  - **`local_path` 填了但 `<WD>/media` 为空** → `media_dir` 与 manager 的目录不同名，改 `platform.rs::connect`（**必须**保持与 `manager.rs:494` 同式）。
+  - 保留策略扫不到 → 同样先查 `platform.rs::connect` 是否等于 `manager.rs:494`。
 
 ---
 
@@ -180,15 +180,15 @@
   - 长断期间 `reconnect_count` 试尽时会看到 `Unreachable` 归类的日志，但**不**看到"不再重连"。
 - **观测点**
   - vendored 层试尽点：`feishu_ws/client.rs:214-219`（`reconnect_count >= 0 && failures >= reconnect_count` → `Error::Unreachable(failures)`）；**注意** `is_permanent()` 把 `Unreachable` 算作永久（`feishu_ws/error.rs:29`），是宿主侧改判的前提。
-  - 宿主改判臂：`crates/robit-feishu/src/platform.rs:392-399`（`Err(err @ WsError::Unreachable(_))` → `retry_with_backoff(...)`，臂上注释 `platform.rs:383-391` 写明"必须排在永久守卫之前"）；每轮重进 `client.run` 会重置服务端重连预算（`platform.rs:386-389`，对端 `client.rs:204-208`）。
-  - 永久臂（对照组，**长断不该走到这里**）：`platform.rs:400-412`，日志原文 `feishu: 长连接被拒绝且不再重连（检查 app_id/app_secret 与连接数上限）`。
-  - 状态抖动日志：`platform.rs:482-483`（`State::Disconnected(reason)` → `warn!("feishu: 长连接状态 → Disconnected: {reason}")`）。瞬时抖动**故意不**投 `PlatformEvent::Disconnected`（`platform.rs:454-456`），否则每次抖动都会拆会话。
+  - 宿主改判臂：`crates/robit-feishu/src/platform.rs::supervisor_loop 的 Unreachable 臂`（`Err(err @ WsError::Unreachable(_))` → `retry_with_backoff(...)`，臂上注释 `platform.rs::supervisor_loop 该臂上的注释` 写明"必须排在永久守卫之前"）；每轮重进 `client.run` 会重置服务端重连预算（`platform.rs::supervisor_loop 的预算重置注释`，对端 `client.rs:204-208`）。
+  - 永久臂（对照组，**长断不该走到这里**）：`platform.rs::supervisor_loop 的 is_permanent 永久臂`，日志原文 `feishu: 长连接被拒绝且不再重连（检查 app_id/app_secret 与连接数上限）`。
+  - 状态抖动日志：`platform.rs::observe_states 的 Disconnected 分支`（`State::Disconnected(reason)` → `warn!("feishu: 长连接状态 → Disconnected: {reason}")`）。瞬时抖动**故意不**投 `PlatformEvent::Disconnected`（`platform.rs::observe_states 的"不投事件"注释`），否则每次抖动都会拆会话。
   - 建连成功标记：`client.rs:227`（`connected to feishu`）、掉线 `client.rs:232`（`feishu connection ended`）。
   - 服务端下发参数（算 `ReconnectCount` 真实值的地方）：`client.rs:111-115` 字段、`client.rs:136-146` 覆盖、`client.rs:591-597` 的解析形状（`{"PingInterval":90,"ReconnectCount":3}`）。
 - **若不符要改哪里**
-  - 长断后进程已退出 / 再也收不到消息，但日志没有"不再重连" → 检查 `platform.rs:392` 那条臂是否被 `platform.rs:400` 的永久守卫抢先（顺序错 = 回归）。
-  - 短断能活长断不能 → 每轮没重置预算：核对 `run_once` 是否每轮新建 `Client::run`（`platform.rs:345-346`）。
-  - 长断网恢复后**会话全丢** → 有地方把瞬时 `Disconnected` 也投给了 manager（违反 `platform.rs:454-456`）。
+  - 长断后进程已退出 / 再也收不到消息，但日志没有"不再重连" → 检查 `platform.rs::supervisor_loop 的 Unreachable 臂` 那条臂是否被 `platform.rs::supervisor_loop 的 is_permanent 永久臂` 的永久守卫抢先（顺序错 = 回归）。
+  - 短断能活长断不能 → 每轮没重置预算：核对 `run_once` 是否每轮新建 `Client::run`（`platform.rs::supervisor_loop 的 run_once`）。
+  - 长断网恢复后**会话全丢** → 有地方把瞬时 `Disconnected` 也投给了 manager（违反 `platform.rs::observe_states 的"不投事件"注释`）。
 
 ---
 
@@ -230,7 +230,7 @@
     `main.rs:196-204`（终止请求由基座统一收口，同时认 0x03 字节）。
   - 优雅收尾标志：`INFO robit-feishu bot has stopped`（`main.rs:239`）——**只在非致命路径出现**
     （`main.rs:232-236` 先 `exit(203)`）。这是"优雅 vs 致命"最省事的判别行。
-  - supervisor 自己 cancel 的痕迹：`platform.rs:374`（`feishu: supervisor 收到关停信号`）、`platform.rs:380`（`feishu: 长连接已随关停退出`）。
+  - supervisor 自己 cancel 的痕迹：`platform.rs::supervisor_loop 的关停 debug`（`feishu: supervisor 收到关停信号`）、`platform.rs::supervisor_loop 的随关停 debug`（`feishu: 长连接已随关停退出`）。
 - **若不符要改哪里**
   - 一次 Ctrl+C 僵住不退 → `manager.run` 的 `drain_agents` 窗口（`main.rs:206` 上方注释所指）或 `shutdown` token 未传给 `connect`。
   - ConPTY 无反应 → 基座 `spawn_shutdown_watch`（`robit-chatbot`，禁改，交控制器）。
@@ -330,7 +330,7 @@
 - **观测点**
   - 图片常量：`outbound.rs:134-138`（`IMAGE_UPLOAD_MAX_BYTES: u64 = 10 * 1024 * 1024`，**在 `:138`**）。
   - 选择哪个上限：`outbound.rs:753-757`（图片用上面常量；文件读 `<Self as PlatformAdapter>::capabilities().max_upload_size`，**不另抄 30MB 字面量**）。
-  - 文件侧权威值定义在 caps：`crates/robit-chatbot/src/adapter.rs:203-222`（`PlatformCaps::feishu()` 的 `max_upload_size: 30 * 1024 * 1024`，**禁改**，交控制器）；本 crate 的断言镜像 `platform.rs:789`（`assert_eq!(caps.max_upload_size, 30 * 1024 * 1024, "C12：文件 30MB")`）。
+  - 文件侧权威值定义在 caps：`crates/robit-chatbot/src/adapter.rs:203-222`（`PlatformCaps::feishu()` 的 `max_upload_size: 30 * 1024 * 1024`，**禁改**，交控制器）；本 crate 的断言镜像 `platform.rs 的测试 platform_identity_is_feishu`（`assert_eq!(caps.max_upload_size, 30 * 1024 * 1024, "C12：文件 30MB")`）。
   - 预检错误文案（本地挡下时用户看到的话）：`outbound.rs:760-766`（"…体积超过上传限额（{}B > {}B），未发送上传请求（C12）"）。
   - GIF/像素维度（非 GIF ≤12000×12000、GIF ≤2000×2000、不支持 0 字节，C12）**当前本地不校验**——真机若报"图片格式/尺寸类"错误，先在这里加，而不是调字节数。
 - **若不符要改哪里**
@@ -352,14 +352,14 @@
   5. 再用**有权限但没开长连接**的应用凭据测一次（对照）。
 - **预期观感（当前实现就是这个形状，本项是**确认它可接受**）**
   - `connect()` **同步不报错**（vendored 层没有"只试一次"的接口，`Client::run` 内部自带重连循环）→ 进程继续走到 `INFO robit-feishu bot is running`。
-  - 随后**一次** `POST {domain}/callback/ws/endpoint` 往返（C3；请求体 `{"AppID","AppSecret"}` 首字母大写、无 `/open-apis` 前缀）被判永久拒绝 → 日志 `feishu: 长连接被拒绝且不再重连（检查 app_id/app_secret 与连接数上限）`（`platform.rs:400-403`）→ 投 `PlatformEvent::Disconnected` → **进程以退出码 1 结束**（`main.rs:159-169`）。
-  - **endpoint 只被打一次**（不重试）——这条已被单测钉住：`platform.rs:940`（`connect_reports_endpoint_rejection_as_disconnected_without_retrying`）+ `platform.rs:1020`/`:1045-1057`（永久错误只投一条 `Disconnected`）。所以真机上"一次往返"的观感与测试一致。
+  - 随后**一次** `POST {domain}/callback/ws/endpoint` 往返（C3；请求体 `{"AppID","AppSecret"}` 首字母大写、无 `/open-apis` 前缀）被判永久拒绝 → 日志 `feishu: 长连接被拒绝且不再重连（检查 app_id/app_secret 与连接数上限）`（`platform.rs::supervisor_loop 的 is_permanent 永久臂`）→ 投 `PlatformEvent::Disconnected` → **进程以退出码 203 结束**（`main.rs::exit_code::LINK_FATAL`，分诊段见 S7 的表）。
+  - **endpoint 只被打一次**（不重试）——这条已被单测钉住：`platform.rs 的测试 connect_reports_endpoint_rejection_as_disconnected_without_retrying`（`connect_reports_endpoint_rejection_as_disconnected_without_retrying`）+ `platform.rs 的测试 permanent_refusal_stops_retrying`/`permanent_refusal_marks_fatal_and_cancels_shutdown`（永久错误只投一条 `Disconnected`）。所以真机上"一次往返"的观感与测试一致。
   - 用户/运维观感：像"起来了但立刻死了"。
 - **观测点**
-  - 永久分类臂：`platform.rs:400-412`；`Error::is_permanent()` 取值集 `feishu_ws/error.rs:26-31`（`Rejected` / `Unreachable` / `Tls`）。
+  - 永久分类臂：`platform.rs::supervisor_loop 的 is_permanent 永久臂`；`Error::is_permanent()` 取值集 `feishu_ws/error.rs:26-31`（`Rejected` / `Unreachable` / `Tls`）。
   - endpoint 往返：`feishu_ws/client.rs:255-256`（`connect()` 首步 `self.endpoint(settings)`）。
   - vendored 层的拒绝日志（对照）：`client.rs:237-240`（`feishu refused the connection`，`warn!`）。
-  - 致命标志 → 退出码链：`platform.rs:583`（`supervisor_fatal`）→ `main.rs:215` → `main.rs:232-236`（`exit(203)`）。
+  - 致命标志 → 退出码链：`platform.rs::supervisor_fatal`（`supervisor_fatal`）→ `main.rs:215` → `main.rs:232-236`（`exit(203)`）。
 - **若不符要改哪里**
   - 若出现"反复重试 endpoint" → 违反 `Error::Rejected` 应判永久；先确认 `is_permanent()` 的 `Rejected` 臂是否真覆盖到本例。
   - 若观感不可接受（需要"凭据错立刻失败、零噪音启动"）→ 需要给 vendored 层加**新 delta**（暴露一次性 `fetch_endpoint()` 供宿主预检），或在本 crate 侧 `connect()` 之前先用 `token.rs` 打一次 `auth/v3/tenant_access_token/internal` 做凭据自检（后者不碰 vendored，优先）。选定后回填设计 §6.2/§8 并进 CHANGELOG。
@@ -406,11 +406,11 @@
 - **观测点**
   - flag 接线：`main.rs:57-59`（声明）、`main.rs:97-103`（落到 `config.app.global_storage = Some(true)`）。
   - 目录锁：`main.rs:75`（`DirectoryLock::acquire(&working_dir, "robit-feishu")`）与其上的注释 `main.rs:72-74`（只锁同 workdir）。
-  - 单实例 WARN 出处：`platform.rs:498`（"启动时 `warn!` 一次 C1 单实例告警"）与文案体 `platform.rs:531`（"只有其一收到事件（长连接为集群模式，不广播）… DirectoryLock 只锁同一工作目录"）；同处还有 `DirectoryLock::acquire` 字面量的引用 `platform.rs:1404`。
+  - 单实例 WARN 出处：`platform.rs::connect 的 C1 注释`（"启动时 `warn!` 一次 C1 单实例告警"）与文案体 `platform.rs::connect 的单实例 WARN 文案`（"只有其一收到事件（长连接为集群模式，不广播）… DirectoryLock 只锁同一工作目录"）；同处还有 `DirectoryLock::acquire` 字面量的引用 `platform.rs 的测试 main_wires_the_bootstrap_chain_in_order`。
   - 库路径实际消费者在 `robit-agent::memory` / `storage`（本清单只需看结果路径，不必读其码）。
 - **若不符要改哪里**
   - 步骤 2 库仍在 A → flag 落空：查 `main.rs:99-103`（`get_or_insert_with(Default::default)` 是否真被 `ChatbotManager` 读到）与 `[app] global_storage` 在配置里的优先级。
-  - 步骤 4 没 WARN → `platform.rs:498-531` 的 warn 调用被条件挡住或位置在 `connect()` 之后（必须启动就提示）。
+  - 步骤 4 没 WARN → `platform.rs::connect 的 C1 告警段` 的 warn 调用被条件挡住或位置在 `connect()` 之后（必须启动就提示）。
   - 步骤 6 两个实例会话互相劫持 → `instance_id` 未生效（`[app.bot] instance_id` 命名空间，CLAUDE.md）；跨目录双实例本就不被支持（C1），WARN 是唯一防线，别试图"修好"它。
 
 ---
@@ -457,10 +457,10 @@
 - **观测点**
   - 入站事件到达标记：`feishu_ws/client.rs:476`（`debug! ... "feishu event"`，带 `%trace_id`）；ACK 处理紧随其后（`client.rs:473-479`）。
   - 连接建立标记（数连接数）：`client.rs:227`（`connected to feishu`，带 `device_id`）——**记下两边的 `device_id`**，这是"哪条连接在收"的唯一句柄。
-  - 单实例告警文案（应出现两次，两边各一）：`platform.rs:531`。
+  - 单实例告警文案（应出现两次，两边各一）：`platform.rs::connect 的单实例 WARN 文案`。
   - 去重面（同 `event_id` 重推不产生重复回合，G5）：`crates/robit-feishu/src/dedup.rs:21`（`DEDUP_WINDOW = 7h`）、`:24`（`DEDUP_CAP = 4096`）；真机若看到同 `event_id` 两个回合即为 bug。
 - **若不符要改哪里**
-  - 观察到"一条事件被两个实例都收到" → **推翻 C1 的集群不广播口径**，必须回填设计 §3-C1 与 CLAUDE.md 的单实例告警文案（`platform.rs:531`），并重新评估 §6.8 触点里所有基于 C1 的裁定。
+  - 观察到"一条事件被两个实例都收到" → **推翻 C1 的集群不广播口径**，必须回填设计 §3-C1 与 CLAUDE.md 的单实例告警文案（`platform.rs::connect 的单实例 WARN 文案`），并重新评估 §6.8 触点里所有基于 C1 的裁定。
   - 观察到"第二个实例永远收不到任何事件" → 与 C1 一致（集群选路），无需改码；但要在 README 单实例警告里加一句"多实例不会负载均衡，只会随机丢消息"（`README.md:163`、`README.cn.md:145`）。
   - 同 `event_id` 出两个回合 → `dedup.rs` 窗口/容量或键取值（1.0 事件用 `uuid` 而非 `event_id`，C2）；`inbound_map.rs` 的键提取。
 
