@@ -339,6 +339,8 @@ pub struct ChannelsConfig {
     pub qq_bot: Option<QqBotConfig>,
     /// WeChat iLink Bot channel.
     pub wechat_bot: Option<WechatBotConfig>,
+    /// Feishu/Lark Bot channel.
+    pub feishu_bot: Option<FeishuBotConfig>,
 }
 
 /// QQ Official Bot credentials (from `[channels.qq_bot]`).
@@ -384,6 +386,45 @@ pub struct WechatBotConfig {
     /// which keep the limiter enabled.
     #[serde(default)]
     pub rate_limit: RateLimitSection,
+}
+
+/// Feishu/Lark Bot channel settings (from `[channels.feishu_bot]`).
+///
+/// Credentials are the **enterprise self-built app's** `app_id` / `app_secret`
+/// (both support `${ENV_VAR}` substitution, resolved by [`load_config`]). Long
+/// connections are only offered to self-built apps, and one `app_id` pushes
+/// events to a single client, so two `robit-feishu` instances must not share a
+/// credential (design §3 C1).
+///
+/// Only the configuration surface lives here; turning these values into a
+/// runtime send budget is the platform crate's job
+/// (`robit_feishu::FeishuConfig::from_config`), because Feishu paces differently
+/// than WeChat — see `crates/robit-feishu/src/config.rs`.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct FeishuBotConfig {
+    /// App ID of the self-built application (required, e.g. `cli_a1b2c3d4`).
+    pub app_id: String,
+    /// App Secret (required; supports `${ENV_VAR}` substitution).
+    pub app_secret: String,
+    /// Open-platform base URL (optional). Absent/blank falls back to the vendored
+    /// layer's `FEISHU_DOMAIN` constant (international Lark: its `LARK_DOMAIN`);
+    /// `robit_feishu::FeishuConfig` resolves it and trims any trailing `/`.
+    /// 这里不写 URL 字面量，避免与 vendored 层形成第三处真值源。
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// Outbound send budget (`[channels.feishu_bot.rate_limit]`). Absent means
+    /// **Feishu's own** defaults (250ms spacing, 20 sends / 30s window, 15s
+    /// cooldown, 5s max wait) — not the WeChat-shaped
+    /// `ThrottleConfig::default()`; the values are filled in and merged
+    /// per-field inside `robit-feishu`, matching Feishu's documented
+    /// 5 QPS per user/group limit (design §3 C8).
+    #[serde(default)]
+    pub rate_limit: RateLimitSection,
+    /// Minimum spacing between two edits of the **same** card, milliseconds
+    /// (default 250, aligning with the "单卡片更新 5 QPS" limit; 0 = no pacing).
+    /// Independent from `rate_limit.min_interval_ms`, which paces sends per chat.
+    #[serde(default)]
+    pub edit_min_interval_ms: Option<u64>,
 }
 
 /// Outbound rate-limit settings (`[channels.<x>_bot.rate_limit]`).
@@ -539,18 +580,35 @@ pub fn load_config(workdir: Option<&std::path::Path>) -> Result<RobitConfig, Llm
 
     // Also resolve env vars in channel configs
     if let Some(ref mut channels) = config.channels {
-        if let Some(ref mut qq_bot) = channels.qq_bot {
-            qq_bot.app_id = resolve_env_var(&qq_bot.app_id);
-            qq_bot.app_secret = resolve_env_var(&qq_bot.app_secret);
-        }
-        if let Some(ref mut wechat_bot) = channels.wechat_bot {
-            if let Some(token) = wechat_bot.bot_token.as_mut() {
-                *token = resolve_env_var(token);
-            }
-        }
+        resolve_channel_env_vars(channels);
     }
 
     Ok(config)
+}
+
+/// `[channels.*]` 里的 `${ENV_VAR}` 替换。从 `load_config` 里抽出来是为了可测——
+/// 之前 `feishu_bot.domain` 就是在这里漏接的（评审 M-5），而漏接的失败点远在 TLS 层。
+fn resolve_channel_env_vars(channels: &mut ChannelsConfig) {
+    if let Some(ref mut qq_bot) = channels.qq_bot {
+        qq_bot.app_id = resolve_env_var(&qq_bot.app_id);
+        qq_bot.app_secret = resolve_env_var(&qq_bot.app_secret);
+    }
+    if let Some(ref mut wechat_bot) = channels.wechat_bot {
+        if let Some(token) = wechat_bot.bot_token.as_mut() {
+            *token = resolve_env_var(token);
+        }
+    }
+    if let Some(ref mut feishu_bot) = channels.feishu_bot {
+        feishu_bot.app_id = resolve_env_var(&feishu_bot.app_id);
+        feishu_bot.app_secret = resolve_env_var(&feishu_bot.app_secret);
+        // `domain` 以前漏接：配了 `domain = "${FEISHU_DOMAIN}"` 会被**原样**当成主机名，
+        // 失败点于是跑到 TLS/URL 解析里，报的是 `invalid peer certificate` 一类完全
+        // 看不出"是没解析的占位符"的错。平台层另外会把残留占位符直接报错
+        // （`robit-feishu::config::from_config`）。
+        if let Some(domain) = feishu_bot.domain.as_mut() {
+            *domain = resolve_env_var(domain);
+        }
+    }
 }
 
 /// Load .env files in order: workdir first (higher priority), then global (lower priority).
@@ -1418,6 +1476,151 @@ mod tests {
         let config: RobitConfig = toml::from_str(toml_str).unwrap();
         assert!(config.channels.is_none());
         assert!(config.app.is_none() || config.app.as_ref().unwrap().bot.is_none());
+    }
+
+    /// `[channels.feishu_bot]` 的 serde 面：必填凭据 + 可选 domain / edit 间隔 +
+    /// `rate_limit` 子表逐项解析；缺段的老配置照常解析；只写半套凭据则报错。
+    /// （运行期缺省值与 `${ENV_VAR}` 的接线分别由 `robit-feishu` 的
+    /// `defaults_do_not_inherit_wechat_window` 与 `env_var_substitution_works_for_app_secret` 钉住。）
+    #[test]
+    fn test_parse_feishu_bot_config_section() {
+        // domain 用哨兵值而非真实平台 URL：robit-ai 不能反向引用 vendored 层的
+        // LARK_DOMAIN 常量（依赖方向是 robit-feishu → robit-ai），本用例只需证明
+        // 这个字符串被原样解析下来；真值源留在 robit-feishu 的测试里。
+        let toml_str = r#"
+            [providers]
+
+            [channels.feishu_bot]
+            app_id = "cli_a1b2c3"
+            app_secret = "${FEISHU_APP_SECRET}"
+            domain = "https://domain-sentinel.invalid"
+            edit_min_interval_ms = 300
+
+            [channels.feishu_bot.rate_limit]
+            enabled = false
+            min_interval_ms = 250
+            window_sends = 20
+            window_secs = 30
+            cooldown_secs = 15
+            max_wait_ms = 5000
+        "#;
+        let config: RobitConfig = toml::from_str(toml_str).unwrap();
+        let feishu = config
+            .channels
+            .as_ref()
+            .and_then(|c| c.feishu_bot.as_ref())
+            .expect("feishu_bot config missing");
+        assert_eq!(feishu.app_id, "cli_a1b2c3");
+        assert_eq!(feishu.app_secret, "${FEISHU_APP_SECRET}");
+        assert_eq!(
+            feishu.domain.as_deref(),
+            Some("https://domain-sentinel.invalid")
+        );
+        assert_eq!(feishu.edit_min_interval_ms, Some(300));
+        let rl = &feishu.rate_limit;
+        assert_eq!(rl.enabled, Some(false));
+        assert_eq!(rl.min_interval_ms, Some(250));
+        assert_eq!(rl.window_sends, Some(20));
+        assert_eq!(rl.window_secs, Some(30));
+        assert_eq!(rl.cooldown_secs, Some(15));
+        assert_eq!(rl.max_wait_ms, Some(5000));
+
+        // 只写凭据：其余可选项全 None / 全默认段。
+        let minimal: RobitConfig = toml::from_str(
+            r#"
+            [providers]
+
+            [channels.feishu_bot]
+            app_id = "cli_only_creds"
+            app_secret = "s"
+            "#,
+        )
+        .unwrap();
+        let feishu = minimal
+            .channels
+            .as_ref()
+            .unwrap()
+            .feishu_bot
+            .as_ref()
+            .unwrap();
+        assert!(feishu.domain.is_none());
+        assert!(feishu.edit_min_interval_ms.is_none());
+        // 缺省段 = 每个字段都 None（由平台 crate 填飞书默认，见 robit-feishu/config.rs）。
+        assert!(feishu.rate_limit.enabled.is_none());
+        assert!(feishu.rate_limit.min_interval_ms.is_none());
+        assert!(feishu.rate_limit.window_sends.is_none());
+
+        // 缺 app_secret 是解析期错误（必填字段），不能被静默吞成空串。
+        let missing = toml::from_str::<RobitConfig>(
+            "[providers]\n\n[channels.feishu_bot]\napp_id = \"cli_x\"\n",
+        );
+        let err = missing.unwrap_err();
+        assert!(
+            err.to_string().contains("app_secret"),
+            "报错应点名字段: {err}"
+        );
+    }
+
+    /// **M-5**：`${ENV_VAR}` 必须对 `feishu_bot.domain` 也生效。
+    ///
+    /// 改前只有 `app_id` / `app_secret` 接了替换，`domain` 漏接：配
+    /// `domain = "${FEISHU_DOMAIN}"` 会被原样当成主机名，失败点跑到 TLS/URL 解析里
+    /// （`invalid peer certificate` 一类），完全看不出根因是配置没填。
+    ///
+    /// 断言的比较对象是 `resolve_channel_env_vars` 之后的 `domain` 字段值本身。
+    #[test]
+    fn test_feishu_bot_domain_resolves_env_var() {
+        std::env::set_var("ROBIT_FEISHU_DOMAIN_TEST", "https://open.larksuite.com");
+        let mut config: RobitConfig = toml::from_str(
+            r#"
+            [providers]
+
+            [channels.feishu_bot]
+            app_id = "cli_x"
+            app_secret = "s"
+            domain = "${ROBIT_FEISHU_DOMAIN_TEST}"
+            "#,
+        )
+        .unwrap();
+        let mut channels = config.channels.take().expect("channels 段应在");
+        resolve_channel_env_vars(&mut channels);
+        let feishu = channels
+            .feishu_bot
+            .as_ref()
+            .expect("feishu_bot config missing");
+        assert_eq!(
+            feishu.domain.as_deref(),
+            Some("https://open.larksuite.com"),
+            "domain 必须与 app_id/app_secret 同一口径做环境变量替换"
+        );
+        std::env::remove_var("ROBIT_FEISHU_DOMAIN_TEST");
+    }
+
+    /// 环境变量没设时替换函数原样返回占位符——拦住它的是平台层
+    /// （`robit-feishu::config` 的 `from_config_rejects_unresolved_domain_placeholder`），
+    /// 这里钉的是"两半各管一半"的分工没走偏。
+    #[test]
+    fn test_feishu_bot_domain_keeps_placeholder_when_env_missing() {
+        std::env::remove_var("ROBIT_FEISHU_DOMAIN_ABSENT");
+        let mut config: RobitConfig = toml::from_str(
+            r#"
+            [providers]
+
+            [channels.feishu_bot]
+            app_id = "cli_x"
+            app_secret = "s"
+            domain = "${ROBIT_FEISHU_DOMAIN_ABSENT}"
+            "#,
+        )
+        .unwrap();
+        let mut channels = config.channels.take().expect("channels 段应在");
+        resolve_channel_env_vars(&mut channels);
+        let feishu = channels.feishu_bot.as_ref().unwrap();
+        assert_eq!(
+            feishu.domain.as_deref(),
+            Some("${ROBIT_FEISHU_DOMAIN_ABSENT}"),
+            "未命中的占位符由平台层报错拦住，不在这里悄悄改成空串"
+        );
     }
 
     // ------------------------------------------------------------------

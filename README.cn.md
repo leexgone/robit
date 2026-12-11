@@ -12,6 +12,7 @@ robit（robo it）是一个基于 LLM 的 AI 自动化代理框架。它提供�
 - **桌面 GUI**：`robit-gui` 基于 Tauri v2 + React，提供桌面应用体验。
 - **多会话 Bot 框架**：`robit-chatbot` 提供平台无关的 Bot 基础设施，支持每个对话独立的 Agent 会话。
 - **QQ Bot 前端**：`robit-qq` 实现 QQ 官方 Bot 接入（WebSocket 网关 + HTTP 发消息），支持群聊和私聊。
+- **飞书/Lark Bot 前端**：`robit-feishu` 实现飞书开放平台接入（WebSocket 长连接收事件，无需公网回调地址；卡片回复渲染完整 Markdown，并通过 `PATCH` 原地编辑实现"一条消息在增长"；媒体上传/下载）。**每个 app_id 只能跑一个实例**（飞书长连接为集群模式，不广播事件）。
 - **Web 前端桥**：`robit-web` 提供 `AgentEvent` 的官方 JSON 序列化 schema、broadcast 扇出 + 工具确认槽位的通用 `Frontend` 实现，以及供 Web 宿主（axum/actix 等）接入的消息注入约定。
 - **工具系统**：内置 `read`、`bash`、`write`、`edit`、`grep`、`find`、`ls` 等工具，可通过配置启用/禁用。
 - **技能系统**：支持将预定义提示词模板作为 Markdown/YAML 技能加载，并通过斜杠命令触发。
@@ -27,6 +28,7 @@ crates/
   robit-gui      # 桌面 GUI 前端（Tauri v2 + React）
   robit-chatbot  # 多会话 Bot 基础设施（PlatformAdapter trait、ChatbotManager）
   robit-qq       # QQ 官方 Bot 前端（WebSocket + HTTP API），二进制命令 robit-qq
+  robit-feishu   # 飞书/Lark Bot 前端（长连接收事件 + 卡片 PATCH 编辑），二进制命令 robit-feishu
   robit-web      # Web 前端桥（AgentEvent JSON schema、SSE/WS 可用的 Frontend、确认槽位）
 docs/            # 架构、协议、路线图和实现计划
 ```
@@ -110,6 +112,61 @@ cargo run -p robit-qq -- --global-storage
 
 `robit-qq` 会为每个 QQ 群聊或私聊创建独立的 Agent 会话，并通过内联消息进行工具确认（回复"确认"/"同意"/"y"/"yes"或"取消"/"拒绝"/"n"/"no"）。
 
+### 运行飞书 Bot
+
+先在[飞书开放平台](https://open.feishu.cn)完成应用准备（仅支持**企业自建应用**）：
+
+1. 创建企业自建应用，记下 `App ID` / `App Secret`。
+2. 在「应用能力」里**添加「机器人」能力**并保存。**这一步漏掉的话 `im.message.receive_v1` 根本不会被推送**——事件订阅配得再对也没用，而且控制台不报错，表现就是"机器人收到了消息却完全不回"。
+3. 在「事件与回调 / Events & Callbacks」的订阅方式中选择**使用长连接接收事件**（无需公网回调地址，内网部署可用），并订阅 IM 消息事件（如 `im.message.receive_v1`）。（控制台不同版本该页也叫「事件订阅」，以实际页名为准——真机核对。）
+4. 为应用开通 **`im:message`**（接收/发送消息）与 **`im:resource`**（读取消息中的图片/文件资源）权限，然后发布版本使配置生效。
+
+凭据写入 `.robit/config.toml`；`app_secret` 支持 `${ENV_VAR}` 替换，密钥建议放在 `.robit/.env`：
+
+```toml
+# .robit/config.toml
+[channels.feishu_bot]
+app_id = "cli_xxxxxxxxx"
+app_secret = "${FEISHU_APP_SECRET}"   # 从环境变量解析
+```
+
+```bash
+# .robit/.env
+FEISHU_APP_SECRET=your-app-secret
+```
+
+然后启动：
+
+```bash
+cargo run -p robit-feishu -- --workdir /path/to/project
+```
+
+`robit-feishu` 会通过长连接收取事件，为每个飞书单聊/群聊创建独立的 Agent 会话。回复是飞书交互卡片：完整渲染 Markdown（含表格、代码块），多工具回合中**同一条卡片原地增长**（卡片 `PATCH` 编辑），不再刷屏多条消息；工具确认与 QQ 相同（内联关键字）。群聊回复带 @提问人 前缀。媒体：入站图片/文件自动下载到 `media/` 交给 Agent；出站上传前**本地预检**——图片 ≤10MB、文件 ≤30MB，超限直接报错、不发上传请求。
+
+**回答超过一张卡片的容量（约 7400 字）时不会截断**：多余的尾巴会自动改发成后续卡片，每张首行标注「（接上条）」，最多 3 张；同一回合反复刷新会原地更新这批续卡，不会每次刷屏。也就是说一条长答案可能是 1～3 条消息，但**内容总是完整的**。
+
+> **单实例告警**：飞书长连接推送是**集群模式、不广播**——同一 `app_id` 若并行跑多个实例，事件只会被其中一台收到（设计约束 C1）。进程内的目录锁只挡同 workdir 重复启动，挡不住跨目录/跨机器共用凭据；`robit-feishu` 启动时会 WARN 提醒。请勿用同一套凭据起第二个实例（如生产 + 调试）。
+
+**入站媒体默认落盘且永不清理。** 收到的每一张图片/文件都会被下到 `<workdir>/.robit/media/`，而 `[app.bot.media]` 出厂是关闭状态（`retention_days = 0`、`max_files = 0` = 永久保留），所以一个活跃的群会把这个目录无限撑大。长期部署请配一条清理策略：
+
+```toml
+[app.bot.media]
+retention_days = 14   # 按 mtime 删除超过 N 天的媒体（0 = 不清理）
+max_files = 2000      # 只保留最新 N 个文件（0 = 不限）
+```
+
+**退出码**。每种终局各有自己的码，运维不必 grep 日志就能分诊：
+
+| 码 | 含义 | 重启有用吗 |
+| --- | --- | --- |
+| `0` | 正常停止（Ctrl+C / SIGTERM） | 不适用 |
+| `1` | 第二次 Ctrl+C 强退 | 无用——有人主动要的 |
+| `111` | 工作目录被另一个实例锁住 | 无用——另一个实例还在跑 |
+| `112` | 缺配置 / 配置非法 / 首次连接失败 | 无用——要改 config.toml |
+| `203` | 长连接被永久拒绝，supervisor 已放弃重连 | **可能有用**——换凭据或平台恢复之后 |
+
+正因为做了分流，**不要**无脑上 `Restart=on-failure`：它连 `111`/`112` 一起拉起，配置没填对时就是一场纯重启风暴。推荐 `Restart=always` 配合理的 `RestartSec`；若坚持 `on-failure`，请在 `ExecStopPost` 里按码分诊。（`1` 刻意留给强退，所以人为停止永远不会被误判成崩溃。）
+
 ## 配置
 
 robit 使用统一配置文件 `config.toml`。加载顺序为：
@@ -175,6 +232,19 @@ max_tool_calls_per_turn = 30
 [channels.qq_bot]
 app_id = "your-app-id"
 app_secret = "${QQ_BOT_SECRET}"
+
+# 飞书 Bot 配置（使用 robit-feishu 时需要；见上文「运行飞书 Bot」的应用准备）
+# app_secret 支持 ${ENV_VAR} 替换；同一 app_id 只能跑一个实例（长连接不广播）
+[channels.feishu_bot]
+app_id = "cli_xxxxxxxxx"
+app_secret = "${FEISHU_APP_SECRET}"
+# edit_min_interval_ms = 250                    # 顶层键：per-message 编辑节拍（对齐单卡 5 QPS）
+# [channels.feishu_bot.rate_limit]              # 出站限流（缺省即启用，全部可选；键名写错会被静默忽略）
+# min_interval_ms = 250                         # per-chat 相邻两条最小间隔
+# window_sends = 20                             # per-chat 滑动窗口条数
+# window_secs = 30                              # per-chat 滑动窗口秒数
+# cooldown_secs = 15                            # 真机报频控后的本地冷却建议值
+# max_wait_ms = 5000                            # 必达出站最长排队时间
 
 # Bot 平台共享配置（可选）
 [app.bot]

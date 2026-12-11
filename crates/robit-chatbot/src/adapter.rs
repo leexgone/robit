@@ -37,6 +37,20 @@ pub enum HintPolicy {
 #[non_exhaustive]
 pub struct PlatformCaps {
     pub supports_edit: bool,
+    /// `edit` 是否**原地替换整条消息**（飞书卡片 PATCH = 是，C7）。
+    ///
+    /// 为什么不能只看 [`Self::supports_edit`]：robit-qq 也报 `supports_edit = true`，
+    /// 但它的 `edit_message` 忽略 `msg_id` 退化成"再发一条"
+    /// （`crates/robit-qq/src/platform.rs:397-403`）。那种平台上每帧只带"自上次 flush
+    /// 起的新增片段"才是对的；带回合全文会让后一条把前一条重复印一遍。
+    /// `ChatbotFrontend::flush_buffer` 用这个位决定编辑载荷取 `turn_text`（全量）还是
+    /// 本次 flush 的增量（设计 §6.6）。默认 `false` = 与改动前逐字节一致。
+    ///
+    /// **置位前先看 [`PlatformAdapter::edit_message`] 的默认实现**：它是"发一条新消息并
+    /// 吞掉错误"（本文件末尾的 `let _ = self.send_message(...)`，恒返回 `Ok`）。第三方
+    /// 适配器只把这个位置 true 而**没有覆写** `edit_message`，结果是每帧多出一条新卡片、
+    /// 基座始终以为编辑成功、`edit_broken` 永不触发 —— 想声明整卡替换，必须自己实现编辑。
+    pub edits_in_place: bool,
     pub returns_msg_id: bool,
     /// Whether the platform natively renders Markdown. **Descriptive only**:
     /// the outbound projection (`outbound::prepare_outbound`) runs on every
@@ -65,6 +79,7 @@ impl Default for PlatformCaps {
     fn default() -> Self {
         Self {
             supports_edit: false,
+            edits_in_place: false,
             returns_msg_id: false,
             supports_markdown: false,
             markdown_features: MarkdownFeatures::default(),
@@ -109,12 +124,12 @@ impl MarkdownFeatures {
     /// QQ Bot only supports very limited Markdown - use plain text fallback for most features.
     pub fn qq() -> Self {
         Self {
-            headings: false,      // Not supported
-            bold: false,          // Not supported
-            italic: false,        // Not supported
-            code_blocks: true,    // Supported
-            inline_code: false,   // Not supported
-            links: false,         // Not supported
+            headings: false,    // Not supported
+            bold: false,        // Not supported
+            italic: false,      // Not supported
+            code_blocks: true,  // Supported
+            inline_code: false, // Not supported
+            links: false,       // Not supported
             unordered_lists: false,
             ordered_lists: false,
             blockquotes: false,
@@ -161,6 +176,8 @@ impl PlatformCaps {
     pub fn qq() -> Self {
         Self {
             supports_edit: true,
+            // `edits_in_place` 故意为 false（走 Default）：QQ 的 `edit_message` 忽略
+            // msg_id、退化成再发一条，所以基座对它仍按"每帧增量"送，观感不变（§6.6）。
             returns_msg_id: true,
             supports_markdown: true, // limited native rendering; projection still runs
             markdown_features: MarkdownFeatures::qq(),
@@ -178,19 +195,35 @@ impl PlatformCaps {
         }
     }
 
-    /// Feishu capabilities (reserved for future use).
+    /// Feishu capabilities — 设计 §6.5（C13：**改取值是行为变更，要进 CHANGELOG**）。
+    ///
+    /// `PlatformCaps::feishu()` 描述的是**卡片这一种形态**（本期没有 text 形态）：
+    /// `capabilities()` 是 associated fn，`ChatbotManager::new` 只在构造时取一次快照
+    /// （C13），所以这些值运行期改不了，也不是"按会话协商"的结果。
     pub fn feishu() -> Self {
         Self {
             supports_edit: true,
+            // PATCH `/im/v1/messages/{id}` 是**整卡替换**：请求体就是卡片的新内容，
+            // 没写的部分从屏幕上消失（C7）。基座因此必须每帧带回合全文，见
+            // `frontend.rs` 的 `ChatbotFrontend::turn_text` 与设计 §6.6。
+            edits_in_place: true,
             returns_msg_id: true,
             supports_markdown: true,
             markdown_features: MarkdownFeatures::feishu(),
-            max_message_length: 30000,
+            // §6.5 / C6 + C10：卡片上限 30KB 是**渲染后消息体的字节数**，正文要穿两层
+            // JSON 字符串（卡片 JSON → 请求体 `content`），`"` `\` 换行都会转义膨胀。
+            // 7400 = 30000 扣掉 envelope 净增与转义最坏放大后的保守字符预算（§6.3 算术），
+            // 不是"平台限额直译"。长度闸门按 `chars().count()` 计（C10），字节口径由
+            // `robit-feishu` 的 `outbound_budget` 二次复核。
+            max_message_length: 7400,
             supports_images: true,
             supports_files: true,
-            max_upload_size: 50 * 1024 * 1024, // 50MB
-            progress_hints: HintPolicy::Always,
-            // No typing API; streaming cards are the future native path.
+            // C12：文件上传 ≤30MB（图片另有 ≤10MB 一条，在 upload 处单独校验，不在 caps 里）。
+            max_upload_size: 30 * 1024 * 1024, // 30MB
+            // §6.5：飞书有 per-chat 出站预算（§6.7 `rate_limit`），进度提示**可丢不可占额**
+            // ⇒ BestEffort（QQ 有原地编辑所以是 Always，微信一条提示就是独立消息所以是 Off）。
+            progress_hints: HintPolicy::BestEffort,
+            // C7/C8 无 typing API；流式卡片的"正在输入"感由 PATCH 自身提供。
             supports_typing: false,
             ..Default::default()
         }
@@ -458,7 +491,11 @@ pub trait PlatformAdapter: Send + Sync + 'static {
         media_type: &str,
     ) -> Result<SendResult> {
         let _ = file_url;
-        let label = if media_type == "image" { "📷" } else { "📎" };
+        let label = if media_type == "image" {
+            "📷"
+        } else {
+            "📎"
+        };
         let text = format!("{} {}", label, file_name);
         self.send_message(chat_id, &text).await
     }

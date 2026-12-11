@@ -55,8 +55,9 @@ pub trait Frontend: Send + Sync {
 | `robit-gui` | Tauri IPC 命令 | Tauri 事件推送 → React 渲染（流式） | UI 按钮点击 |
 | `robit-chatbot` | 平台消息推送 | 平台 API 发送消息（智能分段） | 内联关键字回复 |
 | `robit-qq` | QQ WebSocket 推送 | QQ API 发送消息 | 内联关键字回复 |
+| `robit-wechat` | 微信 iLink Bot 长轮询（`getUpdates`，vendored 协议层） | 微信 API 发送消息（CDN 媒体 AES） | 内联关键字回复（原生 typing 状态） |
 | `robit-web` | 宿主注入（`WebBridge::send_user_text` / `send_message`，如 HTTP POST） | `WebEvent` JSON broadcast 扇出（SSE/WS 编码由宿主做） | 宿主回填 `WebBridge::resolve_confirm(tool_call_id, approved)` |
-| `robit-feishu`（计划） | 飞书 WebSocket 推送 | 飞书 API 发送消息 | 消息卡片按钮 |
+| `robit-feishu` | 飞书长连接事件推送（vendored feishu-ws，无需公网地址） | 飞书 API 发送消息（交互卡片 + `PATCH` 原地编辑） | 内联关键字回复（卡片按钮回调为后续，见 [`robit-rfc-feishu-bot-design.md`](robit-rfc-feishu-bot-design.md) §2） |
 
 **TUI 与消息平台的差异处理：**
 
@@ -65,7 +66,7 @@ pub trait Frontend: Send + Sync {
 - 会话模型：TUI 单进程单会话；GUI 多会话；Bot 平台天然多用户多会话；`robit-web` 单会话一桥，多会话由宿主按会话建桥
 - 工具确认：TUI/GUI 同步弹窗；Bot 平台异步内联消息 + 超时机制；Web 走推送/回填握手（`confirm_request` 事件挂起 oneshot 槽位，responder 被 drop 按拒绝）
 
-**Bot 平台分层架构（`robit-chatbot` + `robit-qq`）：**
+**Bot 平台分层架构（`robit-chatbot` + `robit-qq` / `robit-wechat` / `robit-feishu`）：**
 
 ```txt
 robit-qq (平台实现)
@@ -73,6 +74,20 @@ robit-qq (平台实现)
         ├── QQ WebSocket 连接
         ├── QQ 消息协议解析
         └── QQ Token 鉴权
+
+robit-wechat (平台实现)
+  └── 实现 PlatformAdapter trait
+        ├── iLink 长轮询收消息（src/weixin_agent/ 为 vendored weixin-agent）
+        ├── HTTP 发消息 + CDN 媒体 AES 解密
+        └── 扫码登录 bot_token（.robit/wechat-state.json）
+
+robit-feishu (平台实现)
+  └── 实现 PlatformAdapter trait
+        ├── 长连接收事件（src/feishu_ws/ 为 vendored feishu-ws 0.1.0，
+        │     protobuf 分帧 / 每事件 ACK / 分片重组 / 重连；delta 见其 VENDOR.md，
+        │     robit 业务逻辑一律落在 vendored 目录之外）
+        ├── 卡片 JSON 2.0 出站（发消息 + PATCH 原地编辑 + 字节双闸门）
+        └── tenant_access_token 鉴权（token.rs，内存缓存 + 提前刷新）
 
 robit-chatbot (共享基座)
   └── ChatbotManager<T: PlatformAdapter>

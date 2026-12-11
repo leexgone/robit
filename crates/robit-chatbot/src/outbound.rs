@@ -132,8 +132,7 @@ fn length_guard(text: &str, caps: &PlatformCaps) -> OutboundResult {
         }
     } else {
         // Non-edit platform: split into bounded segments.
-        let (segments, truncated) =
-            split_for_platform(text, max_len, MAX_OUTBOUND_SEGMENTS);
+        let (segments, truncated) = split_for_platform(text, max_len, MAX_OUTBOUND_SEGMENTS);
         OutboundResult {
             segments,
             truncated,
@@ -388,7 +387,9 @@ mod tests {
         let result = prepare_outbound(&text, &caps);
         assert_eq!(result.segments[0].chars().count(), 200);
         // All original content preserved across segments (minus truncation marker).
-        let concat: String = result.segments.iter()
+        let concat: String = result
+            .segments
+            .iter()
             .map(|s| s.replace(TRUNCATION_MARKER, ""))
             .collect();
         assert_eq!(concat, text);
@@ -498,7 +499,11 @@ mod tests {
     fn outbound_system_notices_stay_byte_exact() {
         // Framework notices without Markdown syntax must not be touched.
         let caps = non_edit_caps(2000);
-        for text in ["⏹️ 已发送停止信号", "ℹ️ 当前没有活动的会话", "❌ Error: boom"] {
+        for text in [
+            "⏹️ 已发送停止信号",
+            "ℹ️ 当前没有活动的会话",
+            "❌ Error: boom",
+        ] {
             let result = prepare_outbound(text, &caps);
             assert_eq!(result.segments, vec![text.to_string()]);
         }

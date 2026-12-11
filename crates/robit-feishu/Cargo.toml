@@ -1,0 +1,46 @@
+[package]
+name = "robit-feishu"
+version.workspace = true
+edition.workspace = true
+description = "Feishu/Lark Bot platform frontend for the robit agent."
+license = "Apache-2.0 AND (MIT OR Apache-2.0)"   # vendored feishu-ws（MIT OR Apache-2.0）见 src/feishu_ws/VENDOR.md
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["llm", "agent", "feishu", "lark", "bot"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "robit-feishu"
+path = "src/main.rs"
+
+[dependencies]
+robit-chatbot = { workspace = true }
+robit-agent = { workspace = true }
+robit-ai = { workspace = true }
+tokio = { workspace = true, features = ["net", "signal"] }
+tokio-util.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
+async-trait.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap = { workspace = true, features = ["derive"] }
+url.workspace = true
+# vendored long-connection layer (src/feishu_ws/) — deltas in VENDOR.md
+# 依赖集对齐上游 feishu-ws 0.1.0 的 Cargo.toml.orig（prost/reqwest+rustls/rustls/
+# serde/serde_json/thiserror/tokio/tokio-tungstenite/futures-util/tracing/url/
+# webpki-roots）；reqwest 用 workspace 的 ["json","multipart","rustls"]，不改
+# （上游要的是 rustls-no-provider，差异属 provider 合并实测项，见 VENDOR.md）。
+prost.workspace = true
+webpki-roots.workspace = true
+rustls.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+wiremock.workspace = true

@@ -379,9 +379,9 @@ fn is_plain_text(text: &str) -> bool {
     if text.chars().any(|c| TRIGGERS.contains(&c)) {
         return false;
     }
-    !text.lines().any(|l| {
-        l.starts_with(' ') || l.starts_with('\t') || l.ends_with(' ') || l.ends_with('\t')
-    })
+    !text
+        .lines()
+        .any(|l| l.starts_with(' ') || l.starts_with('\t') || l.ends_with(' ') || l.ends_with('\t'))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -706,8 +706,14 @@ mod tests {
     #[test]
     fn linearize_n_column_golden() {
         // The real-world stock holdings answer: identical on QQ and WeChat.
-        assert_eq!(prepare_markdown_for_platform(STOCK_TABLE, &qq()), STOCK_LINEAR);
-        assert_eq!(prepare_markdown_for_platform(STOCK_TABLE, &plain()), STOCK_LINEAR);
+        assert_eq!(
+            prepare_markdown_for_platform(STOCK_TABLE, &qq()),
+            STOCK_LINEAR
+        );
+        assert_eq!(
+            prepare_markdown_for_platform(STOCK_TABLE, &plain()),
+            STOCK_LINEAR
+        );
     }
 
     #[test]
@@ -733,7 +739,8 @@ mod tests {
 
     #[test]
     fn linearize_skips_empty_cells() {
-        let md = "| 持仓 | 现价 | 盈亏 | 仓位 |\n|---|---|---|---|\n| 贵州茅台 | 105.00 | | 28.0% |\n";
+        let md =
+            "| 持仓 | 现价 | 盈亏 | 仓位 |\n|---|---|---|---|\n| 贵州茅台 | 105.00 | | 28.0% |\n";
         let out = prepare_markdown_for_platform(md, &plain());
         assert_eq!(out, "贵州茅台 — 现价: 105.00 · 仓位: 28.0%\n");
         assert!(!out.contains("盈亏:"));
@@ -840,7 +847,10 @@ mod tests {
         );
         // List markers are the only allowed convention; nothing else remains.
         for marker in ["**", "~~", "```", "# ", "> ", "|", "](", "!["] {
-            assert!(!out.contains(marker), "marker {marker:?} leaked into: {out}");
+            assert!(
+                !out.contains(marker),
+                "marker {marker:?} leaked into: {out}"
+            );
         }
     }
 
@@ -879,10 +889,8 @@ mod tests {
         let out = prepare_markdown_for_platform("[站点](https://example.com)", &qq());
         assert_eq!(out, "站点 (https://example.com)\n");
         // text == url → no duplication.
-        let out = prepare_markdown_for_platform(
-            "[https://example.com](https://example.com)",
-            &qq(),
-        );
+        let out =
+            prepare_markdown_for_platform("[https://example.com](https://example.com)", &qq());
         assert_eq!(out, "https://example.com\n");
         // Empty text → bare URL.
         let out = prepare_markdown_for_platform("[](https://example.com)", &qq());
@@ -924,7 +932,10 @@ mod tests {
         rich.inline_code = true;
         rich.bold = true;
         let md = "| 键 | 值 |\n|---|---|\n| `code` | **bold** |\n";
-        assert_eq!(prepare_markdown_for_platform(md, &rich), "`code`: **bold**\n");
+        assert_eq!(
+            prepare_markdown_for_platform(md, &rich),
+            "`code`: **bold**\n"
+        );
         assert_eq!(prepare_markdown_for_platform(md, &qq()), "code: bold\n");
     }
 

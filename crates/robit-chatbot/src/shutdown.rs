@@ -385,32 +385,81 @@ mod tests {
     /// 无法被 abort，`Runtime::drop` 会无限等待——表现为「日志打完、锁也放了，
     /// 进程却不退出」。
     ///
-    /// 判据：`shutdown_timeout(500ms)` 只有在存在**无法取消的 blocking 工作**时
-    /// 才会耗满整个窗口；干净时是毫秒级。留 250ms 余量（约 50×）以免 CI 抖动误报。
+    /// **形状（评审 F-新 重写，绝对墙钟阈值 → 同进程自对照）**：旧写法是
+    /// 「`shutdown_timeout(500ms)` + 断言 elapsed < 250ms」，那个 250ms 是**绝对**
+    /// 阈值，机器一忙就自己红——复测代理在三个冷构建并行时实测 `501.57ms`
+    /// （`git diff main..HEAD -- src/shutdown.rs` 为空，本分支只是把同 crate 的测试
+    /// 从 151 涨到 162，线程更多、CPU 竞争更高）。`pause()`/`start_paused` 在这里
+    /// **帮不上忙**：被测的是 `Runtime::drop` 这一段，它在 tokio 任务之外，虚拟时钟
+    /// 不推进它，所以只剩"把判据换成不依赖调度的形状"这一条路。
     ///
-    /// 局限（诚实说明）：若运行环境的 stdin 恰好是 EOF，旧实现的读会立刻返回，
-    /// 本测试就抓不到回归——所以它只是尽力守卫。**权威判据是
+    /// 现在的判据是**同进程内 A/B 自对照**，两条臂只差"有没有留下阻塞工作"：
+    /// - `blocked`（对照臂）：故意留一个**不可取消**的 blocking 睡 ⇒ 必然吃满整个窗口，
+    ///   所以 `blocked >= WINDOW` 是硬下界。它同时是夹具的自证：这条一旦红，说明
+    ///   "遗留阻塞工作"这件事在这个环境里根本量不出来，另一条断言也就没有意义；
+    /// - `clean`（被测臂）：只起 watch 并立刻 abort ⇒ 期望远早于窗口。
+    ///
+    /// 断言用 `clean < WINDOW * 3/4` 而不是某个小绝对值：满载时两条臂**一起**变慢，
+    /// 而 `WINDOW` 是被 `shutdown_timeout` 钉住的下界，不随负载漂移。实测余量（本机
+    /// 22 逻辑核）：28 个 CPU 忙循环 + 4 个并发 `cargo test` 下 `clean = 13 / 27 / 57 /
+    /// 121ms`（断言线 1500ms，≥12× 余量）；3 个 `cargo clean -p robit-chatbot` 的冷构建
+    /// 并行跑全量套件，三份各 168 passed。同一台机器上按旧形状串行测量同类 clean 关停
+    /// 曾得到 518.8ms——越过旧的 250ms 阈值，正是复测代理报告的那种随机红。
+    /// 两条臂跑在各自的 OS 线程上并行，总耗时 ≈ 一个窗口。
+    ///
+    /// 局限（诚实说明，与旧版相同）：若运行环境的 stdin 恰好是 EOF，旧实现的读会立刻
+    /// 返回，本测试就抓不到回归——所以它只是尽力守卫。**权威判据是
     /// `examples/shutdown_probe` 的 A/B 对照**（把 stdin 挂在永不写入的管道上）。
     #[test]
     fn watch_does_not_leave_runtime_blocking_work() {
+        const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+        // 两条臂并行跑（各自一个 OS 线程），总耗时压到约一个窗口，而不是两个。
+        let blocked = std::thread::spawn(|| {
+            teardown_with(WINDOW, |_rt| {
+                // 留一个 blocking 池里**不可取消**的长睡：这就是"有遗留阻塞读"的参照物。
+                std::mem::forget(tokio::task::spawn_blocking(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                }));
+            })
+        });
+        let clean = std::thread::spawn(|| {
+            teardown_with(WINDOW, |_rt| {
+                let token = CancellationToken::new();
+                let watch = spawn_shutdown_watch(token.clone());
+                watch.abort();
+            })
+        });
+        let blocked = blocked.join().expect("对照臂线程不得 panic");
+        let clean = clean.join().expect("被测臂线程不得 panic");
+
+        assert!(
+            blocked >= WINDOW,
+            "对照臂只等了 {blocked:?}（窗口 {WINDOW:?}）⇒ 这个测量在本环境下\
+             **看不见**遗留的阻塞读，夹具失效，下面的 clean 断言也就没有意义"
+        );
+        assert!(
+            clean < WINDOW * 3 / 4,
+            "干净关停耗时 {clean:?}，已接近「留有阻塞读」的 {blocked:?}（窗口 {WINDOW:?}）\
+             ⇒ 疑似残留无法取消的阻塞读；stdin 字节通道必须用独立 OS 线程，\
+             不能用 tokio::io::stdin"
+        );
+    }
+
+    /// 建一个单 worker 线程的多线程 runtime，跑 `body`，然后计时 `shutdown_timeout(window)`。
+    /// 两条臂只差 `body` 里留下了什么，其余构造完全相同——对照组的可比性就在这儿。
+    fn teardown_with(
+        window: std::time::Duration,
+        body: impl FnOnce(&tokio::runtime::Runtime),
+    ) -> std::time::Duration {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(async {
-            let token = CancellationToken::new();
-            let watch = spawn_shutdown_watch(token.clone());
-            watch.abort();
-        });
+        rt.block_on(async { body(&rt) });
         let started = std::time::Instant::now();
-        rt.shutdown_timeout(std::time::Duration::from_millis(500));
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_millis(250),
-            "runtime 关闭耗时 {:?}，疑似残留无法取消的阻塞读\
-             （stdin 字节通道必须用独立 OS 线程，不能用 tokio::io::stdin）",
-            elapsed
-        );
+        rt.shutdown_timeout(window);
+        started.elapsed()
     }
 }
