@@ -67,6 +67,7 @@ const ROBIT_CRATES: &[&str] = &[
     "robit_ai",
     "robit_wechat",
     "robit_qq",
+    "robit_feishu",
 ];
 
 /// Prefix directive so a **newly added** robit crate can never go dark again by
@@ -461,9 +462,10 @@ fn cleanup_old_logs(logs_dir: &Path, retention_days: u32) {
 ///   names here (e.g. `&["zimu_server", "zimu_agent", "zimu_market"]`);
 /// - every robit crate is always added at the same level (deduplicated against
 ///   `host_targets`): the core library crates **and the platform crates**
-///   (`robit_wechat` / `robit_qq`), plus a broad `robit` prefix directive so a
-///   platform crate added later cannot go dark. Embedders do *not* need to name
-///   platform crates, and see the same logs robit's own binaries do;
+///   (`robit_wechat` / `robit_qq` / `robit_feishu`), plus a broad `robit` prefix
+///   directive so a platform crate added later cannot go dark. Embedders do
+///   *not* need to name platform crates, and see the same logs robit's own
+///   binaries do;
 /// - because `EnvFilter` resolves the most specific (longest) matching target
 ///   first, and same-target directives added later replace earlier ones, a host
 ///   can always override any of the above via `additional_directives`
@@ -968,7 +970,12 @@ mod tests {
 
         let filter = build_log_filter(None, &["host"], &[]);
         let directives = filter.to_string();
-        for target in ["robit_wechat=info", "robit_qq=info", "robit=info"] {
+        for target in [
+            "robit_wechat=info",
+            "robit_qq=info",
+            "robit_feishu=info",
+            "robit=info",
+        ] {
             assert!(
                 directives.contains(target),
                 "missing {} in {} — an embedder that does not name the crate \
@@ -977,6 +984,15 @@ mod tests {
                 directives
             );
         }
+
+        // Uniqueness, same shape as `host_can_still_override_a_platform_crate`:
+        // the named list must emit `robit_feishu` exactly once.
+        assert_eq!(
+            directives.matches("robit_feishu=").count(),
+            1,
+            "exactly one robit_feishu directive, in {}",
+            directives
+        );
 
         // The configured level, not a hardcoded info.
         let app = AppConfig {
