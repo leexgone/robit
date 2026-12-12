@@ -6,6 +6,24 @@
 
 > 历史版本（v0.1.16 及更早）未回溯记录，自 v0.1.17 起维护。发版流程见 `CLAUDE.md` 的「发版流程」一节。
 
+## [Unreleased]
+
+> 本批含**基座能力位取值变更**（`robit-chatbot`）。设计 C13：caps 是类型级快照、运行期切不了，嵌入方必读本节。
+
+### Added
+
+- **robit-feishu / 回合回执表情（飞书端的"正在处理"状态）**：飞书开放平台**没有**输入状态接口（[官方 im/v1 方法列表](https://open.feishu.cn/document/server-docs/im-v1/introduction) 里逐条没有 typing 端点，证据链与一条被否决的假文档线索见 `docs/robit-rfc-bot-typing-design.md` §12），所以 `PlatformAdapter::set_typing` 在这一端渲染成**触发本轮的那条用户消息上的一枚表情回复**：回合开始 `POST /im/v1/messages/{msg_id}/reactions`（缺省 `Typing`），回合结束 `DELETE /im/v1/messages/{msg_id}/reactions/{reaction_id}`。撤销**必须**凭 POST 回来的 `reaction_id`——官方限制写着"只能删除由自己添加的表情回复"，不存在按 emoji 名撤的写法。权限**零新增**（`im:message` 已覆盖，README 要求它已有一版）；也**不占** per-chat 发送额度（reactions 是第四个配额域：接口级 1000 次/分、50 次/秒）。
+  生命周期整个搬进"一条通道 + 单写任务"：`set_typing` 只做一次 `send`（回合关键路径上零 await、零 HTTP），加/撤/TTL/下线清扫全在那条工作任务里顺序发生。单写者把交错问题直接消掉——`Set(true)` 排在 `Set(false)` 前面就必然先拿到 `reaction_id` 再撤，因此不需要代际号、取消令牌，也不需要给状态加锁。
+  与微信原生 typing 的三点差别写在 [`crates/robit-feishu/src/ack.rs`](crates/robit-feishu/src/ack.rs) 模块头。其中"**表情不会自己过期**"（微信 sendtyping 是客户端侧临时态，进程死了自然消失；这一枚是持久装饰）由 `typing_hold_secs` 兜底扫描 + 优雅下线清扫收口；硬 `kill` / 断电仍会留残留，要根治得持久化 id 后下次启动补撤（已登记 roadmap）。
+  pin `ack_lights_on_turn_start_and_clears_on_turn_end`（连请求体逐字与撤销 URL 里的 `reaction_id` 一起核）、`repeated_turn_start_adds_exactly_one_badge`、`no_inbound_anchor_sends_nothing`、`config_switch_gates_the_whole_feature`、`ttl_clears_badge_without_turn_end`、`shutdown_sweeps_lit_badge`、`bad_emoji_key_latches_off` + `barred_message_does_not_latch_off`（一对**反例**：`231001` 是配置 bug ⇒ 熔断，`231003` 是这条消息的问题 ⇒ 下一条照试。已做变异对照——把两族对调，两条同时红）、`reaction_quota_never_arms_the_send_bucket`（已做变异对照——`arms_send_bucket` 改 `true` 即红，与 PATCH 侧变异测试 M1 同一纪律）。点亮走**真实入站链路**取 `message_id`（桥 → 泵 → 车道 → `record_inbound`），不手工插表：`media.rs` 那条纪律的由来正是手工注入掩盖过一个真 bug。
+- **robit-ai / `[channels.feishu_bot]` 三个新键**：`typing`（缺省**开**）、`typing_emoji`（缺省 `Typing`；官方表情表大小写混排，`Typing`/`OnIt`/`THUMBSUP` 是真值而 `TYPING` 不是）、`typing_hold_secs`（缺省 600，`0` = 不过期）。空白值与未解析的 `${ENV_VAR}` 回落缺省并 `WARN` 点名键名，**不**为这种装饰性配置挡住启动（与 `domain` 的占位符处置刻意不同，理由见函数头）。
+- **robit-feishu / 表情回复族的错误码分族**：`classify_reject` 补入官方 reactions 页错误码表 18 条，按**处置**而非按端点分组——`230110/231003/231005/231018`（消息没了/不可见）、`231002/231008/231021/231022`（机器人没资格）、`231019/231020`（用户设置或租户管理员禁止）、`231004/232009`（会话没了）、`231017`（该消息类型不支持）进 `NotWritable`；`231001`（emoji 键名不在表里）、`231013/231014`（请求拼装）进 `Permanent`；`231015`（重复请求处理中）进 `RateLimited`。`231006`/`231012` **刻意不映射**（官方只说"请重试"，语义不明 ⇒ 落 `Unknown` 比瞎猜诚实）。同一批码对发送/编辑路径同样成立，所以复用既有三族，没有另立一族。
+
+### Changed
+
+- **`PlatformCaps::feishu().supports_typing` `false` → `true`（C13 行为变更）**：改前那颗钉子（`platform_caps_default_baseline_and_constructors` 里断言 `!supports_typing`）挡的是"顺手打开一个没实现的钩子"，现在这一端有了真实渲染，钉子改成断言 `true`；它的对应物转移到 `typing_enabled()` 的配置门上。基座侧**零改动**：`set_typing` 的点亮/收尾/等确认暂停/硬 abort 兜底灭灯是 `robit-rfc-bot-typing-design.md` 那批已完成的工作，微信已经吃到了。
+- **`PlatformCaps::supports_typing` 与 `PlatformAdapter::set_typing` 的文档改为描述"钩子有没有效果"，不再描述某一种 UI**：原措辞是"native ephemeral typing status"，而飞书这一枚既非原生输入框状态也不 ephemeral。新口径：`true` = 调用 `set_typing` 有可见效果（微信发原生 sendtyping；飞书贴/撤表情，因而**必须**自己负责 TTL）；`false` = 钩子是 no-op（QQ）。
+
 ## [0.13.0] - 2026-12-11
 
 飞书/Lark Bot 前端接入发版矩阵与全部文档触点（设计 [`robit-rfc-feishu-bot-design.md`](docs/robit-rfc-feishu-bot-design.md)）。`crates/robit-feishu` 是与 QQ/微信同构的第三个平台前端：长连接收事件（无需公网地址，仅企业自建应用）、卡片 JSON 2.0 交互卡回复（完整 Markdown 含表格）、**回合内 `PATCH` 整卡原地编辑让一条消息单调增长**、媒体收发、`event_id` 幂等去重、两个独立节流预算面（send 侧 per-chat 最小间隔 + 滑动窗口，edit 侧 per-message 250ms 节拍器——同一 `ThrottleConfig` 键面，不同粒度）。长连接协议层 vendored（`src/feishu_ws/`，feishu-ws 0.1.0，MIT OR Apache-2.0，五条 delta 见其 VENDOR.md）。

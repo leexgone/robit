@@ -222,7 +222,7 @@ const RATELIMIT_RESET_HEADER: &str = "x-ogw-ratelimit-reset";
 /// 是 `BTreeMap`，键序**恒为字典序**，`json!` 直出与 `Value` 往返产出同一串字节
 /// ——所以 `.json()` 并不会作废 147。完整推论与实测见
 /// [`crate::outbound_budget::bounded_card_body`] 的文档。
-const JSON_CONTENT_TYPE: &str = "application/json";
+pub(crate) const JSON_CONTENT_TYPE: &str = "application/json";
 
 /// 图片上传的本地预检上限（字节）：**10MB**，C12"上传图片 ≤10MB"。
 /// 文件侧不设本文件常量——`PlatformCaps::feishu().max_upload_size`（30MB，C13 落地值）
@@ -317,18 +317,25 @@ fn throttle_to_agent_error(err: ThrottleError, chat_id: &str) -> AgentError {
 
 /// 一次出站 HTTP 的归因上下文。**只放标签与 id**：响应体绝不进这里（走
 /// `body_preview`），凭据材料按类型就不可达。
+///
+/// `pub(crate)`（不是 `pub(super)`）：表情回执那条路（`crate::ack`）也要走同一个
+/// token 重取执行器。理由与 `post_card` 同源——**"抄第二份就必然漂移"**，
+/// token 失效重取、分族、冷却接线必须只有一份。
 #[derive(Debug, Clone, Copy)]
-struct RejectCtx<'a> {
-    /// 打到哪个端点，做日志归因用（`send` / `edit` / `upload-image` / `upload-file`）。
-    what: &'static str,
-    chat_id: &'a str,
+pub(crate) struct RejectCtx<'a> {
+    /// 打到哪个端点，做日志归因用（`send` / `edit` / `upload-image` / `upload-file`
+    /// / `reaction-add` / `reaction-del`）。
+    pub(crate) what: &'static str,
+    pub(crate) chat_id: &'a str,
     /// 这次拒绝**可不可以**去动 per-chat 令牌桶的冷却。
     ///
     /// 只有走那个桶的路径（send / 媒体）才可以。`PATCH` 回 429 说的是"这张卡片
     /// 5 QPS 超了"（C8 的第三个配额域），跟"能不能再往这个会话发新消息"无关；
     /// 拿它去冷却发送端就把两个互不共享的节流面**焊在一起**了——一次密集的
     /// 原地编辑会让后续答案集体排队 `RateLimited`（变异测试 M1 抓到的正是这个）。
-    arms_send_bucket: bool,
+    /// 表情回执同理是 `false`：reactions 是第四个配额域（接口级 1000 次/分、50 次/秒），
+    /// 它失败或撞限都丝毫不说明"这个会话还能不能发消息"。
+    pub(crate) arms_send_bucket: bool,
 }
 
 /// 出站统一执行器的单次结果。
@@ -575,7 +582,7 @@ impl FeishuPlatformAdapter {
     /// 失败时连带返回**拒绝族**（`None` = 不是平台拒绝：传输层失败 / token 端点自己失败 /
     /// 重取后仍 token 失效）。edit 只用 `NotWritable | Permanent` 判死，其余一律保留
     /// 可编辑性（评审 I-1）。
-    async fn send_with_token_retry<F>(
+    pub(crate) async fn send_with_token_retry<F>(
         &self,
         build: F,
         ctx: &RejectCtx<'_>,
@@ -1646,9 +1653,6 @@ mod tests {
     /// `edit_beat_math_is_exact` 钉，真实时间只证"节拍确实生效了"。
     fn tight_budget_config(domain: &str) -> FeishuConfig {
         FeishuConfig {
-            app_id: "cli_test".into(),
-            app_secret: "secret_test".into(),
-            domain: domain.into(),
             throttle: ThrottleConfig {
                 enabled: true,
                 min_interval: Duration::ZERO,
@@ -1658,6 +1662,9 @@ mod tests {
                 max_wait: Duration::from_millis(60),
             },
             edit_min_interval: Duration::from_millis(40),
+            // 其余字段（含凭据与回执配置）取自共享夹具，不再逐字段抄一份：
+            // 加配置项时这里不该跟着改。
+            ..feishu_config(domain)
         }
     }
 

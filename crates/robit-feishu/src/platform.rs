@@ -38,6 +38,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
+use crate::ack::AckRequest;
 use crate::config::FeishuConfig;
 use crate::dedup::{SeenEvents, DEDUP_CAP, DEDUP_WINDOW};
 use crate::feishu_ws::{Client, Config as WsConfig, Error as WsError, State};
@@ -135,6 +136,16 @@ pub struct FeishuPlatformAdapter {
     pub(crate) media_hard_bytes: AtomicU64,
     /// 单次入站媒体下载（含排队）的硬超时，毫秒（评审 I-4）。理由同 `media_hard_bytes`。
     pub(crate) media_timeout_ms: AtomicU64,
+    /// 回合回执表情（`crate::ack`）的投递端。`set_typing` 只做一次 `send`，
+    /// 所有 HTTP 与状态都在那条工作任务里——回合关键路径上零 await。
+    pub(crate) ack_tx: mpsc::UnboundedSender<AckRequest>,
+    /// 投递端 → 工作任务的那一头，由 [`Self::spawn_ack_worker`] 取走一次。
+    /// 与 `pump_rx` 同形：`Option` + `StdMutex`，取走即空。
+    ack_rx: StdMutex<Option<mpsc::UnboundedReceiver<AckRequest>>>,
+    /// 回执链路**停用**闩：工作任务不在跑，或平台判定是我们的配置/拼装 bug
+    /// （`231001` 表情键名不在官方表里那类——重试永远不会好）。
+    /// 置位后 `set_ack` 零投递零请求，只说一次；不影响收发。
+    pub(crate) ack_dead: AtomicBool,
 }
 
 impl FeishuPlatformAdapter {
@@ -182,6 +193,7 @@ impl FeishuPlatformAdapter {
         let (tx, rx) = mpsc::unbounded_channel();
         let (bridge_tx, pump_rx) = mpsc::unbounded_channel();
         let (state_tx, state_rx) = mpsc::unbounded_channel();
+        let (ack_tx, ack_rx) = mpsc::unbounded_channel();
         let seen = Arc::new(StdMutex::new(SeenEvents::new(DEDUP_WINDOW, DEDUP_CAP)));
         let bridge = Arc::new(InboundBridge::new(bridge_tx, Arc::clone(&seen), state_tx));
 
@@ -208,6 +220,9 @@ impl FeishuPlatformAdapter {
             media_permits: Arc::new(tokio::sync::Semaphore::new(MEDIA_CONCURRENCY)),
             media_hard_bytes: AtomicU64::new(robit_agent::context::DEFAULT_MAX_MEDIA_BYTES),
             media_timeout_ms: AtomicU64::new(MEDIA_DOWNLOAD_TIMEOUT.as_millis() as u64),
+            ack_tx,
+            ack_rx: StdMutex::new(Some(ack_rx)),
+            ack_dead: AtomicBool::new(false),
         })
     }
 
@@ -227,6 +242,15 @@ impl FeishuPlatformAdapter {
     /// 没人取就是一条静默无界增长的第二通道）。
     pub(crate) fn take_state_receiver(&self) -> Option<mpsc::UnboundedReceiver<State>> {
         self.state_rx.lock().ok()?.take()
+    }
+
+    /// 取走回执指令通道，交给 [`crate::ack::run_ack_worker`] 消费。
+    ///
+    /// 与 `pump_rx` 同一条纪律：**没人消费就等于无界增长**——`set_typing` 的 `send`
+    /// 永远成功，指令在通道里堆到天荒地老，而用户一枚徽章也看不到。所以
+    /// [`Self::spawn_ack_worker`] 用 `expect` 把它变成启动即失败，而不是静默降级。
+    pub(crate) fn take_ack_receiver(&self) -> Option<mpsc::UnboundedReceiver<AckRequest>> {
+        self.ack_rx.lock().ok()?.take()
     }
 
     /// 事件泵：从桥上取帧，**在这里**下载入站媒体（C11/C12），再交给 manager。
@@ -815,6 +839,12 @@ impl FeishuPlatformAdapter {
             self.links.clone(),
         ));
 
+        // 第三条：回合回执表情。**句柄故意不进看门狗**——这条链路失能只意味着
+        // "没有徽章"，把它接进 `watch_links` 就等于让一次表情失败去判长连接链路 fatal
+        // （进而走 203 退出码），那是本末倒置。它自己会收敛：任务退出后 `send` 失败，
+        // `set_ack` 置 `ack_dead` 并 WARN 一次，之后零请求。
+        drop(self.spawn_ack_worker());
+
         (pump, observer)
     }
 
@@ -897,6 +927,21 @@ impl PlatformAdapter for FeishuPlatformAdapter {
             internal("feishu inbound channel closed（事件泵与 manager 都已退出）".to_string())
         })
     }
+
+    /// 回执表情开关走配置（`channels.feishu_bot.typing`），不只看 caps——
+    /// 与微信那条 `typing_enabled()` 覆写同形，基座只在构造期取一次 caps 快照（C13）。
+    fn typing_enabled(&self) -> bool {
+        Self::capabilities().supports_typing && self.config.ack_enabled
+    }
+
+    /// 把回合的忙闲状态渲染成一枚表情回复（飞书没有原生 typing 接口，见 `crate::ack`）。
+    ///
+    /// 契约三条全在 `set_ack` 里兑现：立刻返回（只投递进通道）、幂等（去重在那条任务里）、
+    /// 失败不外泄（内部只 `debug`/`warn`，恒返回 `Ok`）。
+    async fn set_typing(&self, chat_id: &str, active: bool) -> Result<()> {
+        self.set_ack(chat_id, active).await;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -955,6 +1000,10 @@ pub(crate) mod tests {
     }
 
     /// `pub(crate)`：媒体与出站用例共用同一个配置夹具。
+    ///
+    /// **回执表情在夹具里是关的**：打开它会让每一次回合多发两条表情请求，而出站用例
+    /// 靠"请求总数可点"钉幂等与节流（`send_with_token_retry` 那条 2+2 的钉子），
+    /// 混进表情请求就会把它们的计数搅浑。`ack` 模块自带开了回执的夹具。
     pub(crate) fn feishu_config(domain: &str) -> FeishuConfig {
         FeishuConfig {
             app_id: "cli_test".into(),
@@ -962,6 +1011,9 @@ pub(crate) mod tests {
             domain: domain.into(),
             throttle: ThrottleConfig::default(),
             edit_min_interval: Duration::from_millis(250),
+            ack_enabled: false,
+            ack_emoji: "Typing".into(),
+            ack_hold: Duration::from_secs(600),
         }
     }
 

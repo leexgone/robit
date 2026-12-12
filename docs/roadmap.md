@@ -122,6 +122,9 @@
 - [ ] **`fix/wechat-tests` 合并后重跑 revendor 门禁**——那条分支（独立 worktree `robit-wechat-fix`）正在改 `crates/robit-wechat/src/weixin_agent/api/client.rs` 与 `VENDOR.md`；本分支刻意只动 `crates/robit-wechat/src/main.rs` 以免撞车。**合并落地后必须在含 `tools/` 的分支上重跑一次** `pwsh -File tools/tests/revendor-package-table.ps1`，确认 wechat 的 delta 5/6 仍过门禁（登记区域是按 `git diff -U0` 的行跨度钉死的，改了 `client.rs` 就可能让 `Cut-Lines` / 字节级孪生断言失配）。本分支已含 `tools/tests/revendor-package-table.ps1` 与 `tools/revendor.ps1`。
 - [ ] **给 robit-qq 补真 in-place 编辑**——现在 `edit_message` 忽略 `msg_id` 退化成再发一条（`crates/robit-qq/src/platform.rs:397-403`），而 `PlatformCaps::qq()` 仍报 `supports_edit = true`；基座已为此新增能力位 `PlatformCaps::edits_in_place`（`crates/robit-chatbot/src/adapter.rs:53`），QQ 补真编辑后**只需把这个位翻成 true**，基座的回合内全量语义自动生效（设计 §6.6 r19；届时 `frontend.rs` 的 `qq_alias_edit_keeps_per_flush_increment` 应改写成"翻位之后变全量"）
 - [ ] **`ChatbotFrontend` 回合收尾可能对同内容卡片多打一次 PATCH**——未加"载荷未变则跳过"去重位（YAGNI 本期不做）；真机若见 5 QPS / 20 次编辑额度吃紧，先查这里（加一个 `last_written` 记忆位即可）
+- [ ] **飞书回执徽章的崩溃残留根治（需持久化）**——`set_typing` 在飞书端渲染成表情回复，而**表情不会自己过期**（`docs/robit-rfc-bot-typing-design.md` §15.5）。本期三道收口：收尾撤销、优雅下线清扫、`typing_hold_secs`（缺省 600s）TTL 扫描。**硬 `kill` / 断电 / OOM 仍会在用户消息上留一枚永久的 ⌨️**，因为 `(msg_id, reaction_id)` 只在内存里。根治是把这两列落进状态文件、启动时补撤——飞书没有"列出本 app 加过的全部表情"的接口，`GET .../reactions` 只能**逐条消息**去问且要 `im:message.reactions:read`，所以无法靠扫描回收。真机反馈残留观感差就把这条提前
+- [ ] **飞书回执：会话级 `NotWritable` 的每回合 WARN 抑制**——用户屏蔽（231019）/ 不在可用范围（231022）这类**会话级**永久挂不上的情形，现在每回合撞一次并由共享层 WARN 一次。要分两种处置：消息级（231003 已撤回）不该抑制，会话级该记一张有界"已知挂不上"表（口径同 `prune_by_age`）再隔窗重试。本期不做是因为**得先真机确认哪些码属于会话级**（见冒烟清单回执一节）
+- [ ] **飞书卡片流式打字机（CardKit `streaming_mode`）**——真正逐字上屏的答案效果：卡片 JSON 开 `config.streaming_mode = true` + `PUT /cardkit/v1/cards/{card_id}/elements/{element_id}/content` 传全量文本。代价：先建卡片实体拿 `card_id`/`element_id`、多一类权限、且飞书 7.20–7.22 **不支持**自定义流式参数（7.23+ 才支持）。与现在"每 250ms PATCH 整卡"的观感已接近，故排在回执之后（`docs/robit-rfc-bot-typing-design.md` §13-1 / §15.1）
 
 ### 基础设施
 

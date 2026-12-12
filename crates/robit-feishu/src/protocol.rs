@@ -47,6 +47,33 @@ pub(crate) fn message_url(domain: &str, message_id: &str) -> String {
     format!("{}/messages/{message_id}", im_root(domain))
 }
 
+/// `POST` / `GET` 一条消息上的表情回复（回合回执用的就是 POST 这一手）。
+///
+/// 官方口径：<https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create>
+/// 与 <https://open.feishu.cn/document/server-docs/im-v1/message-reaction/list>，
+/// 两者的 URL 相同、方法不同。接口级频率限制 1000 次/分、50 次/秒，**与发消息那条
+/// 不是同一个配额域**（回执因此不碰 per-chat 令牌桶）。
+///
+/// `shortcut:` 同样不做百分号编码，理由与升级办法见 [`message_url`]。
+pub(crate) fn reactions_url(domain: &str, message_id: &str) -> String {
+    format!("{}/messages/{message_id}/reactions", im_root(domain))
+}
+
+/// `DELETE` 自己添加的那一条表情回复。
+///
+/// <https://open.feishu.cn/document/server-docs/im-v1/message-reaction/delete>
+/// 使用限制里有一条决定了我们必须记住 `reaction_id`：**只能删除由自己添加的表情回复**，
+/// 所以"按 emoji 名字撤掉"这种省事写法不存在，撤销必须凭添加时拿回的那个 id。
+///
+/// `shortcut:` 不做百分号编码，同 [`message_url`]。真机回包的 id 形如
+/// `ZCaCIjUBVVWSrm5L-3ZTw****`（URL-safe 字符集），目前看不需要编码。
+pub(crate) fn reaction_url(domain: &str, message_id: &str, reaction_id: &str) -> String {
+    format!(
+        "{}/messages/{message_id}/reactions/{reaction_id}",
+        im_root(domain)
+    )
+}
+
 /// `POST` multipart image upload → `image_key` (C12, ≤10 MB).
 pub(crate) fn images_url(domain: &str) -> String {
     format!("{}/images", im_root(domain))
@@ -148,6 +175,22 @@ pub(crate) fn build_file_content(file_key: &str) -> String {
     serde_json::json!({ "file_key": file_key }).to_string()
 }
 
+/// 表情回复的**请求体**（不是消息 `content`）：`{"reaction_type":{"emoji_type":…}}`。
+///
+/// 官方请求体示例逐字就是这个形状，没有第二个字段——`operator_id` 由 tenant token 隐含，
+/// 传了反而会撞 `231006`。emoji 键名大小写照官方表情文案说明（`Typing` / `OnIt` 是真值，
+/// `TYPING` 不在表内 ⇒ `231001`）；这里**不做白名单校验**，因为那张表有 180 多项且会增长，
+/// 把平台侧的枚举抄成第二处真值源必然过时。写错的代价由 `classify_reject` 判成
+/// `Permanent`，回执任务据此熔断并在日志里点名键名。
+///
+/// <https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create>
+pub(crate) fn build_reaction_content(emoji_type: &str) -> String {
+    serde_json::json!({
+        "reaction_type": { "emoji_type": emoji_type },
+    })
+    .to_string()
+}
+
 /// C6: Feishu's 30 KB card / rich-text ceiling, counted in **bytes** on the body
 /// that actually goes on the wire. Design §6.3 takes the conservative 30 000
 /// (真机 has to say whether it is 1000- or 1024-based, and whether the denominator
@@ -201,6 +244,9 @@ mod code {
     /// `230020` "operation triggers the frequency limit" — im 侧频控.
     /// <https://open.feishu.cn/document/server-docs/im-v1/message/create>
     pub(super) const FREQ_IM: i64 = 230020;
+    /// `231015` "repeated request is processing" — 同一消息上的表情请求撞车，
+    /// 等一会儿再发就好（同页错误码表，见不可写族那段的页链接）.
+    pub(super) const FREQ_REACT_RETRYING: i64 = 231015;
 
     // --- 不可写类 → `Reject::NotWritable`（处置：等待/重发同样无效） ---
 
@@ -232,6 +278,41 @@ mod code {
     /// <https://open.feishu.cn/document/server-docs/im-v1/message/create>
     pub(super) const BODY_TOO_LARGE: i64 = 230025;
 
+    // --- 表情回复族的不可写码（回执用）---
+    // 全部出自同一页的错误码表：
+    // <https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create>
+    // 共同点：等、重发、重启同样无效——消息没了 / 机器人没资格碰它 / 用户或租户管理员
+    // 不允许。处置与卡片编辑的不可写族一致，所以复用 `NotWritable`，不另立一族。
+    // 刻意**不进表**的两个：`231006`（operator_id 非法，官方只说"请重试"，语义不明，
+    // 落 `Unknown` 比瞎猜诚实）与 `231012`（pageToken 非法，只影响 GET，我们不读列表）。
+
+    /// `230110` 消息已被删除，无法操作.
+    pub(super) const REACT_MSG_DELETED: i64 = 230110;
+    /// `231002` 调用方没有对该消息加删表情的权限（通常是机器人不在该会话内）.
+    pub(super) const REACT_NO_PERMISSION: i64 = 231002;
+    /// `231003` 找不到目标消息（id 错或已撤回）.
+    pub(super) const REACT_MSG_NOT_FOUND: i64 = 231003;
+    /// `231004` 消息所属会话不存在、已解散或归档.
+    pub(super) const REACT_CHAT_NOT_FOUND: i64 = 231004;
+    /// `231005` 话题消息被无痕撤回，不能加表情.
+    pub(super) const REACT_THREAD_NO_TRACE: i64 = 231005;
+    /// `231008` 操作人对该消息不可见（不在消息所在会话）.
+    pub(super) const REACT_NO_ACCESS: i64 = 231008;
+    /// `231017` 该消息类型不支持本操作（官方新增的不支持消息类型校验）.
+    pub(super) const REACT_TYPE_UNSUPPORTED: i64 = 231017;
+    /// `231018` 该消息对操作者不可见.
+    pub(super) const REACT_MSG_INVISIBLE: i64 = 231018;
+    /// `231019` 目标用户设置（如屏蔽消息）导致暂时不能操作.
+    pub(super) const REACT_USER_SETTING: i64 = 231019;
+    /// `231020` 租户管理员配置禁止对该用户执行本操作.
+    pub(super) const REACT_TENANT_ADMIN: i64 = 231020;
+    /// `231021` 没有权限操作外部群.
+    pub(super) const REACT_EXTERNAL_CHAT: i64 = 231021;
+    /// `231022` 单聊用户不在应用机器人的可用范围内（或被判为禁用成员）.
+    pub(super) const REACT_BOT_AVAILABILITY: i64 = 231022;
+    /// `232009` 群组已被解散.
+    pub(super) const REACT_CHAT_DISSOLVED: i64 = 232009;
+
     // --- token 失效 → `Reject::TokenInvalid`（处置：清缓存重取，重试一次） ---
 
     /// `99991663` invalid access token：token 过期，或该接口不接受 tenant token.
@@ -252,6 +333,18 @@ mod code {
     /// `99991664` invalid app token：凭据类型用错（自建 vs 商店）.
     /// <https://open.feishu.cn/document/server-docs/api-call-guide/generic-error-code>
     pub(super) const APP_TOKEN_INVALID: i64 = 99991664;
+
+    /// `231001` "reaction type is invalid"：`emoji_type` 不在官方枚举表里——我们配的
+    /// 键名拼错（官方表大小写混排，`Typing` / `OnIt` / `THUMBSUP` 都是真值，
+    /// `TYPING` 不是）。等和重取都不会好，只有改配置能好。
+    /// <https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create>
+    pub(super) const REACT_EMOJI_INVALID: i64 = 231001;
+    /// `231013` "invalid AuthType"：没用 tenant/user access token 授权，请求拼装 bug.
+    /// <https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create>
+    pub(super) const REACT_AUTH_TYPE: i64 = 231013;
+    /// `231014` `user_id_type` 非法：本 crate 从不传该参数，出现即我们的拼装 bug.
+    /// <https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create>
+    pub(super) const REACT_USER_ID_TYPE: i64 = 231014;
 }
 
 /// How the outbound layer should treat a Feishu rejection (design §6.4).
@@ -309,7 +402,8 @@ pub(crate) fn classify_reject(code: i64, http: u16, reset_hdr: Option<u64>) -> R
     match code {
         // 频控类：码命中即频控（HTTP 429，部分旧版 OpenAPI 返回 400 — 双条件任一，
         // 设计 §3 C8 / §6.4）。
-        code::FREQ_GENERIC | code::FREQ_11232 | code::FREQ_11233 | code::FREQ_11247 | code::FREQ_IM => {
+        code::FREQ_GENERIC | code::FREQ_11232 | code::FREQ_11233 | code::FREQ_11247 | code::FREQ_IM
+        | code::FREQ_REACT_RETRYING => {
             rate_limited()
         }
         // 不可写类：处置与频控互斥，绝不能判成 RateLimited（设计 §6.4）。
@@ -340,6 +434,33 @@ pub(crate) fn classify_reject(code: i64, http: u16, reset_hdr: Option<u64>) -> R
         code::BODY_TOO_LARGE => Reject::NotWritable(
             "message body exceeded Feishu's size limit (230025): our byte gate under-counted",
         ),
+        // 表情回复族的不可写码，按**能做的处置**分五组（同一页错误码表）：这些判断对
+        // 发送/编辑路径同样成立，所以复用 `NotWritable` 而不是为回执另立一族。
+        code::REACT_MSG_DELETED
+        | code::REACT_MSG_NOT_FOUND
+        | code::REACT_MSG_INVISIBLE
+        | code::REACT_THREAD_NO_TRACE => Reject::NotWritable(
+            "the target message is gone or invisible to us (230110/231003/231005/231018): \
+             recalled or filtered out — there is nothing to acknowledge",
+        ),
+        code::REACT_NO_PERMISSION
+        | code::REACT_NO_ACCESS
+        | code::REACT_EXTERNAL_CHAT
+        | code::REACT_BOT_AVAILABILITY => Reject::NotWritable(
+            "the bot may not react here (231002/231008/231021/231022): it is not in the chat, \
+             the chat is external, or the user is outside the app's availability range",
+        ),
+        code::REACT_USER_SETTING | code::REACT_TENANT_ADMIN => Reject::NotWritable(
+            "reactions are forbidden by the recipient's settings or the tenant admin \
+             (231019/231020): only an admin change clears this",
+        ),
+        code::REACT_CHAT_NOT_FOUND | code::REACT_CHAT_DISSOLVED => Reject::NotWritable(
+            "the chat owning the message is gone or archived (231004/232009)",
+        ),
+        code::REACT_TYPE_UNSUPPORTED => Reject::NotWritable(
+            "this message type does not accept reactions (231017): see Feishu's \
+             unsupported-message-type check",
+        ),
         // token 失效：清缓存重取并重试一次（设计 §6.4）。
         code::TOKEN_INVALID | code::TENANT_CODE_INVALID => Reject::TokenInvalid,
         // 没带 / 带错 Authorization：我们的拼装 bug，重取无用，故不是 TokenInvalid。
@@ -353,6 +474,16 @@ pub(crate) fn classify_reject(code: i64, http: u16, reset_hdr: Option<u64>) -> R
         ),
         code::APP_TOKEN_INVALID => Reject::Permanent(
             "the app token is invalid (99991664): check the app status and the credential type (self-built vs marketplace)",
+        ),
+        // 回执的两个拼装面 bug：配错键名 / 请求头没带对。等与重取同样无用，
+        // 而且**重试只会一直一直失败**，所以调用方要据此熔断，不是排投。
+        code::REACT_EMOJI_INVALID => Reject::Permanent(
+            "emoji_type was rejected (231001): the configured key is not in Feishu's emoji table \
+             (the table is mixed-case: `Typing` and `OnIt` are valid, `TYPING` is not)",
+        ),
+        code::REACT_AUTH_TYPE | code::REACT_USER_ID_TYPE => Reject::Permanent(
+            "malformed reaction request (231013/231014): wrong AuthType, or a user_id_type we \
+             never send — our assembly bug",
         ),
         // 网关常在不带 body code 的情况下用 401/403 表达 token 过期——落 Unknown 就等于
         // 让出站起冷却而不是重取 token。真机口径未定，见设计 §6.4 / §8-3。
@@ -426,6 +557,25 @@ mod tests {
         assert_eq!(
             files_url(DOMAIN),
             "https://open.feishu.cn/open-apis/im/v1/files"
+        );
+    }
+
+    #[test]
+    fn reaction_endpoints_match_the_official_paths() {
+        // POST 与 GET 共用一条 URL（添加 / 列出），撤销必须带 reaction_id：
+        // 官方明确「只能删除由自己添加的表情回复」，所以撤销没有按 emoji 名撤的写法。
+        assert_eq!(
+            reactions_url(DOMAIN, "om_abc"),
+            "https://open.feishu.cn/open-apis/im/v1/messages/om_abc/reactions"
+        );
+        assert_eq!(
+            reaction_url(DOMAIN, "om_abc", "ZCaCIjUBVVWSrm5L-3ZTw4"),
+            "https://open.feishu.cn/open-apis/im/v1/messages/om_abc/reactions/ZCaCIjUBVVWSrm5L-3ZTw4"
+        );
+        // 域名尾斜杠同口径（回执 URL 也吃操作者配的 domain）。
+        assert_eq!(
+            reactions_url("https://open.feishu.cn/", "om_abc"),
+            "https://open.feishu.cn/open-apis/im/v1/messages/om_abc/reactions"
         );
     }
 
@@ -515,6 +665,26 @@ mod tests {
         let file: serde_json::Value =
             serde_json::from_str(&build_file_content("file_v2_x")).unwrap();
         assert_eq!(file, serde_json::json!({ "file_key": "file_v2_x" }));
+    }
+
+    #[test]
+    fn reaction_content_is_the_documented_single_field() {
+        // 官方请求体只有 reaction_type.emoji_type 一个路径；多带 operator_id 会撞 231006。
+        let body: serde_json::Value =
+            serde_json::from_str(&build_reaction_content("Typing")).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "reaction_type": { "emoji_type": "Typing" } })
+        );
+        assert_eq!(
+            body.as_object().map(|m| m.len()),
+            Some(1),
+            "请求体只许有一个顶层字段"
+        );
+        // 键名原样透传，不做大小写归一（官方表本身大小写混排）。
+        let upper: serde_json::Value =
+            serde_json::from_str(&build_reaction_content("THUMBSUP")).unwrap();
+        assert_eq!(upper["reaction_type"]["emoji_type"], "THUMBSUP");
     }
 
     #[test]
@@ -679,6 +849,56 @@ mod tests {
             assert!(
                 !matches!(got, Reject::RateLimited { .. }),
                 "code={code} must never read as retryable, got {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reaction_codes_split_by_remedy() {
+        // 回执族的分族口径与卡片出站同构：**等就好**的进 RateLimited，**等/重发/重启
+        // 同样无效**的进 NotWritable，**只有改配置或改代码能好**的进 Permanent。
+        // 表 ↔ 测试双向钉：`code` 模块里每个 REACT_* 常量都必须在这里出现一次。
+        for code in [
+            230110, 231002, 231003, 231004, 231005, 231008, 231017, 231018, 231019, 231020, 231021,
+            231022, 232009,
+        ] {
+            let got = classify_reject(code, 400, None);
+            assert!(
+                matches!(got, Reject::NotWritable(_)),
+                "code={code} must be NotWritable, got {got:?}"
+            );
+            // 429 不得把它们洗成可重试：处置互斥（设计 §6.4）。
+            let with_429 = classify_reject(code, 429, Some(30));
+            assert!(
+                matches!(with_429, Reject::NotWritable(_)),
+                "code={code} arrived with 429 and must still be NotWritable, got {with_429:?}"
+            );
+        }
+        // 配错 emoji_type 是配置 bug：重取 token 无用，起冷却同样无用。
+        assert!(
+            matches!(classify_reject(231001, 400, None), Reject::Permanent(_)),
+            "231001 must be Permanent"
+        );
+        for code in [231013, 231014] {
+            assert!(
+                matches!(classify_reject(code, 400, None), Reject::Permanent(_)),
+                "code={code} must be Permanent (our request-assembly bug)"
+            );
+        }
+        // 231015 说的是"上一个重复请求还在处理"，等一会儿再发就好。
+        assert!(
+            matches!(
+                classify_reject(231015, 400, None),
+                Reject::RateLimited { .. }
+            ),
+            "231015 must read as retryable"
+        );
+        // 刻意不进表的两个码必须落 Unknown，而不是被我们瞎猜成某个族。
+        for code in [231006, 231012] {
+            assert_eq!(
+                classify_reject(code, 400, None),
+                Reject::Unknown,
+                "code={code} is deliberately unmapped"
             );
         }
     }

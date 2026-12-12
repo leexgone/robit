@@ -425,6 +425,27 @@ pub struct FeishuBotConfig {
     /// Independent from `rate_limit.min_interval_ms`, which paces sends per chat.
     #[serde(default)]
     pub edit_min_interval_ms: Option<u64>,
+    /// Busy-state switch (default `true`). Feishu has **no native typing API**
+    /// (the documented `im/v1` method list has no such endpoint), so on this
+    /// platform the base's `set_typing` hook is rendered as an emoji reaction on
+    /// the inbound message that triggered the turn — added when a turn starts,
+    /// removed when it ends. It needs no extra scope (`im:message` already
+    /// covers it) and consumes no send quota, but unlike WeChat's typing it is
+    /// a visible, persistent decoration until removed. Set `false` to opt out.
+    #[serde(default)]
+    pub typing: Option<bool>,
+    /// Which reaction to add (`reaction_type.emoji_type`, default `Typing`).
+    /// Feishu's official emoji table is mixed-case — `Typing`, `OnIt`,
+    /// `OneSecond`, `THUMBSUP`, `DONE` are valid keys, `TYPING` is not (a wrong
+    /// key answers code 231001 and the adapter then disables the indicator).
+    #[serde(default)]
+    pub typing_emoji: Option<String>,
+    /// Safety fuse for a leaked badge, seconds (default 600; 0 = never expire).
+    /// A reaction does not expire on its own: if the process is killed mid-turn
+    /// the badge would stay on the user's message forever, so a lit badge is
+    /// removed after this hold even if no turn-end signal ever arrives.
+    #[serde(default)]
+    pub typing_hold_secs: Option<u64>,
 }
 
 /// Outbound rate-limit settings (`[channels.<x>_bot.rate_limit]`).

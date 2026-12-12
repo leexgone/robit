@@ -70,6 +70,11 @@ mod media;
 /// [`platform`]——同一个 trait 的 impl 块不能跨文件拆，那边按行转发过来。
 mod outbound;
 
+/// 回合回执表情：飞书没有原生 typing 接口，基座的 `set_typing` 在这一端渲染成
+/// 用户消息上的一枚表情回复（加/撤 + TTL 兜底 + 熔断）。
+/// 官方 im/v1 方法列表里确实没有 typing 端点，见模块头的证据与出处。
+mod ack;
+
 /// [`PlatformAdapter`](robit_chatbot::PlatformAdapter) 的飞书实现分两面。入站面是
 /// **事件映射、去重、事件泵里的媒体下载**，由 [`connect`] 接线
 /// （取走并消费两条通道 + 长连接重启 supervisor + C1 单实例告警）接上二进制入口；

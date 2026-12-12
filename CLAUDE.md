@@ -17,7 +17,7 @@
 | `crates/robit-tui` | 终端前端（`ratatui` + `crossterm`），crate 和二进制名均为 `robit`。实现 `Frontend` trait，依赖 `robit-agent` |
 | `crates/robit-gui` | 桌面 GUI 前端（React + Tauri v2），实现 `Frontend` trait。SQLite 持久化会话。依赖 `robit-agent` |
 | `crates/robit-chatbot` | 多会话 Bot 基础设施，提供 `PlatformAdapter` trait 和 `ChatbotManager`。QQ 和飞书等平台接入的共享基座。依赖 `robit-agent`、`robit-ai` |
-| `crates/robit-feishu` | 飞书前端，实现 `PlatformAdapter` trait（飞书开放平台企业自建应用，长连接收事件 + 卡片 JSON 2.0 interactive 卡片发消息 + `PATCH` 原地编辑 + HTTP 媒体上传下载），二进制名 `robit-feishu`。长连接协议层 vendored（`src/feishu_ws/`，feishu-ws 0.1.0，MIT OR Apache-2.0，见 VENDOR.md）；无需公网地址，但**同一 app_id 只能跑一个实例**（长连接集群模式不广播）。依赖 `robit-chatbot` |
+| `crates/robit-feishu` | 飞书前端，实现 `PlatformAdapter` trait（飞书开放平台企业自建应用，长连接收事件 + 卡片 JSON 2.0 interactive 卡片发消息 + `PATCH` 原地编辑 + HTTP 媒体上传下载 + 回合回执表情），二进制名 `robit-feishu`。长连接协议层 vendored（`src/feishu_ws/`，feishu-ws 0.1.0，MIT OR Apache-2.0，见 VENDOR.md）；飞书**没有原生 typing 接口**，`set_typing` 在这一端渲染成给触发消息贴一枚表情回复（`src/ack.rs`，见 `docs/robit-rfc-bot-typing-design.md` §15）；无需公网地址，但**同一 app_id 只能跑一个实例**（长连接集群模式不广播）。依赖 `robit-chatbot` |
 | `crates/robit-qq` | QQ 前端，实现 `PlatformAdapter` trait（QQ 官方 Bot WebSocket 网关 + HTTP 发消息），二进制名 `robit-qq`。依赖 `robit-chatbot` |
 | `crates/robit-wechat` | 微信前端，实现 `PlatformAdapter` trait（微信官方 iLink Bot 渠道，长轮询收消息 + HTTP 发消息 + CDN 媒体 AES 解密），二进制名 `robit-wechat`。协议层 vendored（`src/weixin_agent/`，weixin-agent 0.3.0+typing，MIT，见 VENDOR.md）；`robit-wechat login` 扫码换取长期 `bot_token`（存 `.robit/wechat-state.json`）。依赖 `robit-chatbot` |
 | `crates/robit-web` | Web 前端桥基座：`AgentEvent` 官方 JSON 序列化 schema（`WebEvent`）、broadcast 扇出 + 工具确认槽位的通用 `Frontend` 实现（`WebFrontend`）、消息注入与接线约定（`WebBridge`）。SSE/WS 编码留给宿主，无 HTTP 框架依赖。依赖 `robit-agent` |
@@ -271,6 +271,9 @@ app_id = "cli_xxxxxxxxx"
 app_secret = "${FEISHU_APP_SECRET}"    # 支持 ${ENV_VAR} 替换（robit-ai 侧逐字段接线，非递归）
 # domain = "https://open.larksuite.com"  # 缺省取 vendored 层常量 feishu_ws::FEISHU_DOMAIN（勿另写第二处常量）
 # edit_min_interval_ms = 250           # per-message 编辑节拍器，对齐"单条卡片更新 5 QPS"（**顶层键**，不在 rate_limit 子段里；**下限 50**，低于它一律钳到 50 并 WARN——配 0 等于关掉节拍器，每帧 flush 都打一发 PATCH 撞穿 5 QPS，而编辑失败不回落 send，症状是卡片冻住而不是报错）
+# typing = true                        # 回合"正在处理"状态开关（**顶层键**）。飞书**没有原生 typing 接口**，这个钩子在这一端渲染成给触发消息贴一枚表情回复：回合开始加、回合结束撤。权限零新增（`im:message` 已覆盖），且不占 per-chat 发送额度（reactions 是第四个配额域）
+# typing_emoji = "Typing"              # emoji_type 键名。官方表**大小写混排**（`Typing`/`OnIt`/`THUMBSUP` 是真值，`TYPING` 不在表内 ⇒ 撞 231001 后本进程熔断）。空白或未解析占位符回落缺省并 WARN，不为它挡启动
+# typing_hold_secs = 600               # 徽章悬挂上限（秒）。表情**不会自己过期**（与微信 sendtyping 相反），收尾信号丢了就永久挂着，所以靠这条兜底扫描 + 优雅下线清扫；`0` = 不过期。硬 kill / 断电仍会留残留，见 docs/robit-rfc-bot-typing-design.md §15.5
 
 [channels.feishu_bot.rate_limit]       # 出站反刷限流（缺省即启用，全部可选；键名复用 RateLimitSection 原生名）
 # enabled = true                       # 总开关

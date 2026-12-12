@@ -42,6 +42,18 @@ const FEISHU_EDIT_MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// 0 与 1ms 之间没有可用档位，所以直接给一个真实的最小节拍。
 const FEISHU_EDIT_MIN_INTERVAL_FLOOR: Duration = Duration::from_millis(50);
 
+/// 回执表情的默认键名：官方[表情文案说明](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce)
+/// 里语义正好是"正在输入"的那一个（`emoji_type` 大小写混排是真表，`TYPING` 不在表内）。
+const FEISHU_ACK_EMOJI: &str = "Typing";
+
+/// 回执徽章的最长悬挂时间（秒）。
+///
+/// 为什么需要这个兜底：飞书的表情回复**不会自己过期**（与微信 iLink 的 sendtyping 相反，
+/// 那边是客户端侧临时状态）。正常收尾会撤掉，但进程在回合中途被 `kill` / 断电时没人撤，
+/// 用户消息上就永久挂着一个 ⌨️。宁可 10 分钟后自己摘掉，也不要留下一个永久的假状态。
+/// 10 分钟覆盖得住绝大多数回合（`max_steps` 触顶也远短于此）。
+const FEISHU_ACK_HOLD: Duration = Duration::from_secs(600);
+
 /// 飞书自己的缺省出站预算（**不是** `ThrottleConfig::default()` 的微信 iLink 形状）。
 fn feishu_default_rate_limit() -> RateLimitSection {
     RateLimitSection {
@@ -91,6 +103,12 @@ pub struct FeishuConfig {
     pub throttle: ThrottleConfig,
     /// Per-message card-edit spacing (C8 单卡片 5 QPS).
     pub edit_min_interval: Duration,
+    /// 回合回执表情开关（配置键是 `typing`，见 [`crate::ack`] 为何在这一端改叫"回执表情"）。
+    pub ack_enabled: bool,
+    /// 用哪个 `emoji_type`。已经过 [`resolve_ack_emoji`] 归一（空白/未解析占位符回落默认）。
+    pub ack_emoji: String,
+    /// 徽章悬挂上限，`Duration::ZERO` = 不过期（只靠收尾撤销与下线清扫）。
+    pub ack_hold: Duration,
 }
 
 /// 手写 `Debug`（不用 derive）：`app_secret` 一律以 `[masked]` 呈现。
@@ -105,6 +123,9 @@ impl std::fmt::Debug for FeishuConfig {
             .field("domain", &self.domain)
             .field("throttle", &self.throttle)
             .field("edit_min_interval", &self.edit_min_interval)
+            .field("ack_enabled", &self.ack_enabled)
+            .field("ack_emoji", &self.ack_emoji)
+            .field("ack_hold", &self.ack_hold)
             .finish()
     }
 }
@@ -163,8 +184,42 @@ impl FeishuConfig {
             throttle: ThrottleConfig::from_section(&with_feishu_defaults(&section.rate_limit)),
             edit_min_interval,
             domain,
+            ack_enabled: section.typing.unwrap_or(true),
+            ack_emoji: resolve_ack_emoji(section.typing_emoji.as_deref()),
+            ack_hold: section
+                .typing_hold_secs
+                .map(Duration::from_secs)
+                .unwrap_or(FEISHU_ACK_HOLD),
         })
     }
+}
+
+/// 回执表情键名归一：空白与未解析的 `${ENV}` 占位符都回落默认值，并点名键名。
+///
+/// 这里**不报错**（与 `domain` 的占位符处置不同）：回执只是一个装饰性状态，为它挡住
+/// 启动是本末倒置。但也不能静默收下——配错键名的后果是每次回执都被平台以 231001 拒掉，
+/// 症状（"怎么没有正在输入"）离原因（"键名拼错"）很远，所以当场说清。
+fn resolve_ack_emoji(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return FEISHU_ACK_EMOJI.to_string();
+    };
+    let trimmed = raw.trim();
+    // 未解析的占位符不回显取值（里面可能是环境变量名，与 `domain` 同口径）。
+    if trimmed.starts_with("${") && trimmed.ends_with('}') {
+        tracing::warn!(
+            "channels.feishu_bot.typing_emoji 仍是未解析的 ${{ENV_VAR}} 占位符，按默认值 \
+             {FEISHU_ACK_EMOJI} 生效——设好那个变量，或直接把键名写成表情名"
+        );
+        return FEISHU_ACK_EMOJI.to_string();
+    }
+    if trimmed.is_empty() {
+        tracing::warn!(
+            "channels.feishu_bot.typing_emoji 是空串，按默认值 {FEISHU_ACK_EMOJI} 生效\
+             （要关掉回执表情请配 typing = false）"
+        );
+        return FEISHU_ACK_EMOJI.to_string();
+    }
+    trimmed.to_string()
 }
 
 /// `edit_min_interval_ms` 的下限钳制（评审 M-4）。

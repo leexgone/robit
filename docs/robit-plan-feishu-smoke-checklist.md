@@ -21,7 +21,7 @@
 |---|---|---|
 | P1 | 建**企业自建应用**（长连接仅自建应用支持，C1） | 应用类型必须是"企业自建应用"，商店应用直接不通 |
 | P2 | **添加"机器人"应用能力** | 缺这一步**根本收不到** `im.message.receive_v1`——事件订阅页勾上也没用。README 目前**没有**这一步（见 S13） |
-| P3 | 开通权限：`im:message`、`im:message.group_at_msg`（群 @）、`im:resource`（读消息资源，S2 用）、媒体上传所需 `im:resource` 写侧 | 缺 `im:resource` 时下载会返回权限类错误，**不是** 234004 |
+| P3 | 开通权限：`im:message`、`im:message.group_at_msg`（群 @）、`im:resource`（读消息资源，S2 用）、媒体上传所需 `im:resource` 写侧 | 缺 `im:resource` 时下载会返回权限类错误，**不是** 234004。S17 的回执表情**不新增权限**（官方写"开启任一权限即可"，`im:message` 已覆盖）——这是待真机确认的前提 |
 | P4 | 「事件与回调」→ 订阅方式选 **使用长连接接收事件** → 添加事件 `im.message.receive_v1` | 无需公网地址 |
 | P5 | `.env` 放 `FEISHU_APP_SECRET`；`config.toml` 写 `[channels.feishu_bot] app_id / app_secret = "${FEISHU_APP_SECRET}"` | 见 `README.cn.md:127-134` |
 | P6 | 打开日志文件：`[app] log_file = true`，日志落 `.robit/logs/robit-YYYY-MM-DD.log`（本地日期轮转） | 本清单每条"观测点"都指向日志行；无文件日志就只能靠控制台 |
@@ -463,6 +463,42 @@
   - 观察到"一条事件被两个实例都收到" → **推翻 C1 的集群不广播口径**，必须回填设计 §3-C1 与 CLAUDE.md 的单实例告警文案（`platform.rs::connect 的单实例 WARN 文案`），并重新评估 §6.8 触点里所有基于 C1 的裁定。
   - 观察到"第二个实例永远收不到任何事件" → 与 C1 一致（集群选路），无需改码；但要在 README 单实例警告里加一句"多实例不会负载均衡，只会随机丢消息"（`README.md:163`、`README.cn.md:145`）。
   - 同 `event_id` 出两个回合 → `dedup.rs` 窗口/容量或键取值（1.0 事件用 `uuid` 而非 `event_id`，C2）；`inbound_map.rs` 的键提取。
+
+---
+
+## S17. 回合回执表情（`typing`）：加得上、撤得掉、TTL 收得住
+
+（新增于 2026-12-12，实现见 `crates/robit-feishu/src/ack.rs`，设计见 `docs/robit-rfc-bot-typing-design.md` §15）
+
+- **操作步骤**
+  1. 缺省配置（`typing` 不写 = 开）发一句会想几秒的话，**立刻**看自己那条消息下面是否出现 ⌨️ 徽章，以及答案卡片出现后徽章是否消失。
+  2. 数一次回合的请求数：日志里应有且仅有 **1 发 POST + 1 发 DELETE**（`reaction-add` / `reaction-del` 两类归因）。
+  3. 群聊里让 A、B 先后各发一句：确认徽章分别挂在**各自那条**消息上，且 A 的回合结束不会把 B 的徽章撤掉（表按 chat 一份，群是同一个 chat ⇒ 观察实际行为是否可接受）。
+  4. 手动 `typing_emoji = "TYPING"`（故意写错大小写）重启：应看到**一条** WARN 点名键名并停用回执，之后日志里不再出现 `reaction-add`，且**收发一切正常**。
+  5. 配 `typing_hold_secs = 20`，发一句长任务（>20s），观察徽章是否在 20s 后被自己摘掉（此时回合还没结束）。
+  6. 配 `typing = false`：应零表情请求。
+  7. **残留实验**：回合进行中 `taskkill /F`（Windows）或 `kill -9`，重新进来后看那枚徽章是否还挂着（预期：**挂着**，这是已承认的边界，见 roadmap）。
+  8. 用户侧设置检查：用一个把机器人屏蔽/不在可用范围的账号发一句，看回的是哪个码。
+- **要钉死的事实**
+  - **只有 `im:message` 够不够**（我们的前提）。若加表情报 `231002` 而 `im:message` 确实已开并已发布版本 → 前提不成立，需把 `im:message.reactions:write_only` 写进 README 权限步骤。
+  - `Typing` 键名在 **PC / 移动 / 网页版**三端各自的渲染与 tooltip 文案（我们假定它是"正在输入"语义）。
+  - 同一条消息被同一 app **重复加同一 emoji**：计数 +1、幂等覆盖、还是报错（本地靠表去重，但真机行为决定"两个回合贴在同一句话上"会不会看起来像没撤干净）。
+  - 群聊里给**别人**的消息加表情是否撞 `231018`（消息对操作者不可见）。
+  - **哪些码属于会话级**（每回合都会白撞一次并 WARN）：`231019` / `231020` / `231021` / `231022` 实测归属，决定要不要做 roadmap 里那条"会话级抑制表"。
+  - `typing_hold_secs = 600` 是否够用：真实长回合（`max_steps = 20` + 慢工具）实测最长多久。
+  - 600s 兜底与"回合仍在跑"撞车的观感：TTL 先摘了、回合 30 秒后才结束——用户会不会以为机器人停了。
+- **观测点**
+  - 加/撤请求：日志归因串 `feishu reaction-add` / `feishu reaction-del`（`RejectCtx::what`）。
+  - 熔断（配错键名）：`WARN feishu: 加回执表情失败，判定为我们的配置/拼装问题，停用回执表情: ... emoji_type=...`。
+  - TTL 摘除：`DEBUG feishu: 回执徽章挂满 ... 主动撤除`。
+  - 下线清扫：`DEBUG feishu: shutdown 前清扫 N 枚回执徽章`。
+  - 加成功但没回 id（撤不掉的极端形态）：`WARN feishu: 加表情成功但响应里没有 reaction_id`。
+- **若不符要改哪里**
+  - 权限前提不成立 → 改 README 两处权限步骤 + CLAUDE.md 该段注释（不是改码）。
+  - 键名/渲染与预期不符 → 改 `config.rs` 的 `FEISHU_ACK_EMOJI` 缺省值（一行），并在 §15.2 表里订正。
+  - 600s 不合适 → 改 `FEISHU_ACK_HOLD`。
+  - 群聊"一个 chat 一枚徽章"不够用（要按消息分）→ 把 `ack.rs` 的表键从 `chat_id` 换成 `message_id`，并在 `handle_request` 里改判重口径；这是**本 crate 可自改**的，但要先想清楚基座只给了 `chat_id`（`set_typing(chat_id, ..)`），换键意味着同会话多回合各自贴徽章，观感更吵。
+  - 真机发现 `POST` 成功但 `DELETE` 常撞 `231003`（消息已撤回）→ 属正常竞态，`drop_reaction` 已按 debug 处理，别升级成 WARN。
 
 ---
 
