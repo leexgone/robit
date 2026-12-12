@@ -2351,7 +2351,10 @@ mod tests {
         assert_eq!(d.max_message_length, 2000);
         // Capability declarations (regression pin for QQ/Feishu/WeChat).
         assert!(!PlatformCaps::qq().supports_typing);
-        assert!(!PlatformCaps::feishu().supports_typing);
+        // 飞书没有 typing 端点，但 `set_typing` 在它那一端**有真实渲染**（表情回复徽章，
+        // `crates/robit-feishu/src/ack.rs`），所以这里是 true 而不是"顺手打开一个没实现的
+        // 钩子"。原来的钉子挡的正是后者，它现在的对应物是 `typing_enabled()` 的配置门。
+        assert!(PlatformCaps::feishu().supports_typing);
         assert!(PlatformCaps::wechat().supports_typing);
         assert!(PlatformCaps::qq().supports_edit);
         assert!(!PlatformCaps::wechat().supports_edit);

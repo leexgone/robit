@@ -23,7 +23,7 @@
 |---|---|---|
 | 微信 iLink | **有**：`ilink/bot/sendtyping`（Typing/Cancel），不产生聊天消息 | SDK `messaging/inbound.rs:141-171`、`api/client.rs:265-275` |
 | QQ 官方 Bot | **无**（"正在输入"是真人客户端间能力，不对 bot 开放） | QQ 开放平台 API 无对应端点 |
-| 飞书（计划） | **无** typing API；将来可用流式卡片 | — |
+| 飞书（计划） | ~~**无** typing API；将来可用流式卡片~~ → **无 typing API（已复核成立）**，改用**表情回复**渲染同一钩子 | 官方 im/v1 方法列表逐条核对 + §15 |
 
 另核实：iLink 的工具进度 item（类型 11/12）服务端接受但**微信客户端不渲染**（SDK `messaging/outbound_run.rs:28-42`，2026-08-13 生产实测五种线格式变体均无效）。微信面当前唯一可用的原生忙碌显示就是 typing。
 
@@ -46,7 +46,7 @@
 统一抽象的是**语义状态**："本聊天有一轮 agent 工作正在进行"。typing 只是该状态在微信的原生渲染；QQ 的增长消息、无原生能力平台的文字 hint 是同一语义的其他渲染。因此：
 
 - **生命周期归 chatbot 层**：只有 manager/frontend 看得见轮次边界（注入成功、TurnComplete、Error、确认等待）。
-- **渲染归平台 adapter**：微信委托 SDK client 级 typing（刷新节奏等策略仍在 robit）；QQ/飞书默认 no-op，**不承诺人人能显示 typing**。
+- **渲染归平台 adapter**：微信委托 SDK client 级 typing（刷新节奏等策略仍在 robit）；QQ 默认 no-op，**不承诺人人能显示 typing**。（2026-12-12 订正：飞书不再是 no-op，它用表情回复渲染同一钩子，见 §15；QQ 一侧结论不变。）
 - **best-effort 契约**：typing 是可选信号，任何失败只记日志，绝不影响答案投递；adapter 实现必须**立即返回**（内部 spawn），不得让 HTTP/节流排队阻塞 `on_event`。
 
 ### 2.2 架构分层（终态）
@@ -113,6 +113,7 @@ impl Default for PlatformCaps {
 ```
 
 - 取值：`qq()`（:133-147）/`feishu()`（:150-162）`supports_typing: false`；`wechat()`（:167-181）`true`。三个构造器改写为 `Self { ..., ..Default::default() }` 结构更新语法。
+  - **2026-12-12 订正**：`feishu()` 已翻成 `true`（表情回复渲染，§15）。这颗钉子当时的作用是**拦住"顺手打开一个没实现的东西"**——它现在仍然有效，只是判据换了：`supports_typing=true` 的含义是"钩子有可见效果"，而"该不该调用"由 `typing_enabled()` 的配置门决定。字段文档已按此改写（不再是 native ephemeral）。
 - **破坏面（已逐点核实）**：workspace 内字面量构造仅 7 处测试代码（`frontend.rs:573/819/867`、`confirmer.rs:262`、`outbound.rs:273/287/303`），同 PR 改为 `Default` + 字段覆写；`robit-qq`/`robit-wechat` 均经构造器（`qq()`/`wechat()`），不受影响。**下游自定义 adapter** 若字面量构造 `PlatformCaps` 会一次性编译失败，迁移见 §8。
 - 收益：caps 是持续生长的能力面，`#[non_exhaustive]` + `Default` 让**未来每次能力增补都不再是破坏变更**——本次是最后的破坏窗口。
 
@@ -459,7 +460,7 @@ v1 的 W-C（robit 内置协议客户端）虽不依赖上游排期，但把协�
 | `ChatbotFrontend` 增 `typing_enabled` pub 字段 + 私有 `typing_on` | 事实破坏（外部字面量构造失效） | 受支持构造路径是 `new()` + builder，文档明示；不另加 `non_exhaustive`（控制破坏面） |
 | `WechatBotConfig` 增 `typing` / `typing_refresh_secs` | 非破坏 | serde 可选字段，缺省行为同 0.5.1 |
 | `weixin-agent` 0.3 → 0.4 | 非破坏（上游纯增补） | 依赖号 bump；robit 既有调用不受影响 |
-| QQ / 飞书行为 | 零变化 | caps `supports_typing=false` + 默认 no-op；回归钉守住（§10） |
+| QQ / 飞书行为 | 零变化 | caps `supports_typing=false` + 默认 no-op；回归钉守住（§10）。**飞书那一半在 §15 被后续工作替换**（2026-12-12 起 `feishu()` = true）；QQ 不变 |
 
 **版本策略**：破坏项随下个 **0.6.0** 发布（0.x 阶段 minor 即不兼容位，与 cargo 语义一致）；CHANGELOG 明列 `PlatformCaps` 破坏与迁移示例。发版时按 CLAUDE.md 三处版本号流程执行。
 
@@ -556,7 +557,7 @@ v1 的 W-C（robit 内置协议客户端）虽不依赖上游排期，但把协�
 
 **后续：**
 
-1. 飞书流式卡片：实现同一 `set_typing` 钩子（渲染为卡片更新），生命周期零重写。
+1. ~~飞书流式卡片：实现同一 `set_typing` 钩子（渲染为卡片更新），生命周期零重写。~~ → **已实现，但渲染方式换了**（2026-12-12，§15）：落地的是**表情回复**而不是卡片更新。原因很实际——回合的第一个 PATCH 要等到第一帧正文才有，而用户问"它到底收没收到"恰恰发生在那之前；表情可以立刻贴上去、不占发送额度、也不往会话里塞新消息。流式卡片（CardKit `streaming_mode` + 逐字上屏）解决的是**另一个**问题（答案文本的打字机效果），仍留在后面第 2 档，未做。
 2. 探针数据支持时：`typing` 默认值翻转、刷新间隔调优、冷却联动。
 3. 上游若接受更大重构：`MessageContext` typing 与 client typing 的文档互链、`TypingStatus` 便利构造等（不阻塞本次）。
 
@@ -583,3 +584,168 @@ v1 的 W-C（robit 内置协议客户端）虽不依赖上游排期，但把协�
 4. **真机探针**（§11）→ 参数回填。
 5. **合入与发布**：上游 0.4.0 上架 → bump 依赖、删 patch → 合 main → 随 0.6.0 发布（默认关）。
 6. **默认值翻转**（另 PR，探针门禁通过后）。
+
+---
+
+## 15. 飞书落地（2026-12-12）：用表情回复渲染同一个钩子
+
+§1.2 当年给飞书留的是"无 typing API，将来可用流式卡片"。这次实现完了，但渲染方式换了，
+且换的理由值得记下来。基座那一侧（§3、§4）**零改动**——生命周期、去重、硬 abort 兜底灭灯
+全都是本 RFC 已完成的部分，飞书只是接上了 `set_typing` 这一个钩子。
+
+### 15.1 事实复核：飞书确实没有 typing 接口（原判断成立）
+
+两条独立证据：
+
+1. **官方穷举列表**。[消息概述](https://open.feishu.cn/document/server-docs/im-v1/introduction)
+   的「方法列表」按资源分组逐条列了 im-v1 的全部端点：消息管理（发送 / 批量发送 / 回复 / 编辑 /
+   撤回 / 批量撤回 / 转发 / 合并转发 / 转发话题 / 查询已读 / 历史消息 / 资源文件 / 指定消息内容 /
+   批量消息进度 ×2 / 添加跟随气泡）、图片、文件、消息卡片、表情回复、加急、Pin、URL 预览。
+   **其中没有 typing / 输入状态一类端点**。
+2. **三个互不相干的开源项目同一说法**：hermes-agent
+   [PR #6890](https://github.com/NousResearch/hermes-agent/pull/6890)（"Feishu does not provide a
+   native typing API"）、cherry-studio
+   [PR #14799](https://github.com/CherryHQ/cherry-studio/pull/14799)（"sendTypingIndicator was a
+   no-op because Feishu has no native typing API"）、octo-agent 直接把 `SendTyping` 的文档注释写成
+   "Feishu does not have a typing indicator API"。
+
+**一条被否决的反例**（记下来，免得下次又有人拿它来推翻本节）：QwenPaw issue
+[#895](https://github.com/agentscope-ai/QwenPaw/issues/895)/#896/#900 声称存在
+`POST /open-apis/im/v1/messages/{message_id}/typing`，参数 `typing_status` 0/1，"设置后 10 秒自动
+清除"。否决理由三条：同一篇文本被重复提交到三个 issue 号、通篇**没有任何文档链接**、与上面那条
+官方穷举列表直接冲突。判定为 AI 生成的 issue 正文，按"接口不存在"处理。
+
+> 如果真机验证推翻这个结论，正确的接法是把 §15.3 那个 transport 换掉——`add_reaction` /
+> `drop_reaction` 是唯一碰 HTTP 的地方，状态机一行不用改。
+
+同一轮顺手记下两个**相关但不是本用途**的官方能力，别混进这次的方案：
+
+- `POST /im/v1/messages/{message_id}/push_follow_up`「添加跟随气泡」：气泡挂在**机器人自己发的
+  消息**下方，用户点击或新消息到达即消失。做不了"收到即回执"（回执那一刻还没有 bot 消息），
+  但适合做答案下方的快捷追问入口。
+- [流式更新卡片](https://open.feishu.cn/document/uAjLw4CM/ukzMukzMukzM/feishu-cards/streaming-updates-openapi-overview)：
+  卡片 JSON 开 `config.streaming_mode = true`，再用 `PUT /cardkit/v1/cards/{card_id}/elements/{element_id}/content`
+  传全量文本，客户端自己算增量做打字机。这是 §13-1 原本的设想，解决的是**答案正文的上屏效果**，
+  不是"收没收到"。代价：先建卡片实体拿 `card_id`/`element_id`、多一类权限、且飞书 7.20–7.22
+  **不支持**自定义流式参数（7.23+ 才行）。留在下一档。
+
+### 15.2 选定的渲染：消息表情回复
+
+```text
+点亮  POST   {domain}/open-apis/im/v1/messages/{入站 msg_id}/reactions
+      body   {"reaction_type":{"emoji_type":"Typing"}}   → data.reaction_id
+撤销  DELETE {domain}/open-apis/im/v1/messages/{同一 msg_id}/reactions/{reaction_id}
+```
+
+| 面 | 口径 | 出处 |
+| --- | --- | --- |
+| 权限 | `im:message` **或** `im:message.reactions:write_only`，任一即可 | 官方 create/delete 页 |
+| 现有部署 | **零新增**：README 早就要求 `im:message`。**已真机确认**（2026-12-12，未加任何权限就能加/撤表情） | README.cn.md「为应用开通权限」一步 + 操作者真机 |
+| 频率 | 接口级 1000 次/分、50 次/秒 | 官方 create/delete 页 |
+| 配额域归属 | **第四个**域，与 per-chat 发送桶、per-message 编辑节拍都无关 | 因此 `RejectCtx::arms_send_bucket = false` |
+| 撤销约束 | 只能删自己加的 ⇒ 必须记住 `reaction_id` | 官方 delete 页「使用限制」 |
+| 挂不上去的情形 | 消息已撤回 / 系统消息 / 机器人不在会话 / 用户屏蔽 / 外部群无权限 / 不在可用范围 | 官方 create 页错误码表 |
+| 键名大小写 | 官方表**混排**：`Typing` `OnIt` `OneSecond` `EatingFood` 是标题式，`THUMBSUP` `DONE` 是全大写 | [表情文案说明](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message-reaction/emojis-introduce) |
+
+最后一条是个真陷阱：`TYPING` 看着更"像枚举"，但不在表里，会撞 `231001`。所以缺省值用
+`Typing`，并且**不**在代码里维护那张 180+ 项的白名单（抄成第二处真值源必然过时）——写错的代价
+交给分族：`231001` → `Permanent` → 熔断 + 一条点名键名的 WARN。
+
+### 15.3 唯一的架构偏离：一条通道 + 单写任务
+
+微信那侧（§6.3）是 `cells: Mutex<HashMap<..>>` + 每会话一个刷新循环 + `child_token`，
+因为它**必须**按节拍重发 sendtyping。飞书不需要刷新（表情一直挂着），但需要处理一个新交错：
+**`Set(false)` 到来时那次 POST 还在路上**——此时手里还没有 `reaction_id`，撤不了。
+沿用"每徽章一任务 + 共享表"的写法，就得引入代际号才能保证撤对代。
+
+这里改成：`set_typing` 只做一次 `channel.send`（零 await、零 HTTP），**所有状态归一条任务
+顺序处理**。单写者把交错问题变成顺序问题：`Set(true)` 排在 `Set(false)` 前面，工作任务就必然
+先拿到 `reaction_id` 再发 DELETE。于是——
+
+- 不需要代际号、不需要取消令牌、不需要给表加锁（表是任务局部变量）；
+- TTL 用 `select!` 里的一路 `interval` 扫表，而不是每徽章一个 `sleep`；
+- 下线清扫是同一路 `select!` 的关停分支（`CancellationToken`），先清徽章再退出。
+
+代价说清楚：一次 HTTP 延迟会顺延同一批里其它会话的回执命令。回执是装饰性旁路，
+顺延 200ms 无任何后果；而回合关键路径**完全不经过**这里（这才是要紧的那条）。
+
+### 15.4 生命周期（复用基座，一行没重写）
+
+| 事件 | 挂点（robit-chatbot） |
+| --- | --- |
+| 回合开始点亮 | `frontend.rs` `on_event` 首帧 |
+| `TextDelta` / `ToolStart` 期间再点亮 | 同处，由 `typing_on` 去重 ⇒ 适配器只收到一次跃迁 |
+| 回合完成 / 出错灭灯 | `frontend.rs` 收尾两处 |
+| 等人工确认时暂停 | `frontend.rs`（"等你点确认"不该显示成"我正在打字"） |
+| 硬 abort 代灭 | `manager.rs`（任务被停后 F1/F2 挂点永远不会跑，只能隔着 `Arc` 代它灭） |
+
+`no_inbound_anchor_sends_nothing` 是这套生命周期里唯一飞书自己加的判断：没有入站 `message_id`
+（宿主主动推送那类）就**不点亮**——不为了"看起来在忙"去新发一条消息，那正是 §2 反目标。
+
+### 15.5 三个必须承认的、与微信原生 typing 的差别
+
+1. **表情不会自己过期**。微信 sendtyping 是客户端侧临时状态，进程没了自然消失；这一枚是持久
+   装饰。三道收口：收尾撤销、优雅下线清扫、`typing_hold_secs`（缺省 600s）TTL 兜底。
+   真机（2026-12-12，缺省配置，正常收尾与错误收尾）观察到**徽章均随回合结束消失、无残留**，
+   说明主路径是"收尾撤销"，TTL 只是没被需要到的兜底。
+   **硬 `kill` / 断电仍会留残留**——这条**没有被真机证伪**（未做 kill -9 实验），本设计不假装解决：
+   根治要把 `(msg_id, reaction_id)` 持久化、下次启动补撤，已登记 roadmap。
+2. **它是会话内所有人可见的消息装饰**，不是只有输入框那一行。所以默认开但给了一键关
+   （`typing = false`）；群聊里每条被回答的消息下面会多一枚徽章。
+3. **不占发送额度，也不受发送节流保护**。它是第四个配额域，撞限时既不冷却发送也不冷却编辑
+   （`reaction_quota_never_arms_the_send_bucket` 钉住这条，与 PATCH 侧的变异测试 M1 同一纪律）。
+
+### 15.6 失败分族与熔断
+
+| 族 | 代表码 | 处置 | 为什么 |
+| --- | --- | --- | --- |
+| `Permanent` | 231001 / 231013 / 231014 | **进程内熔断**，零请求，一条 WARN 点名键名 | 重试永远不会好；不熔断就是每回合白撞两次 |
+| `NotWritable` | 231003 / 231002 / 231019 / 231022 … | 本次跳过，**不熔断** | 消息撤了 / 这个用户不行，不代表下一条也不行 |
+| `RateLimited` / `Unknown` / 传输层 | 231015 / 99991400 / 未识别 | 本次跳过，不熔断 | 瞬态 |
+
+两族**必须**分开：`bad_emoji_key_latches_off` 与 `barred_message_does_not_latch_off` 是一对反例。
+分族本身复用 `classify_reject` 那三族，没有为回执另立一套（新码的判断对发送/编辑同样成立）。
+
+### 15.7 配置面
+
+| 键 | 缺省 | 说明 |
+| --- | --- | --- |
+| `typing` | `true` | 开关。与微信同名同义，尽管渲染不同 |
+| `typing_emoji` | `Typing` | `emoji_type`。空白 / 未解析 `${ENV}` ⇒ 回落缺省 + WARN（**不**报错挡启动：为装饰性配置挡住启动本末倒置，但配错的后果是每次被 231001 拒，症状离原因很远，所以必须当场说） |
+| `typing_hold_secs` | `600` | TTL；`0` = 不过期（此时仍有下线清扫兜底） |
+
+### 15.8 测试与变异对照（本轮实测记录）
+
+`crates/robit-feishu/src/ack.rs` 的 10 条用例（全绿）：
+`ack_lights_on_turn_start_and_clears_on_turn_end`（含请求体逐字 + 撤销 URL 带 `reaction_id` +
+`content-type`）、`repeated_turn_start_adds_exactly_one_badge`、`no_inbound_anchor_sends_nothing`、
+`config_switch_gates_the_whole_feature`、`bad_emoji_key_latches_off`、`barred_message_does_not_latch_off`、
+`ttl_clears_badge_without_turn_end`、`shutdown_sweeps_lit_badge`、
+`reaction_quota_never_arms_the_send_bucket`、`caps_declare_the_hook_is_rendered`。
+点亮那条走**真实入站链路**（桥 → 泵 → 车道 → `record_inbound`）取 `message_id`，不手工插表。
+
+两次变异对照（改完即还原，还原后 SHA256 与变异前逐字节相同）：
+
+| 变异 | 预期 | 实测 |
+| --- | --- | --- |
+| `arms_send_bucket: false` → `true` | 只有额度隔离那条红 | 红，且报的是"表情的 429 不得冷却发送桶" |
+| 熔断条件 `AckFailure::Ours` → `Barred` | 两条反例同时红 | 红，两条都红（9 passed / 1 failed → 8 passed / 2 failed） |
+
+协议层另有 `reaction_endpoints_match_the_official_paths`（URL 字面量）、
+`reaction_content_is_the_documented_single_field`（请求体只有一个顶层字段）、
+`reaction_codes_split_by_remedy`（18 条码的分族 + 两条刻意不映射必须落 `Unknown`）。
+
+### 15.9 真机待钉项（新增，接 §11 那张表）
+
+**已钉（2026-12-12 操作者真机，缺省配置）**：权限前提（下列 3）与"收尾是否真的撤干净"（§15.5-1）。
+
+1. `Typing` 键名在 PC / 移动 / 网页版各端是否都渲染，以及 tooltip 文案是什么（我们假定是"正在输入"类）。
+2. 同一条消息上被同一 app 重复加**同一** emoji：是计数 +1、还是幂等覆盖？（本地靠表去重，真机行为值得知道——
+   它决定"两个回合贴在同一句话上"会不会看起来像没撤干净。）
+3. ~~只有 `im:message` 时加表情是否真的够（我们的前提）。若报 `231002` 而 `im:message` 确实已开，
+   则需补 `im:message.reactions:write_only`。~~ → **够了，已实测**：未新增任何权限即可加/撤。
+   别的租户若仍报 `231002`，应查可用范围 / 外部群配置，而不是往权限表里再加一项。
+4. 群聊里给**别人**的消息加表情会不会撞 `231018`（消息对操作者不可见）。
+5. 600s 这个 TTL 合不合用：`max_steps = 20` 的长回合 + 慢工具会不会真的顶到十分钟。（真机本轮**没触发过**
+   TTL，所以这条只是"没出问题"，不是"数值合适"的证据。）
+6. 硬 `kill` 后残留徽章的实际观感（决定 roadmap 里"启动补撤"那条要不要提前）——**仍未测**。

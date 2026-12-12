@@ -67,7 +67,17 @@ pub struct PlatformCaps {
     pub max_upload_size: u64,
     /// How progress hints should be delivered on this platform.
     pub progress_hints: HintPolicy,
-    /// Native ephemeral "busy/typing" status (e.g. WeChat iLink sendtyping).
+    /// The platform can render a "busy" signal for a chat when
+    /// [`PlatformAdapter::set_typing`] is called.
+    ///
+    /// **Descriptive of the hook's effect, not of one particular UI**: WeChat
+    /// answers with a native ephemeral indicator (iLink `sendtyping`, which the
+    /// client clears on its own), Feishu answers with a message-reaction badge
+    /// on the triggering inbound message (it has no typing endpoint at all, and
+    /// a reaction does not expire by itself — the adapter owns the TTL and the
+    /// shutdown sweep). Either way `set_typing` visibly does something; a
+    /// `false` here means the hook is a no-op (QQ).
+    ///
     /// Descriptive capability; the per-channel policy is
     /// [`PlatformAdapter::typing_enabled`].
     pub supports_typing: bool,
@@ -223,8 +233,14 @@ impl PlatformCaps {
             // §6.5：飞书有 per-chat 出站预算（§6.7 `rate_limit`），进度提示**可丢不可占额**
             // ⇒ BestEffort（QQ 有原地编辑所以是 Always，微信一条提示就是独立消息所以是 Off）。
             progress_hints: HintPolicy::BestEffort,
-            // C7/C8 无 typing API；流式卡片的"正在输入"感由 PATCH 自身提供。
-            supports_typing: false,
+            // 飞书**没有原生 typing 接口**（官方 im/v1 方法列表里没有 typing 端点），
+            // 但 `set_typing` 这条生命周期在这一端有真实渲染：回合开始给触发消息贴一枚
+            // 表情回复（`Typing`），收尾撤掉——`crates/robit-feishu/src/ack.rs`。
+            // 所以这里为 true：钩子**不是** no-op。差别要着说清（见 `supports_typing`
+            // 的文档）：微信那枚是客户端侧临时状态、进程死了自动没；这一枚是持久装饰，
+            // 靠 TTL 兜底与下线清扫收口，且它是会话内可见的消息装饰而非输入框提示。
+            // 改动 caps 取值是行为变更（C13），已进 CHANGELOG。
+            supports_typing: true,
             ..Default::default()
         }
     }
@@ -431,19 +447,23 @@ pub trait PlatformAdapter: Send + Sync + 'static {
         Self::capabilities().progress_hints
     }
 
-    /// Signal the chat's busy state (native "typing" indicator). Idempotent
-    /// and best-effort.
+    /// Signal the chat's busy state. Idempotent and best-effort.
     ///
     /// Contract:
     /// - Must return promptly: spawn internal work, never block on HTTP or
     ///   send-budget queues — callers sit on the turn's critical path.
-    /// - `active = true`: show the native busy indicator (the adapter owns
-    ///   any refresh cadence). `active = false`: cancel it. Repeated calls
-    ///   with the same value are no-ops.
+    /// - `active = true`: show the busy indicator (the adapter owns any refresh
+    ///   cadence and any cleanup it needs). `active = false`: cancel it.
+    ///   Repeated calls with the same value are no-ops.
     /// - Failures are logged by the adapter, never surfaced as turn errors.
     ///
-    /// Default: no-op. Platforms without a native indicator (QQ, Feishu)
-    /// keep their existing behavior exactly.
+    /// What "the indicator" *is* belongs to the platform: WeChat sends the
+    /// native ephemeral `sendtyping`; Feishu has no typing endpoint at all and
+    /// decorates the triggering inbound message with a reaction instead (so it
+    /// must also own a TTL — a reaction never expires on its own). QQ has no
+    /// rendering at all and keeps the default no-op.
+    ///
+    /// Default: no-op.
     async fn set_typing(&self, _chat_id: &str, _active: bool) -> Result<()> {
         Ok(())
     }
