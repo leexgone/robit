@@ -6,6 +6,12 @@
 
 > 历史版本（v0.1.16 及更早）未回溯记录，自 v0.1.17 起维护。发版流程见 `CLAUDE.md` 的「发版流程」一节。
 
+## [Unreleased]
+
+### Changed
+
+- **robit-agent / 自定义 Agent 提示词文件改名为 `AGENTS.md`（旧名 `agent.md` 仍兼容）**：文件名从 `<scope>/.robit/prompts/agent.md` 改为 `<scope>/.robit/prompts/AGENTS.md`，与业界通用的 `AGENTS.md` 约定对齐，用户在项目里放的那个文件更可能被别的工具同样认出。查找按**目录作用域**逐个尝试两个名字（公开常量 `robit_agent::prompt::AGENT_PROMPT_FILE` / `LEGACY_AGENT_PROMPT_FILE`，见 `prompt.rs` 常量头注释）：项目本地先于全局，同一目录内新名先于旧名。**刻意不是**「新名在两个作用域上都压过旧名」——那样用户在全局目录新增一个 `AGENTS.md`，会悄悄盖掉项目里原有的 `agent.md` 人格，而覆盖关系本应由目录决定。只有旧名的安装行为逐字节不变（读到旧名时记一条 `INFO` 提示改名，不是 `WARN`：旧名没有坏，只是过时）；大小写不敏感的文件系统（Windows、macOS 默认卷）上两个名字本就是同一个文件，迁移等于重命名。`[app.bot] system_prompt` / `system_prompt_file` 的优先级链不变，仍高于文件查找。pin `custom_prompt_overrides_file_lookup_and_keeps_system_part`、`legacy_agent_md_is_still_loaded`、`prompt_files_are_read_from_the_prompts_dir_only`，以及只在 Linux 跑的 `agents_md_wins_over_legacy_agent_md_in_the_same_scope`（大小写敏感才谈得上同目录内谁优先）。
+
 ## [0.14.0] - 2026-12-12
 
 > 本批含**基座能力位取值变更**（`robit-chatbot`）。设计 C13：caps 是类型级快照、运行期切不了，嵌入方必读本节。

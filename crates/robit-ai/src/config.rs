@@ -491,7 +491,7 @@ pub struct BotConfig {
     /// Custom confirm/reject keywords.
     pub confirm_keywords: Option<ConfirmKeywordsConfig>,
     /// Host-provided persona prompt string (highest priority; overrides both
-    /// `system_prompt_file` and the `agent.md` file lookup).
+    /// `system_prompt_file` and the `AGENTS.md` file lookup).
     pub system_prompt: Option<String>,
     /// Path to a host-provided persona prompt file, relative to the working
     /// directory or absolute. Used when `system_prompt` is not set.

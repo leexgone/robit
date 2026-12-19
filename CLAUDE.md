@@ -111,7 +111,7 @@
     |   |-- memory/robit.db           # 启用 global_storage 后的 GUI 会话数据库；同上，memory_mode = "file" 时存放记忆文件
     |   |-- skills/                   # 全局技能目录
     |   |-- prompts/                  # 自定义提示词目录
-    |       |-- system.txt            # 自定义系统提示词（可选）
+    |       |-- AGENTS.md             # 自定义 Agent 提示词（可选；项目本地 .robit/prompts/AGENTS.md 优先，旧名 agent.md 仍兼容）
 ```
 
 ### config.toml 结构
@@ -298,7 +298,7 @@ auto_approve = false                   # 自动批准工具调用（覆盖 app.a
 confirm_timeout_secs = 60              # 工具确认超时（秒）
 session_timeout_minutes = 30           # 空闲会话过期（分钟）
 instance_id = ""                       # 会话实例命名空间：同平台多实例共享同一 working_dir/库时各配不同值，避免 chat_id 撞名劫持会话（默认 "" 单实例）
-system_prompt = ""                     # 宿主人格提示词字符串（优先级最高，覆盖 system_prompt_file 与 agent.md 查找；不配置行为不变）
+system_prompt = ""                     # 宿主人格提示词字符串（优先级最高，覆盖 system_prompt_file 与 AGENTS.md 查找；不配置行为不变）
 system_prompt_file = ""                # 宿主人格提示词文件路径（相对 working_dir 或绝对），system_prompt 未配置时生效
 
 [app.bot.media]                        # 入站 media/ 目录保留策略（可选，缺省全 off 维持现行为）

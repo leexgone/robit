@@ -593,7 +593,7 @@ cwd/.robit/skills/        ← 项目技能（高优先级，同名覆盖全局�
 
 ```txt
 ┌─────────────────────────────────────┐
-│  1. Agent 提示词（身份与工作方式）    │  ← agent.md（用户可自定义）
+│  1. Agent 提示词（身份与工作方式）    │  ← AGENTS.md（用户可自定义）
 ├─────────────────────────────────────┤
 │  2. 技能清单（Available Skills）     │  ← 根据启用的技能动态注入
 ├─────────────────────────────────────┤
@@ -649,17 +649,24 @@ cwd/.robit/skills/        ← 项目技能（高优先级，同名覆盖全局�
 
 ```txt
 # 优先级顺序（高→低）：
-{cwd}/.robit/prompts/agent.md    ← 项目本地（最高优先级）
-~/.robit/prompts/agent.md         ← 全局配置
+{cwd}/.robit/prompts/AGENTS.md    ← 项目本地（最高优先级）
+{cwd}/.robit/prompts/agent.md     ← 项目本地旧名（兼容）
+~/.robit/prompts/AGENTS.md        ← 全局配置
+~/.robit/prompts/agent.md         ← 全局旧名（兼容）
 ```
 
-- **存在**：读取用户自定义 agent.md，自动追加系统内置提示词
-- **不存在**：使用默认 agent.md + 系统内置提示词
+- **存在**：读取用户自定义 AGENTS.md，自动追加系统内置提示词
+- **不存在**：使用内置默认提示词（`crates/robit-agent/prompts/default.md`）+ 系统内置提示词
+
+**命名迁移（兼容旧版）**：该文件原名 `agent.md`，现改名为 `AGENTS.md`。查找按**目录作用域**逐个尝试两个名字——
+项目本地目录先于全局目录，同一目录内 `AGENTS.md` 先于 `agent.md`。因此只有旧名的安装行为完全不变，
+且旧名不会因为新名出现在全局目录而被悄悄覆盖；读到旧名时记一条 `INFO` 日志提示改名。
+大小写不敏感的文件系统（Windows、macOS 默认卷）上两个名字指向同一个文件，迁移只是重命名，无需改配置。
 
 提示词结构：
 
 ```txt
-[Agent 提示词]   ← 用户可自定义（agent.md）
+[Agent 提示词]   ← 用户可自定义（AGENTS.md）
     ↓
 [系统提示词]     ← 内置固定，自动追加（system.md）
   ├── Available Skills

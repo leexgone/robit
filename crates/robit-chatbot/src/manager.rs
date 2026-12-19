@@ -155,7 +155,8 @@ pub struct ChatbotManager<T: PlatformAdapter> {
     /// default `""`); separates same-platform instances sharing one DB (H4).
     namespace: String,
     /// Host-provided persona prompt (config `[app.bot] system_prompt` /
-    /// `system_prompt_file`); `None` keeps the `agent.md` file lookup.
+    /// `system_prompt_file`); `None` keeps the `AGENTS.md` file lookup
+    /// (legacy `agent.md` is still accepted).
     custom_prompt: Option<String>,
     /// Retention policy for the inbound `media/` directory (default off).
     media_retention: MediaRetentionConfig,
@@ -1657,7 +1658,8 @@ async fn rotate_media(media_dir: &std::path::Path, retention: &MediaRetentionCon
 
 /// Resolve the host-provided persona prompt (H6):
 /// `system_prompt` string > `system_prompt_file` contents > `None`
-/// (the Agent then falls back to the `agent.md` file lookup, unchanged).
+/// (the Agent then falls back to the `AGENTS.md` file lookup, unchanged;
+/// the legacy `agent.md` name is still read by that lookup).
 fn resolve_custom_prompt(bot: Option<&BotConfig>, working_dir: &std::path::Path) -> Option<String> {
     let bot = bot?;
     if let Some(prompt) = &bot.system_prompt {
@@ -1670,7 +1672,7 @@ fn resolve_custom_prompt(bot: Option<&BotConfig>, working_dir: &std::path::Path)
         match std::fs::read_to_string(&path) {
             Ok(content) => return Some(content),
             Err(e) => tracing::warn!(
-                "Failed to read system_prompt_file {}: {}; falling back to agent.md lookup",
+                "Failed to read system_prompt_file {}: {}; falling back to AGENTS.md lookup",
                 path.display(),
                 e
             ),

@@ -17,6 +17,20 @@ const DEFAULT_AGENT_PROMPT: &str = include_str!("../prompts/default.md");
 /// JSON Schema.
 const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
 
+/// Current name of the user-editable agent prompt file, looked up under
+/// `<scope>/.robit/prompts/`.
+pub const AGENT_PROMPT_FILE: &str = "AGENTS.md";
+
+/// Legacy name of the same file, kept working for backward compatibility.
+/// A directory that only has `agent.md` behaves exactly as before the rename.
+pub const LEGACY_AGENT_PROMPT_FILE: &str = "agent.md";
+
+/// Lookup order inside one scope: the current name first, then the legacy one.
+/// The two names are tried **per scope**, so a project-local legacy `agent.md`
+/// still overrides a global `AGENTS.md` — the rename never silently changes
+/// which directory wins.
+const AGENT_PROMPT_FILES: &[&str] = &[AGENT_PROMPT_FILE, LEGACY_AGENT_PROMPT_FILE];
+
 pub struct PromptBuilder {
     custom_prompt: Option<String>,
 }
@@ -27,7 +41,7 @@ impl PromptBuilder {
     }
 
     /// Create PromptBuilder with an explicit host-provided agent prompt,
-    /// bypassing the `agent.md` file lookup entirely. Used by hosts that keep
+    /// bypassing the `AGENTS.md` file lookup entirely. Used by hosts that keep
     /// persona assets outside `<working_dir>/.robit/prompts/` (H6). The
     /// built-in system part (Skills/Environment/Memory) is still appended.
     pub fn with_custom_prompt(prompt: String) -> Self {
@@ -38,13 +52,15 @@ impl PromptBuilder {
 
     /// Create PromptBuilder with a specific working directory to check for
     /// project-local custom prompt.
-    /// Priority: {cwd}/.robit/prompts/agent.md > ~/.robit/prompts/agent.md
+    ///
+    /// Priority (highest first):
+    /// 1. `{cwd}/.robit/prompts/AGENTS.md`
+    /// 2. `{cwd}/.robit/prompts/agent.md` — legacy name, still supported
+    /// 3. `~/.robit/prompts/AGENTS.md`
+    /// 4. `~/.robit/prompts/agent.md` — legacy name, still supported
     pub fn with_working_dir(working_dir: Option<&Path>) -> Self {
-        // Check project-local prompt first (higher priority)
-        let local_prompt = working_dir.and_then(|cwd| {
-            let path = cwd.join(".robit/prompts/agent.md");
-            std::fs::read_to_string(&path).ok()
-        });
+        // Check the project-local scope first (higher priority).
+        let local_prompt = working_dir.and_then(Self::read_agent_prompt);
 
         if local_prompt.is_some() {
             return Self {
@@ -53,20 +69,44 @@ impl PromptBuilder {
         }
 
         // Fallback to global prompt
-        let global_prompt = dirs::home_dir().and_then(|home| {
-            let path = home.join(".robit/prompts/agent.md");
-            std::fs::read_to_string(&path).ok()
-        });
+        let global_prompt = dirs::home_dir().and_then(|home| Self::read_agent_prompt(&home));
 
         Self {
             custom_prompt: global_prompt,
         }
     }
 
+    /// Read the user-editable agent prompt from `<base>/.robit/prompts/`,
+    /// trying [`AGENT_PROMPT_FILE`] before [`LEGACY_AGENT_PROMPT_FILE`].
+    ///
+    /// Returns `None` when neither file exists (or neither can be read). On
+    /// case-insensitive filesystems both names resolve to the same file, so
+    /// the first candidate wins and the legacy one never gets a chance to log.
+    fn read_agent_prompt(base: &Path) -> Option<String> {
+        let dir = base.join(".robit/prompts");
+        for name in AGENT_PROMPT_FILES {
+            let path = dir.join(name);
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if *name == LEGACY_AGENT_PROMPT_FILE {
+                tracing::info!(
+                    "Loaded agent prompt from legacy {}; rename it to {} \
+                     (both names are supported, {} takes priority)",
+                    path.display(),
+                    AGENT_PROMPT_FILE,
+                    AGENT_PROMPT_FILE,
+                );
+            }
+            return Some(content);
+        }
+        None
+    }
+
     /// Build the complete system prompt.
     ///
     /// The prompt is composed of:
-    /// 1. Agent prompt (user-provided from agent.md, or default from default.md)
+    /// 1. Agent prompt (user-provided from AGENTS.md, or default from default.md)
     /// 2. System prompt (Skills, Environment, Memory) - automatically appended,
     ///    defined in system.md (built-in, never overridden by users)
     ///
@@ -178,16 +218,16 @@ mod tests {
     }
 
     #[test]
-    fn custom_prompt_overrides_agent_md_lookup_and_keeps_system_part() {
+    fn custom_prompt_overrides_file_lookup_and_keeps_system_part() {
         let tmp = tempfile::TempDir::new().unwrap();
         let prompts_dir = tmp.path().join(".robit/prompts");
         std::fs::create_dir_all(&prompts_dir).unwrap();
-        std::fs::write(prompts_dir.join("agent.md"), "PROJECT PERSONA").unwrap();
+        std::fs::write(prompts_dir.join(AGENT_PROMPT_FILE), "PROJECT PERSONA").unwrap();
         let settings =
             resolve_memory_settings(&config_with_memory_mode(MemoryMode::Off), tmp.path())
                 .unwrap();
 
-        // Host-provided prompt wins over the project-local agent.md.
+        // Host-provided prompt wins over the project-local AGENTS.md.
         let overridden = PromptBuilder::with_custom_prompt("HOST PERSONA".to_string())
             .build_system_prompt(&[], tmp.path(), &settings);
         assert!(overridden.starts_with("HOST PERSONA"));
@@ -200,5 +240,68 @@ mod tests {
             .build_system_prompt(&[], tmp.path(), &settings);
         assert!(default.starts_with("PROJECT PERSONA"));
         assert!(default.contains("## Environment"));
+    }
+
+    /// Backward compatibility: an install that still has only the pre-rename
+    /// `agent.md` keeps working unchanged.
+    ///
+    /// On case-insensitive filesystems the first candidate (`AGENTS.md`) opens
+    /// the same file, so this pins the content rather than which name matched.
+    #[test]
+    fn legacy_agent_md_is_still_loaded() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prompts_dir = tmp.path().join(".robit/prompts");
+        std::fs::create_dir_all(&prompts_dir).unwrap();
+        std::fs::write(prompts_dir.join(LEGACY_AGENT_PROMPT_FILE), "LEGACY PERSONA").unwrap();
+        let settings =
+            resolve_memory_settings(&config_with_memory_mode(MemoryMode::Off), tmp.path())
+                .unwrap();
+
+        let prompt = PromptBuilder::with_working_dir(Some(tmp.path()))
+            .build_system_prompt(&[], tmp.path(), &settings);
+        assert!(prompt.starts_with("LEGACY PERSONA"));
+        assert!(prompt.contains("## Environment"));
+    }
+
+    /// Inside one scope the new name wins over the legacy one.
+    ///
+    /// Only meaningful on a case-sensitive filesystem — elsewhere the two names
+    /// are one file and there is nothing to prioritize.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agents_md_wins_over_legacy_agent_md_in_the_same_scope() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prompts_dir = tmp.path().join(".robit/prompts");
+        std::fs::create_dir_all(&prompts_dir).unwrap();
+        std::fs::write(prompts_dir.join(AGENT_PROMPT_FILE), "NEW PERSONA").unwrap();
+        std::fs::write(prompts_dir.join(LEGACY_AGENT_PROMPT_FILE), "LEGACY PERSONA").unwrap();
+        let settings =
+            resolve_memory_settings(&config_with_memory_mode(MemoryMode::Off), tmp.path())
+                .unwrap();
+
+        let prompt = PromptBuilder::with_working_dir(Some(tmp.path()))
+            .build_system_prompt(&[], tmp.path(), &settings);
+        assert!(prompt.starts_with("NEW PERSONA"));
+        assert!(!prompt.contains("LEGACY PERSONA"));
+    }
+
+    /// Both names are file names, not paths: the lookup stays scoped to
+    /// `<base>/.robit/prompts/`.
+    #[test]
+    fn prompt_files_are_read_from_the_prompts_dir_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".robit")).unwrap();
+        std::fs::write(tmp.path().join("AGENTS.md"), "ROOT PERSONA").unwrap();
+        std::fs::write(tmp.path().join(".robit/agent.md"), "WRONG DIR").unwrap();
+        let settings =
+            resolve_memory_settings(&config_with_memory_mode(MemoryMode::Off), tmp.path())
+                .unwrap();
+
+        // Nothing under .robit/prompts/, so the project scope misses and the
+        // builder falls through to the global scope / built-in default.
+        let prompt = PromptBuilder::with_working_dir(Some(tmp.path()))
+            .build_system_prompt(&[], tmp.path(), &settings);
+        assert!(!prompt.starts_with("ROOT PERSONA"));
+        assert!(!prompt.contains("WRONG DIR"));
     }
 }
