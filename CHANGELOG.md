@@ -575,10 +575,35 @@ IM 出站 Markdown 表格投影（子木第七轮移交 R17）。需求移交件
 
 > 上述后两条共同导致了「万象生图请求被拦截无响应、智能体得不到超时提醒」的现场现象：截断 panic 发生在异步生图任务里，而该任务无 panic 兜底，于是静默死掉、永不回报。
 
-[Unreleased]: https://github.com/leexgone/robit/compare/v0.1.24...HEAD
+[Unreleased]: https://github.com/leexgone/robit/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/leexgone/robit/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/leexgone/robit/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/leexgone/robit/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/leexgone/robit/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/leexgone/robit/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/leexgone/robit/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/leexgone/robit/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/leexgone/robit/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/leexgone/robit/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/leexgone/robit/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/leexgone/robit/compare/v0.5.1...v0.6.0
+[0.5.1]: https://github.com/leexgone/robit/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/leexgone/robit/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/leexgone/robit/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/leexgone/robit/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/leexgone/robit/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/leexgone/robit/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/leexgone/robit/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/leexgone/robit/compare/v0.1.29...v0.2.0
+[0.1.29]: https://github.com/leexgone/robit/compare/v0.1.28...v0.1.29
+[0.1.28]: https://github.com/leexgone/robit/compare/v0.1.27...v0.1.28
+[0.1.27]: https://github.com/leexgone/robit/compare/v0.1.26...v0.1.27
+[0.1.26]: https://github.com/leexgone/robit/compare/v0.1.25...v0.1.26
+[0.1.25]: https://github.com/leexgone/robit/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/leexgone/robit/compare/v0.1.23...v0.1.24
 [0.1.23]: https://github.com/leexgone/robit/compare/v0.1.22...v0.1.23
 [0.1.22]: https://github.com/leexgone/robit/compare/v0.1.21...v0.1.22
+[0.1.21]: https://github.com/leexgone/robit/compare/v0.1.20...v0.1.21
 [0.1.20]: https://github.com/leexgone/robit/compare/v0.1.19...v0.1.20
 [0.1.19]: https://github.com/leexgone/robit/compare/v0.1.18...v0.1.19
 [0.1.18]: https://github.com/leexgone/robit/compare/v0.1.17...v0.1.18
