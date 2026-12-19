@@ -347,7 +347,9 @@ reject = ["取消", "拒绝", "no", "n", "reject", "cancel", "deny"]
 ### 步骤
 
 1. 改版本号（上述三处）+ `cargo check` 更新 `Cargo.lock`。
-2. 更新 `CHANGELOG.md`：把 `[Unreleased]` 下积累的变更归入新版本条目。
+2. 更新 `CHANGELOG.md`：把 `[Unreleased]` 下积累的变更归入新版本条目（节名改成 `## [X.Y.Z] - YYYY-MM-DD`）。**然后补两件事，都容易漏**：
+   - 在文件头重新加一个空的 `## [Unreleased]` 占位节，否则下一批变更无处落；
+   - 在底部 compare link 引用块顶部加 `[X.Y.Z]: https://github.com/leexgone/robit/compare/v<上一版>...vX.Y.Z`，并把 `[Unreleased]` 那行的基线改到本版。漏了这条定义，该版本标题在 GitHub 上渲染成字面量 `[0.15.0]` 而不是链接——0.2.x ~ 0.15.x 共 25 个标题曾这样断掉（修复见 `bfb4db9`；链式基线取「文档里相邻的上一版」，最旧的 `[0.1.17]` 落到 `v0.1.16`）。
 3. 提交：`chore(release): bump version to X.Y.Z`（版本号 + `Cargo.lock` + `CHANGELOG.md` 一起）。
 4. `git push origin main`。
 5. 打 annotated tag 并推送（触发 CI）：`git tag -a vX.Y.Z -m "Release vX.Y.Z"`，再 `git push origin vX.Y.Z`。
