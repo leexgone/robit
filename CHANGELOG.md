@@ -6,6 +6,23 @@
 
 > 历史版本（v0.1.16 及更早）未回溯记录，自 v0.1.17 起维护。发版流程见 `CLAUDE.md` 的「发版流程」一节。
 
+## [0.16.0] - 2026-12-19
+
+> ⚠️ 本批只有一个变更，但它改的是**下游构建门槛**而非 API：edition 2024 要求 cargo ≥ 1.85，而本仓库的实际 API 下限是 1.91（见下）。嵌入 `robit-ai` / `robit-agent` / `robit-chatbot` / `robit-web` 的第三方宿主，工具链低于 1.91 就取不到本版；**公开 API 零破坏**，无需改调用代码。这也是按 minor 而非 patch 发版的原因。
+
+### Changed
+
+- **全仓库 Rust edition 2021 → 2024**：9 个成员 crate 全都写 `edition.workspace = true`，所以切换只落在根 `Cargo.toml` 的 `[workspace.package]` 一行。CI 与 `rust-toolchain` 均无钉版（`release.yml` 用 `dtolnay/rust-toolchain@stable`），本机 `rustc 1.100.1`，门槛天然满足。
+  **编译器报出来的破坏点只有一类**：`std::env::set_var` / `remove_var` 在 2024 是 `unsafe fn`（环境变量是进程级全局状态，与其它线程的并发读、尤其 C 侧 `getenv` / FFI 构成数据竞争）。14 处调用逐个包 `unsafe { }`，并按各自的真实前提写 `SAFETY:` 注释，不是一句「我知道我在干什么」：生产代码只有一处——`robit-ai/src/config.rs` 的 `load_env_from` 用 dotenvy 灌 `.env`（原 :667），它的依据是**只在各宿主启动最早期被调用一次**（`load_config` 第一步，:582；四个 bot/TUI 宿主都在 `main` 开头调，GUI 在 `fn main` 里），此刻只有 tokio 运行时骨架、无第三方库读环境。`robit-ai/src/logging.rs` 四处（`RUST_LOG` 相关）的依据更强：这些用例本就持 `env_guard()` 互斥锁串行化整个函数体，**正是该规则要求的「无并发读写方」前提**（锁的由来见 :832 注释）。`robit-feishu/src/config.rs` 两处（含 `EnvFixture::drop` 的清理）的依据是变量名在本模块内用例独占、只删自己设过的那一个。
+  其余 2024 破坏面**在本仓库不存在**，已逐条核过而非「大概没有」：无 `gen` 标识符（2024 保留字）、无 `static mut`（`static_mut_refs`）、无 `unsafe fn`（`unsafe_op_in_unsafe_fn` 转 warn 会污染 vendored 层）、RPIT 隐式生命周期捕获规则的改动没撞上（`feishu_ws/client.rs:195` 的 `impl Future` 在参数位置，不受该规则约束）。
+- **新增 `[workspace.package] rust-version = "1.91"`，9 个成员经 `rust-version.workspace = true` 继承**：写 1.91 而不是 edition 2024 自身的门槛 1.85，是因为代码早已使用 `str::floor_char_boundary`（`robit-agent/src/image_gen.rs:617`，1.91 才稳定）——**换句话说这次升级没有提出任何新的工具链要求，真实 MSRV 早就在 1.91**，edition 2024 的 1.85 不是约束项。若按 1.85 声明，clippy 的 `incompatible_msrv` 会逐条点名 4 处（`image_gen.rs:617`、`lock.rs:205/214`、`robit-tui/src/ui.rs:92`）；写实际值后归零。另外成员必须显式继承，否则 `[workspace.package]` 里这个字段是「unused field」警告。crates.io 从此展示真实 MSRV 元数据，cargo < 1.85 的下游拿到的也是一句人话而不是「feature `edition2024` is required」。
+
+### Notes
+
+- **一类编译器抓不到的静默语义变化，已人工复核**：2024 起 `if let` / `while let` 的 scrutinee **临时量在条件求值完即析构**，不再活到整个 block 末尾（2021 会延到语句结束）。仓库有 9 处 `if let … = …lock()` 形态，逐个核过：绑定的都是 owned 值（如 `robit-chatbot/src/manager.rs:1776` 的 `pop_front()` 返回 `Option<Event>`），或 guard 本身由模式绑定（`if let Ok(mut guard) = …`，两版一致），因此不存在「借用了临时量里的数据」这种 2024 下会编译失败的形状，行为最多是锁更早释放。**后续再加这类写法时留意**：若 `reason()` 一类返回引用到被 guard 守护的数据，2024 会直接拒编译，那是正确信号，别用 `#[allow]` 绕。
+- **let 链解锁了 41 条 clippy `collapsible_if` 建议**（2021 基线只有 1 条）：`if let x { if let y { … } }` 现在可以合成 `if let x && let y`。这是新 edition 带来的**可选清理机会**，不是回归，本次刻意没做——41 处散布在 7 个 crate，混进本批会让「一行 edition + 一类 unsafe」的审查面膨胀成一次大重构。**一个有用的巧合**：这 41 处一条都不落在 vendored 的 `crates/robit-feishu/src/feishu_ws/` 与 `crates/robit-wechat/src/weixin_agent/` 目录内，所以将来跑 `cargo clippy --fix` 不会破坏与上游的逐字一致性（vendored 层是按 diff 维护的，见各自 VENDOR.md）。
+- **验证**：`cargo check --workspace --all-targets` 干净（0 warning 0 error）；`cargo test --workspace` 全绿；clippy 与 edition 2021 基线**逐条对比**（同 flag、按消息去重），12 条老警告原样保留、无新增错误。`release.yml` 无 clippy / `-D warnings` 门禁，故上述 41 条建议不会红 CI。
+
 ## [0.15.0] - 2026-12-19
 
 ### Changed

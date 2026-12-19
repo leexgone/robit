@@ -13,7 +13,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.15.0"
+version = "0.16.0"
 edition = "2024"
 # edition 2024 本身只要求 1.85；实际下限由代码里的 API 决定（如
 # `str::floor_char_boundary`，1.91 稳定）。写 1.91 才与事实一致，否则 clippy
@@ -26,9 +26,9 @@ repository = "https://github.com/leexgone/robit"
 # 内部 crates（仅登记有 workspace 内依赖方的 crate；robit-web / robit-wechat
 # 暂无依赖方，版本经 version.workspace 自动跟随，登记会触发
 # cargo unused_workspace_dependencies 警告——将来有成员依赖时再加回）
-robit-ai = { path = "crates/robit-ai", version = "0.15.0" }
-robit-agent = { path = "crates/robit-agent", version = "0.15.0" }
-robit-chatbot = { path = "crates/robit-chatbot", version = "0.15.0" }
+robit-ai = { path = "crates/robit-ai", version = "0.16.0" }
+robit-agent = { path = "crates/robit-agent", version = "0.16.0" }
+robit-chatbot = { path = "crates/robit-chatbot", version = "0.16.0" }
 
 # 异步运行时（按需启用 feature，避免 full 带来的冗余编译）
 tokio = { version = "1.54", features = [
