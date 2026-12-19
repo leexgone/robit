@@ -14,7 +14,11 @@ resolver = "2"
 
 [workspace.package]
 version = "0.15.0"
-edition = "2021"
+edition = "2024"
+# edition 2024 本身只要求 1.85；实际下限由代码里的 API 决定（如
+# `str::floor_char_boundary`，1.91 稳定）。写 1.91 才与事实一致，否则 clippy
+# 的 incompatible_msrv 会逐条点名。成员 crate 经 rust-version.workspace 继承。
+rust-version = "1.91"
 license = "Apache-2.0"
 repository = "https://github.com/leexgone/robit"
 

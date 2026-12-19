@@ -1047,9 +1047,11 @@ mod tests {
     fn empty_rust_log_does_not_disable_robit_defaults() {
         // This test mutates the process-wide env var, so it holds the shared
         // lock for its whole body; every other filter test takes it too.
+        // SAFETY: Edition 2024 起 set_var/remove_var 是 unsafe fn，上述 `env_guard()`
+        // 串行化正是它要求的“无并发读写方”前提（见 :832 注释）。
         let _env = env_guard();
         let previous = std::env::var_os("RUST_LOG");
-        std::env::set_var("RUST_LOG", "");
+        unsafe { std::env::set_var("RUST_LOG", "") };
 
         let directives = build_log_filter(None, &["host_a"], &[]).to_string();
         assert!(
@@ -1059,7 +1061,7 @@ mod tests {
         );
         assert!(directives.contains("host_a=info"), "in {}", directives);
 
-        std::env::set_var("RUST_LOG", "only_this=trace");
+        unsafe { std::env::set_var("RUST_LOG", "only_this=trace") };
         let directives = build_log_filter(None, &["host_a"], &[]).to_string();
         assert!(
             directives.contains("only_this=trace"),
@@ -1074,8 +1076,8 @@ mod tests {
 
         // Restore the environment for other tests in this binary.
         match previous {
-            Some(value) => std::env::set_var("RUST_LOG", value),
-            None => std::env::remove_var("RUST_LOG"),
+            Some(value) => unsafe { std::env::set_var("RUST_LOG", value) },
+            None => unsafe { std::env::remove_var("RUST_LOG") },
         }
     }
 

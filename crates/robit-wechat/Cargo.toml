@@ -2,6 +2,7 @@
 name = "robit-wechat"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "WeChat iLink Bot platform frontend for the robit agent."
 license = "Apache-2.0 AND MIT"   # vendored weixin-agent（MIT）见 src/weixin_agent/VENDOR.md
 repository.workspace = true

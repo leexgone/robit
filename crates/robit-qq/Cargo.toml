@@ -2,6 +2,7 @@
 name = "robit-qq"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "QQ Official Bot platform frontend for the robit agent."
 license.workspace = true
 repository.workspace = true

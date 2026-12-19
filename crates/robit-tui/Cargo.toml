@@ -2,6 +2,7 @@
 name = "robit"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Terminal UI for the robit AI automation agent."
 license.workspace = true
 repository.workspace = true

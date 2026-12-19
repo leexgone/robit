@@ -2,6 +2,7 @@
 name = "robit-agent"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Agent runtime, tool system, skill system, and frontend trait for robit."
 license.workspace = true
 repository.workspace = true

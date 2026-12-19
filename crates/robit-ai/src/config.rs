@@ -664,7 +664,11 @@ pub fn load_env_from(workdir: Option<&std::path::Path>) {
     for path in env_paths.iter().rev() {
         if let Ok(iter) = dotenvy::from_path_iter(path) {
             for (key, value) in iter.flatten() {
-                std::env::set_var(key, value);
+                // SAFETY: Edition 2024 起 `set_var` 是 unsafe fn——环境变量是进程级全局
+                // 状态，与其它线程的并发读（尤其 C 侧 getenv / FFI）构成数据竞争。本函数
+                // 只在各宿主启动最早期被调用（`load_config` 第一步，见 :582），此时只有
+                // tokio 运行时骨架，尚无第三方库读环境。运行期热重载 .env 需另行保证无并发读。
+                unsafe { std::env::set_var(key, value) };
             }
         }
     }
@@ -957,13 +961,16 @@ pub fn resolve_memory_mode(config: &RobitConfig) -> MemoryMode {
 
 #[cfg(test)]
 mod tests {
+    // 本模块在若干用例里用 `unsafe { std::env::set_var / remove_var }` 造环境变量：
+    // Edition 2024 起这两个函数是 unsafe fn（env 为进程级全局状态，与并发读构成数据竞争）。
+    // 每条用例各自独占一个 ROBIT_* 变量名、断言完即清理，故竞争面为零（同名单一变量无两用例）。
     use super::*;
 
     #[test]
     fn test_resolve_env_var_with_env_set() {
-        std::env::set_var("ROBIT_TEST_KEY", "test-value-123");
+        unsafe { std::env::set_var("ROBIT_TEST_KEY", "test-value-123") };
         assert_eq!(resolve_env_var("${ROBIT_TEST_KEY}"), "test-value-123");
-        std::env::remove_var("ROBIT_TEST_KEY");
+        unsafe { std::env::remove_var("ROBIT_TEST_KEY") };
     }
 
     #[test]
@@ -1591,7 +1598,7 @@ mod tests {
     /// 断言的比较对象是 `resolve_channel_env_vars` 之后的 `domain` 字段值本身。
     #[test]
     fn test_feishu_bot_domain_resolves_env_var() {
-        std::env::set_var("ROBIT_FEISHU_DOMAIN_TEST", "https://open.larksuite.com");
+        unsafe { std::env::set_var("ROBIT_FEISHU_DOMAIN_TEST", "https://open.larksuite.com") };
         let mut config: RobitConfig = toml::from_str(
             r#"
             [providers]
@@ -1614,7 +1621,7 @@ mod tests {
             Some("https://open.larksuite.com"),
             "domain 必须与 app_id/app_secret 同一口径做环境变量替换"
         );
-        std::env::remove_var("ROBIT_FEISHU_DOMAIN_TEST");
+        unsafe { std::env::remove_var("ROBIT_FEISHU_DOMAIN_TEST") };
     }
 
     /// 环境变量没设时替换函数原样返回占位符——拦住它的是平台层
@@ -1622,7 +1629,7 @@ mod tests {
     /// 这里钉的是"两半各管一半"的分工没走偏。
     #[test]
     fn test_feishu_bot_domain_keeps_placeholder_when_env_missing() {
-        std::env::remove_var("ROBIT_FEISHU_DOMAIN_ABSENT");
+        unsafe { std::env::remove_var("ROBIT_FEISHU_DOMAIN_ABSENT") };
         let mut config: RobitConfig = toml::from_str(
             r#"
             [providers]
@@ -1806,7 +1813,7 @@ mod tests {
 
     #[test]
     fn test_resolve_image_provider_env_var_substitution() {
-        std::env::set_var("ROBIT_IMG_TEST_KEY", "sk-from-env");
+        unsafe { std::env::set_var("ROBIT_IMG_TEST_KEY", "sk-from-env") };
         let toml_str = r#"
             default_image_model = "wanxiang/wan2.7-image-pro"
 
@@ -1832,7 +1839,7 @@ mod tests {
         }
         let resolved = resolve_image_provider(&config).unwrap();
         assert_eq!(resolved.api_key, "sk-from-env");
-        std::env::remove_var("ROBIT_IMG_TEST_KEY");
+        unsafe { std::env::remove_var("ROBIT_IMG_TEST_KEY") };
     }
 
     #[test]

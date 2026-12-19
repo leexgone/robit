@@ -293,7 +293,9 @@ mod tests {
     impl Drop for EnvFixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
-            std::env::remove_var(self.var);
+            // SAFETY: Edition 2024 起 remove_var 是 unsafe fn（env 为进程级全局状态）。
+            // 本护栏只删自己设过的那一个 var，且 var 名在本模块内用例独占。
+            unsafe { std::env::remove_var(self.var) };
         }
     }
 
@@ -639,7 +641,7 @@ mod tests {
     fn env_var_substitution_works_for_app_secret() {
         const VAR: &str = "ROBIT_FEISHU_T7_ENV_SECRET";
         const CANARY: &str = "env-resolved-canary";
-        std::env::set_var(VAR, CANARY);
+        unsafe { std::env::set_var(VAR, CANARY) };
 
         let dir = std::env::temp_dir().join(format!("robit-feishu-t7-env-{}", std::process::id()));
         // 护栏：断言 panic 时 Drop 仍会跑，临时目录与 canary 变量不会留在磁盘/进程里。

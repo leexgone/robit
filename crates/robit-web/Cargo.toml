@@ -2,6 +2,7 @@
 name = "robit-web"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Web frontend bridge for robit: official AgentEvent wire schema, broadcast fan-out Frontend, tool-confirmation slots and message injection."

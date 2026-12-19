@@ -2,6 +2,7 @@
 name = "robit-feishu"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Feishu/Lark Bot platform frontend for the robit agent."
 license = "Apache-2.0 AND (MIT OR Apache-2.0)"   # vendored feishu-ws（MIT OR Apache-2.0）见 src/feishu_ws/VENDOR.md
 repository.workspace = true

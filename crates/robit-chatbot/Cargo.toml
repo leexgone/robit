@@ -2,6 +2,7 @@
 name = "robit-chatbot"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Multi-session Bot infrastructure for robit (platform-agnostic base)."
 license.workspace = true
 repository.workspace = true
