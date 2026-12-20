@@ -80,7 +80,7 @@
 | `generate_image` | 文生图（异步执行），使用配置的 `default_image_model` 指定的模型（万相/OpenAI 兼容） | 否（需显式配置 `image_providers`） | 是 |
 | `query_task` | 查询异步后台任务状态（如生图进度/结果） | 是 | 否 |
 | `schedule_create` / `schedule_edit` / `schedule_list` / `schedule_view` | 计划任务：登记/管理定时或周期触发的提示词任务，到点注入所属会话（`robit-agent::schedule`，设计见 `docs/robit-rfc-scheduled-tasks.md`） | 否（需 `[app.schedule] enabled = true`） | create/edit 需确认 |
-| `subagent` | 派发自智能体：把一个**自包含**子任务交给独立运行的内层 Agent，后台执行、立即返回 id（`ToolResult::pending`）；完成后经既有异步机制以通知回灌。子继承父的模型/技能/工具面（镜像后裁剪），但**历史、记忆、人格、取消令牌全独立**。设计见 `docs/robit-rfc-subagent.md` | 是（`[app.subagent] enabled` **缺省为真**） | 否（派发不改任何东西，闸在子里的写操作确认） |
+| `subagent` | 派发自智能体：把一个**自包含**子任务交给独立运行的内层 Agent，后台执行、立即返回 id（`ToolResult::pending`）；完成后经既有异步机制以通知回灌。子继承父的模型/技能/工具面（镜像后裁剪），但**历史、记忆、人格、取消令牌全独立**。裁剪掉 16 件（决策 D7 之后）：`subagent*`×4、四件记忆工具、`search_history`、`schedule_*`×4、`send_file`、`generate_image`、`query_task`——前三组是身份与隔离，后三组是因为**子不面向用户**且**子只有一个可交付回合**（异步产物在它的回合内拿不到）。子实际可用：`read` / `ls` / `find` / `grep` / `bash` / `write` / `edit` / `load_skill`。设计见 `docs/robit-rfc-subagent.md` | 是（`[app.subagent] enabled` **缺省为真**） | 否（派发不改任何东西，闸在子里的写操作确认） |
 | `subagent_status` / `subagent_wait` / `subagent_kill` | 查询子智能体状态（含**已触碰文件**，供判断并行写冲突）/ 等待并直接取回完整报告 / 终止在途子并回收并发额度 | 同上 | 否 |
 
 ## 技能系统

@@ -18,6 +18,7 @@
 | D4 | **能力默认开启** | `enabled` 缺省 `true`。⚠ 这是对仓库"不配置行为逐字节不变"惯例的**有意破例**，影响与补偿见 §1.0 注 + §8 |
 | D5 | **不要角色、不要配置，子就是主能力的一个分身** | 删除 v1 的 `[app.subagent.roles]` 全套。子复用父的 `Arc<LlmClient>`（同模型）、父的 `Arc<SkillRegistry>`（同技能）、父的工具面镜像（同能力）。唯一的差异是**人格提示词**换成子专用模板（§5.5）、**记忆归零**（D2）、**调度不可见**（D6） |
 | D6 | **子不能碰 `schedule_*`，调度任务仅主智能体可用**（2026-12-20 拍板，覆盖 v2 草案里"保留"的推荐） | 四个 `schedule_*` 进 `SUBAGENT_EXCLUDED_TOOLS`（§5.3），且**在 registry 层剔除**而非靠 `ctx.schedule = None`（否则子"看得见但必失败"，`schedule.rs`:30-34）。子想定期复查只能写进报告的建议后续，由主智能体自己登记 |
+| D7 | **子只完成父分派的后台工作，不与用户交互**（2026-12-20 真机首跑后追加）。推论：凡是"把东西直接推到用户眼前"或"需要跨回合才能拿到结果"的能力，都不属于子 | 排除集新增三件（§5.3 第 ⑤⑥ 组）：`send_file`（Bot 宿主的出站通道）、`generate_image` + `query_task`（子的报告在 `TurnComplete` 即冻结，异步产物收不进报告）。父侧提示词补 **Design goal** / **Capability scope** 两条、子侧提示词重写能力边界，三段口径由 `both_prompts_state_the_child_capability_boundary` 钉住（§13-23） |
 
 > **D3 + D4 合起来的必然后果**（必须先对齐再开工）：在 `auto_approve = true` 的宿主（Bot 无人值守是常态）里，一个由提示词驱动的后台子智能体可以**不经任何人工确认直接改文件**——这与父 Agent 现有权限一致，但**并发**且**在用户看不见的时候**发生。v1 靠"只读默认"回避，D3 取消了这个回避。因此本 RFC 把两条措施提到 M1 硬要求：① 确认冒泡（§7，手动模式宿主的子确认要能问到人）；② 并行写的冲突面在工具 description 与 `subagent_status` 里显式暴露（§5.6），把"一个文件集只交给一个写手"作为编排纪律交给主智能体。**不做静默的写锁**（会引入跨 Agent 的文件系统协调，成本远超收益，且假安全）。
 >
@@ -206,7 +207,7 @@ impl ToolRegistry {
 ### 5.3 排除集：子拿不到什么（D2/D5/D6 + 防递归）
 
 ```rust
-/// 子的工具面 = 父 registry 镜像 − 本表。13 件，分四组：
+/// 子的工具面 = 父 registry 镜像 − 本表。16 件，分六组：
 pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
     // ① 分身边界：结构上无孙（§1.2）
     "subagent", "subagent_status", "subagent_wait", "subagent_kill",
@@ -216,11 +217,23 @@ pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
     "search_history",
     // ④ D6 调度专属主智能体：持久副作用不得由一次性分身埋下
     "schedule_create", "schedule_edit", "schedule_list", "schedule_view",
+    // ⑤ D7 子不面向用户：Bot 宿主的出站通道
+    "send_file",
+    // ⑥ D7 子只有一个可交付回合：异步产物进不了报告
+    "generate_image", "query_task",
 ];
 ```
 
 - **深度是结构性的，不是提示词**：子里没有 `subagent`，所以"别再派子"这条纪律压根不需要写——LLM 撞不到墙。这是唯一可靠的防失控闸（提示词约束挡不住一个想解决问题的模型）。
-- `write` / `edit` / `bash` **保留**（D3）。`generate_image` / `read_image` 保留（是能力，不是隔离面）。`query_task` 保留——但要写清：子的 `TaskRegistry` 是子 `Agent::new` 里新建的（`agent.rs`:244），所以子只能看见**自己**的后台任务，看不见父的，也看不见兄弟的。这条不是泄漏，是隔离，但会被误读成 bug，文档要提前说。
+- `write` / `edit` / `bash` **保留**（D3）。`read_image` 保留——它是同步工具（调用即返回文字描述），子的一个回合内就能拿到结果。
+- **D7 第 ⑤ 组 `send_file`**：Bot 宿主（`robit-qq`/`robit-feishu`/`robit-wechat` 各自 `main.rs` 注册）会把文件/图片**直接推给真人**，绕过父对时机与措辞的判断。它在子里其实也执行不了——`build_child` 给子的 `Agent::new` 传的是空 `extensions`（`subagent.rs`:1260），而 `send_file` 唯一的句柄来源就是 `ctx.extensions["chatbot.platform_ext"]`（`send_file.rs`:95-106，全仓 `PLATFORM_EXT` 只有它一个消费者）。但"看得见、必失败"正是本节开头要避免的形态，所以照样进表。
+- **D7 第 ⑥ 组 `generate_image` + `query_task`**（草案原本写的是"两者保留"，**核对实现后推翻**，见 §13-23）：子在一个回合内**拿不到任何异步结果**，机制上有三处叠加：
+  1. 全仓只有 `handle_async_done` 会把 `TaskRegistry` 改成终态（`agent.rs`:1941-1942），而它只在 `run()` 的顶层 select 里被调用；`done_rx` 在进回合前就被 move 出 `self`（`agent.rs`:672-675），`run_turn` 根本摸不到它。**所以子在回合内 `query_task` 查自己刚提交的任务，永远返回 Pending。**
+  2. 子的报告在 `TurnComplete` 那一刻就冻结了（`SubAgentFrontend::on_event` 的 `finalized` CAS，`subagent.rs`:973-985），之后即便 drain 阶段收到回灌也无法改写。
+  3. 于是 `generate_image` 在子里只有两种结局：图先完成 → 落盘但**路径永远不会出现在报告里**，产物成孤儿；图没完成 → 子收口时 drain 取消任务，**图根本没生成**。两种都白烧额度。
+  4. 因此这两件不是"限制能力"，是**去掉两个必然空转、且会诱导子误判"失败了"的死工具**。排掉 `generate_image` 后子里已无任何异步工具（全仓 `supports_async()` 为真者仅 `subagent` 与 `generate_image`），`query_task` 遂成纯死重。
+  5. ⚠ **若日后要让子会生图**，前置条件是修终局判定：子有在途异步任务时 `TurnComplete` 不算终局，等它自己的 done 回灌再跑一轮后收口（与父语义对齐）。那是 M2+ 的活，本次按 A 方案只做排除。
+- **通用纪律（由 ⑤⑥ 归纳）**：判一个工具该不该给子，问两句——**它能不能把东西直接推到用户眼前**；**它的结果需不需要跨回合才拿得到**。任一为是，就进排除表。别只靠"少注入运行期句柄"来禁用。
 - **`schedule_*` 全部剔除（D6）**：调度任务只有主智能体能建、能改、能看。这不是"分身不配"，而是**语义与归属两处错位**：
   - **语义**：`schedule_create` 登记的是一个会**活过本次子任务**的定时器，而子是一次性的、且其 prompt 在触发时没有任何对话上下文可依赖（计划任务 RFC §7.1 明确要求"自包含"，正是为常驻会话设计的约束，套到一个随时可被 kill 的分身上不成立）。
   - **归属**：`ScheduleBinding` 的文档写得很直白——它在创建时"**fills … the `this_session` delivery target**"并"scopes every CRUD query"（`schedule/mod.rs`:109-111，字段见 :113-122）。也就是说子若拿到父的绑定，建出来的任务**会投递进父会话**：一个调研子能在用户毫不知情的情况下，往那条对话里预定未来的输入。这是 D1 的"完成后通知"之外的一条**回注通道**，必须堵掉。
@@ -425,14 +438,14 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 
 - [x] `robit-agent::tool::subagent`：`SubAgentContext` / `SubAgentGroup` / `SubAgentState` / `SubAgentStatus` + `SubAgentPhase`（拆成两个，见 §13-5）/ `SubAgentFrontend` / 四个工具 / `SUBAGENT_EXCLUDED_TOOLS` / `SUBAGENT_SYSTEM_PROMPT` / 常量表。
 - [x] `ToolContext.subagent` + `Agent::with_subagent`（幂等追加 `SUBAGENT_PROMPT_SECTION`，并在这里烘焙父的 `max_loop_iterations`）。**接线范围比原计划大**：TUI / GUI / Bot 三处宿主全接了，理由见 §13-9。
-- [x] **排除集生效（D2 + D6）**：`mirror_excluding(SUBAGENT_EXCLUDED_TOOLS)` 剔除 13 件，且子 `Agent` 一律不接 `with_schedule`（第二层兜底）。测试 `excluded_set_is_exactly_the_documented_thirteen` 把"13 件、四组、`write`/`edit`/`bash` 不得在内"钉成断言——有人往表里手滑加一项就会红。
+- [x] **排除集生效（D2 + D6 + D7）**：`mirror_excluding(SUBAGENT_EXCLUDED_TOOLS)` 剔除 16 件，且子 `Agent` 一律不接 `with_schedule`（第二层兜底）。测试 `excluded_set_is_exactly_the_documented_sixteen` 把"16 件、六组、`write`/`edit`/`bash` 不得在内、`load_skill` 不得在内"钉成断言——有人往表里手滑加/删一项就会红。
 - [x] 四个工具：派发走 `async_runner.submit`（返回 pending）；`status` / `wait` / `kill` 走 `SubAgentGroup`。`wait` 等的是自己的 `watch`，**不是** `done_rx`（C4 的时序决定了只能如此）。
 - [ ] **未做**：`handle_async_done` 对 `tool_name == "subagent"` 的通知措辞（§6.1 的"一处两臂"）。现状是父收到 `[后台任务完成通知] task_id=… (工具: subagent)` + 子报告全文（报告首行已自带 `[子智能体 <id> · …]` 头，语义够用）。收益是纯可读性，推迟到 M2——**记在这里是为了别让它悄悄消失**。
 - [x] `AgentEvent::SubagentUpdate` + 五处 exhaustive match 加臂（`tui/app.rs`、`gui/frontend.rs`、`chatbot/frontend.rs`、`robit-web/event.rs`、agent 测试桩）。
 - [x] TUI：里程碑渲染成缩进的 `SystemNotice` 行（**不是**草案说的"往 `ToolStatus` 追加预览行"——`ToolStatus::Running` 没有 payload 字段，塞进去要动枚举；而事件天然晚于卡片入列，视觉上就挂在卡下。差异见 §13-12，递归渲染仍留 M2）。
 - [x] 配置 `enabled` 缺省 `true`（`robit_ai::config::SubAgentConfig` + **唯一的**读取入口 `resolve_subagent_enabled`，禁手抄 `unwrap_or`）+ `docs/protocol.md`（`SubagentUpdate` 事件行、`subagent_update` 帧、`confirm_request.origin`）+ `docs/architecture.md`（并发待批一节，并订正了过时的"oneshot 单槽"表述）+ `CLAUDE.md`（工具表两行 + `[app.subagent]` 段 + `enabled_tools` 注释）+ CHANGELOG（Added/Changed/Fixed 三段，明写默认开启与回退方法）。
 - [x] TUI 确认槽由单格改为 FIFO 队列（`App::pending_confirms` + `enqueue_confirmation` / `close_current_confirmation`），状态行显示 `[Y/N·还有 N 条待确认]`。**修掉的是本特性引入的一个静默缺陷**，见 §13-18。
-- [~] 测试（§10）：**15 条里落了 13 条**。`robit-agent` 新增 34 条（`tool::subagent` 29、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 1、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 5 条**（3 条确认队列 + 2 条退出词，见 §13-22）；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1046 passed / 0 failed / 3 ignored**（基线 983，净 +63）。
+- [~] 测试（§10）：**15 条里落了 13 条**。`robit-agent` 新增 34 条（`tool::subagent` 29、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 1、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 5 条**（3 条确认队列 + 2 条退出词，见 §13-22）；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1047 passed / 0 failed / 3 ignored**（基线 983，净 +64）。
 
   **已覆盖**：§10-1 镜像正确性、-3 无孙、-4 收口不串台（**已做变异验证**：把子的 `TextDelta` 改成转发给父前端，用例立刻以 `子事件泄漏进父通道：["TextDelta"]` 变红）、-5 去重降级、-6 kill 真能杀、-7 **经 `async_runner` 的取消**（补测过程发现并修掉一个真实缺陷，见 §13-14）、-9 配额不排队、-12 报告自截、-15 默认开启/关闭双向；另加一条**全链路 e2e**（真实父 Agent 携 `with_subagent` 跑完"派发 → pending 占位 → 子后台完成 → `handle_async_done` 回灌 → 父被唤醒答第二次"，四断言齐备）。
 
@@ -594,7 +607,8 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
     - **短默认值仍然保留，但理由换了**：60 秒不再解释成"制造纠正时机"，而是**冻结时长的上界**——即使模型仍选择当场等，回合最坏也只停 60 秒而非 300 秒。到点返回的是事实（"等待结束，仍在途：X。子完成时你会收到通知。"），下一步该怎么做由提示词决定。两种"没等到"由前缀区分（`等待结束，` vs `本回合被取消，`）。
     - **真机验证（18:34–18:36，session `177046f6`，模型 qwen4-max）**：派发结果 `content_len=653` 证明新占位符生效。18:35:25.940 派发（529.7µs）→ 18:35:27.248 父回合结束（**130 字、0 个工具调用**）→ 子 `ls` + `read`×2 → 18:35:40.220 子 `Agent stopped`（1330 字）→ 18:35:40.221 `[async] task done` → **无用户输入自动起回合**，18:35:43.544 送达 817 字报告。全程 **`subagent_status` 0 次、`subagent_wait` 0 次**——这就是 D1 承诺的形状。
       ✅ **"仅靠提示词是否足够"已在真机闭环**（2026-12-20 19:14–19:20，宿主是 **`robit-qq`**，不是 TUI——别记错取证面）。祈使句删除后的三轮会话共 **3 次派发、`subagent_status` / `subagent_wait` / `subagent_kill` 合计 0 次**：19:17:02 派 `ab4d13ac`；19:18:15 **同一批连派两个**（`41ebb876` + `8542b314`，"Iteration 0: 2 tool calls executed"）后父 261 字收尾、**距派发仅 2 秒**；两个子分别在 19:18:25 / 19:18:31 完成，各自触发一个**无用户输入的通知回合**，产出 2157 字与 1049 字的汇报。这正是 D1 承诺的形状，而且是并行派发 + 双通知，比单次用例更有说服力。
-      附带在真机确认了 §2-C10/D3 的镜像设计：bot 会话里 `child_tools` = `[bash, edit, find, generate_image, grep, load_skill, ls, query_task, read, send_file, write]`——**`send_file` 是宿主经 `extra_tools` 追加的领域工具，镜像后仍在**（同一条日志在 18:35 的 TUI 会话里没有它，说明读的是各自 registry 而非全局表）；而 13 件排除项（`subagent*` / 记忆×4 / `search_history` / `schedule_*`）一个都没漏进去。此前这条只有单元测试。
+      附带在真机确认了 §2-C10/D3 的镜像机制（**注意这是 D7 之前的观测**）：bot 会话里 `child_tools` = `[bash, edit, find, generate_image, grep, load_skill, ls, query_task, read, send_file, write]`——`send_file` 是宿主自己 `main.rs` 注册的，能出现在子的清单里，证明镜像读的是**该会话的父 registry**而非全局表（同一条日志在 18:35 的 TUI 会话里没有它）。而 13 件排除项（`subagent*` / 记忆×4 / `search_history` / `schedule_*`）一个都没漏进去。
+      D7 之后这份清单会缩成 `[bash, edit, find, grep, load_skill, ls, read, write]`（8 件）——**这是从排除表推导的，尚未再跑一轮真机确认**；下次在 Bot 上跑子时值得核一眼日志里那行 `child_tools`，它是最便宜的面审计。
       TUI 侧的 subagent 行为未在这轮重跑（18:36 之后本仓库日志里没有任何 TUI 会话，18:36→19:14 之间零行），但提示词与占位符是宿主无关的同一份文本。
     - **文案与常量不许分头演化**：`timeout_secs` 的参数说明用 `format!` 插 `WAIT_DEFAULT_SECS`；`description()` 返回 `&str` 插不了值，留字面量并由 `wait_wording_states_the_effective_default` 守着。**变异验证**：把常量改成 90 → 插值那处自动跟上、字面量那处以"description 要写出生效缺省 90 秒"变红。这与 §13-15"配额文案要读生效值"是同一类静默谎言。
     - **测试**：`wait_timeout_reports_still_running_and_returns_the_claim`（上限生效 + 超时分支也 `release_claim` + **只断言事实句、不断言任何指令**）；`stop_interrupts_a_blocking_wait_and_returns_the_claim`（取消分支）。两者的"卡住的子"夹具共用 `spawn_stalled_child`——`MockServer` 必须随返回值存活，否则子瞬间拿到连接错误落终态，两条用例会双双退化成"测了个已完成的子"。**变异验证**：把超时返回里的纠正指令换回中性文案时 `wait_timeout_...` 曾以"到点必须给出动作指令"变红——那次验证是在分层被纠正**之前**做的；指令现已删除，该断言随之删除，改由"只断言事实句"守住返回值不掺策略。
@@ -602,6 +616,16 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
     - 无法证实的部分说清楚：**始终没看到模型的自述理由**。TUI 那两轮 thinking 命中 0 条；bot 那轮其实**收到了** thinking 增量（`robit_chatbot::frontend` 打了 4 次 "thinking deltas received (not rendered)"），但前端不渲染、内容不落盘，所以能记的仍然只有"到达过"这一事实。因此"模型为什么这么选"是从时序与行为形态**推**的，不是它自述的；而"改文案是否有效"这一条**已经**有真机对照（18:00 有 status→wait，19:14 之后 0 次），不靠推断。要再收紧因果，做的是 A/B（同一句任务、新旧文案各跑一遍，比 status/wait 次数），不是继续在返回值里加祈使句。
 
 22. **TUI：裸 `exit` / `quit` 不退出程序**（与子智能体无关，同一次真机测试撞出来的）。旧行为把它当普通输入发给模型——实测换来一次 LLM 往返（qwen4-max，3.9k tokens、87 字回答教用户"请用 /exit"），程序照旧不退，只能 Ctrl+C（日志 18:20:13 发消息 → 18:20:17 回答 → 18:20:22 才释放目录锁）。`/exit` `/quit` 一直都在（`app.rs`:365），缺的只是不带斜杠的形态。现于 `handle_user_input` 入口拦截，**只认整行恰好等于**这两个词（大小写与首尾空白不敏感）：前缀或包含匹配会把"怎么在 bash 里 exit 一个循环"这类真话吃掉，那是比"退不出去"更糟的失败模式，故 `exit_inside_a_sentence_is_still_a_message` 专门守这条边界。**变异验证**：把拦截条件短路掉，`bare_exit_and_quit_quit_locally_without_reaching_the_agent` 以「整行 "exit" 应触发本地退出」变红，而边界用例照绿——两条各守一半。代价说清楚：想真把单词 `exit` 发给模型时得带上别的字（多行输入即可）。**验证口径**：这条只有单元测试（双向 + 变异），19:14 那轮真机跑的是 `robit-qq`，日志里 18:36 之后没有任何 TUI 会话，所以**未在终端里手工复验过**——`/exit`、`/quit`、Ctrl+C 三条旧路径不受影响（改动只在非斜杠分支之前拦截），风险面很小，但记清楚比事后补认强。
+
+23. **D7 的由来：草案断言"`query_task` 保留，子只能看见自己的任务"——那句话描述的是一个不存在的隔离属性，实际属性是"子在回合内拿不到任何异步结果"**。
+    - **触发点**：用户在真机日志里看到子的 `child_tools` 含 `send_file`，指出"子不需要和用户交流，不该有它"，并要求把能力范围写进两侧提示词。核对时顺带查了 `query_task`，才发现 §5.3 原来那句"保留 `query_task`，但要写清子只看得见自己的后台任务——这是隔离不是泄漏"**方向就错了**：真正的结论是它在子里**永远查不到结果**，而不是"查到的范围小"。
+    - **机制（三处叠加，逐行核实）**：① `TaskRegistry` 全仓只有 `handle_async_done` 会写终态（`agent.rs`:1941-1942），而它只在 `run()` 顶层 select 里被调；`done_rx` 进回合前就被 move 出 `self`（`agent.rs`:672-675），`run_turn` 摸不到 ⇒ 子回合内 `query_task` 恒为 `Pending`。② 子的报告在 `TurnComplete` 即被 `finalized` CAS 冻结（`subagent.rs`:973-985），之后 drain 收到回灌也改不了。③ 于是 `generate_image` 在子里两种收场都亏：图先完成 → 落盘但路径进不了报告，产物成孤儿；图没完成 → 子收口时 drain 取消任务，图压根没生成。
+    - **为什么"可见但必错"比"没有"更坏**：这不是理论洁癖。`send_file` 在子里已经因空 `extensions` 必然返回"只在聊天平台可用"——一个跑在 QQ 上的子收到"这工具只在聊天平台可用"，是纯粹的误导；`query_task` 更糟，它每次都返回格式正确的 `Pending`，模型很可能据此判定"生图卡住了/失败了"并写进报告。**死工具不是无害的，它会喂给模型假信号。**
+    - **落地**：排除集 13 → 16，新增第 ⑤⑥ 组（`send_file` / `generate_image` / `query_task`），理由与 D6 同构（registry 层剔除，句柄缺席只作第二层兜底）。父侧提示词补 **Design goal** 与 **Capability scope** 两条（明确"不能向用户出站、不能生图、不能查异步进度"，并解释为什么生图连"等一会儿"都不成立）；子侧提示词重写能力边界，删掉那句已经错的"异步任务结果会自己回来唤醒你"。
+    - **三段口径钉成一条测试**：`both_prompts_state_the_child_capability_boundary` 同时断言排除表、`SUBAGENT_PROMPT_SECTION`、`SUBAGENT_SYSTEM_PROMPT` 三处说的是同一批能力，防止"改了表忘了提示词"这种最典型的漂移。**变异验证**：从父提示词删掉 "generate images" 一项，该用例即以「父侧提示词缺了能力边界的一项：generate images」变红。`SUBAGENT_PROMPT_SECTION` 为此从私有改为 `pub(crate)`（仅测试可见，不动公开 API）。
+    - **镜像测试补的是落地断言而非名字断言**：`mirror_keeps_domain_and_write_tools_and_drops_the_excluded` 现在把 `send_file`/`query_task`/`generate_image` 塞进父 registry，断言镜像后三者全无、且名字集合精确等于 `["bash","get_quote","read","write"]`——名字表对了不代表 registry 真的没漏。
+    - **归纳出一条可复用的判据**（写进 §5.3 末尾）：宿主以后再加工具，问两句——**它能不能把东西直接推到用户眼前**、**它的结果要不要跨回合才拿得到**。任一为是就不给子。这条比"手抄一张名字表"更耐改，但闸门仍然必须是排除表：判据靠人执行，表由测试守。
+    - **遗留（记 roadmap，本次未做）**：若将来要让子会用异步工具，前置条件是改终局判定——子有在途任务时 `TurnComplete` 不算终局，等它自己的 done 回灌再跑一轮才冻结报告（与父语义一致）。用户当场否掉了这条更大的改动（选 A 方案），所以现在是"生图不进子"而非"子能等生图"。
 
 ## 14. 落地时发现的相邻缺陷（已核实，未在本次修）
 

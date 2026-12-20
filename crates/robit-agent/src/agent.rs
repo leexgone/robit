@@ -212,14 +212,33 @@ expected_updated_at; on conflict, re-read and retry.";
 
 /// 子智能体的委派纪律，由 [`Agent::with_subagent`] 追加到系统提示词。
 ///
+/// `pub(crate)` 只为了让 `tool::subagent` 的测试能把"三段口径一致"钉成断言
+/// （`both_prompts_state_the_child_capability_boundary`），不对公开 API 暴露。
+///
 /// 这一段比一般的"能力说明"更要紧：子智能体**默认开启**（决策 D4）且**可以改文件**
 /// （D3），所以"什么时候不该派子"必须写在提示词里，而不是只躺在工具 description 中
 /// ——工具说明模型每次都看得见，但没有一段总纲告诉它"委派是手段不是美德"。
-const SUBAGENT_PROMPT_SECTION: &str = "\
+pub(crate) const SUBAGENT_PROMPT_SECTION: &str = "\
 ## Subagents (子智能体)
 The `subagent` tool delegates a **self-contained** subtask to a child agent that runs \
 in the background with its own context; `subagent_status` / `subagent_wait` / \
 `subagent_kill` inspect, await, and stop those children.
+- **Design goal**: a child exists to finish one job on its own while you keep working. You \
+assign it, it runs without you, it delivers one report. It is **not** a conversational \
+partner — it has no chat history, cannot see the user, cannot ask the user anything, and has \
+**no channel to the user at all**. So keep in your own turn everything whose value depends on \
+reaching the user: sending files or images, asking a clarifying question, choosing the \
+wording the user finally sees.
+- **Capability scope**: a child is your clone minus a fixed exclusion set. It keeps reading, \
+searching, shell and file editing (same permissions and same approval posture as yours) and \
+your skill list. It **cannot**: spawn sub-subagents, use long-term memory, search past \
+sessions, create or edit scheduled tasks, **send files or images to the user**, \
+**generate images**, or poll async task status. Two of those deserve spelling out: a child has \
+no output channel to the user, so \"draw X and show it to me\" is yours to do; and a child \
+delivers exactly one report, so a task whose artifact only arrives asynchronously — image \
+generation is the one such tool — could not be reported by it anyway, since its report is \
+frozen the moment its turn ends, before the artifact exists. If a step needs any of these, \
+that step is yours: do not delegate it and hope.
 - A child **cannot see this conversation**. Everything it needs — goal, paths, \
 acceptance criteria, expected output shape — must be in the `task` text.
 - Delegate for: questions that need many files or logs read before they can be \

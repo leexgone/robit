@@ -53,11 +53,16 @@ use robit_ai::LlmClient;
 // 常量（D5：配额是编译期常量，不是配置项）
 // ============================================================================
 
-/// 子的工具面 = 父 registry 镜像 − 本表。13 件，分四组（RFC §5.3）。
+/// 子的工具面 = 父 registry 镜像 − 本表。16 件，分六组（RFC §5.3）。
 ///
 /// **这张表是唯一的闸门。** 不要用"少注入一个运行期句柄"代替它：句柄缺席只让工具调用
 /// **失败**，工具本身照样出现在发给模型的 schema 里——那是"看得见、必失败"的最坏形态
 /// （`schedule.rs`:30-34 的 `sched_ctx()` 就是这么报错的）。
+///
+/// 分组按**动机**而不是按来源：①–④ 是身份与隔离（防递归、D2 记忆、历史泄漏、D6 调度），
+/// ⑤⑥ 是 D7「子不面向用户、只交付一份报告」推出来的两条——出站通道与异步任务运维面。
+/// 新加宿主工具时先问它属不属于⑤⑥ 这一类：**凡是能把东西直接推到用户眼前、或让子去
+/// 照看后台任务的能力，一律排除**，否则子就绕过了"报告交回父来判断"这条唯一出口。
 pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
     // ① 分身边界：结构上不存在"孙智能体"——LLM 看不见，所以也撞不到墙
     "subagent",
@@ -76,6 +81,20 @@ pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
     "schedule_edit",
     "schedule_list",
     "schedule_view",
+    // ⑤ D7 子不面向用户：Bot 宿主注册的出站通道会把文件/图片**直接推给真人**，
+    //    绕过父对措辞与时机的判断。它在子里其实也执行不了（`build_child` 传空
+    //    extensions ⇒ 拿不到 `chatbot.platform_ext`），但"看得见、必失败"正是本表
+    //    开头那段要避免的形态，所以必须在 registry 层剔除，而不是靠句柄缺席。
+    "send_file",
+    // ⑥ D7 子只有一个回合可以交付：`TurnComplete` 一到报告即冻结（`SubAgentFrontend`
+    //    的 `finalized` CAS），而异步任务的结果只在 `run()` 顶层 select 被读
+    //    （`agent.rs`:1941 是全仓唯一改写 TaskRegistry 的地方，`run_turn` 连 done_rx
+    //    都摸不到）。所以子在回合内既拿不到生图产物、也只能把 query_task 查成永远
+    //    的 Pending —— 留着这两个工具不是给能力，是给一个必然空转还容易让它误判"失败"
+    //    的死循环。排除 generate_image 后子里已无任何异步工具（全仓 supports_async()
+    //    为真者仅 subagent 与 generate_image 两处），query_task 因此是纯死重。
+    "generate_image",
+    "query_task",
 ];
 
 /// 同时在途的子任务**缺省**上限（`[app.subagent] max_parallel` 未配置时用它）。
@@ -146,15 +165,19 @@ const MAX_TRACE_LINES: usize = 15;
 /// （`prompt.rs`:47），**绕过 `AGENTS.md` 与宿主人格**——那些是写给"和用户对话的那个
 /// 助手"的，而子没有用户可对话。
 const SUBAGENT_SYSTEM_PROMPT: &str = "\
-你是被主智能体派来独立完成一项任务的**子智能体**。
+你是被主智能体派来**独立完成一项任务**的子智能体：目标由上级给定，过程由你自主推进，\
+产出是一份报告。
 
-- 你没有对话历史，看不到用户，**用户也不会回答你**。需要授权的操作被拒绝时不要重试，\
-把它写进报告的\"需授权清单\"，交给上级决定。
+- 你没有对话历史，看不到用户，**用户也不会回答你**；你也没有任何直达用户的出口——\
+发文件、发消息给真人不归你做。需要授权的操作被拒绝时不要重试，把它写进报告的\
+\"需授权清单\"，交给上级决定。
 - 你的**最后一条消息就是交付物**，写给一个只能看见你这段输出的同事：结论、依据\
 （精确到 `文件:行` 或命令输出）、你没做完的部分、以及需要上级授权的操作。
-- 你的工具面是主智能体的子集：**不能派子智能体**、没有长期记忆工具、不能查历史、\
-**不能建或改计划任务**（调度归主智能体独占）。判断\"这事以后该定期复查\"，把它写进\
-报告的\"建议后续\"，由主智能体决定并登记。
+- 你的工具面是主智能体的子集。保留：读文件、搜索、执行命令、改文件（与上级同权限\
+同审批姿态）、加载技能。没有：**派子智能体**（不存在孙智能体）、长期记忆工具、\
+查历史会话、建或改计划任务、**向用户发文件或消息**、**生成图片**、查异步任务进度\
+（你手上根本没有会产生异步结果的工具）。判断\"这事以后该定期复查\"，把它写进报告的\
+\"建议后续\"，由主智能体决定并登记。
 - 要什么给不了，就在报告里说明缺什么。不要为了显得完成而编造检查过的文件。";
 
 // ============================================================================
@@ -1075,10 +1098,10 @@ impl Tool for SubAgentTool {
 （连着派几个就是并行）；只需要结论、中间过程不该留在当前上下文的重活。
 不该用：一两步就能做完的事；需要用户来回确认的交互式任务；你已经知道答案的核对；\
 需要看这段对话才懂的活儿（改成你自己做）；**会写同一批文件的多个子**——一个文件集只交给\
-一个子，要串行就等它的完成通知到了再派下一个（不必用 subagent_wait 守着）。
+一个子，要串行就等它的完成通知到了再派下一个。
 
-子智能体默认可以改文件（与你同权限），但没有计划任务工具、没有长期记忆工具、不能查历史、\
-也不能再派子智能体。配套：subagent_status 查状态、subagent_wait 等结果、subagent_kill 终止。"
+子能做什么、不能做什么见系统提示词的 Subagents 一节；配套工具：subagent_status 查状态、\
+subagent_wait 等结果、subagent_kill 终止。"
     }
 
     fn parameters_schema(&self) -> Value {
@@ -1922,29 +1945,37 @@ mod tests {
 
     // ---- 排除集与工具面 ------------------------------------------------------
 
-    /// 排除集内容就是设计文档那张表：13 件、四组，**一件不多一件不少**。
+    /// 排除集内容就是设计文档那张表：16 件、六组，**一件不多一件不少**。
     /// 这个测试存在的意义是"改动会被看见"——有人往表里加/删条目时必须是有意的。
     #[test]
-    fn excluded_set_is_exactly_the_documented_thirteen() {
+    fn excluded_set_is_exactly_the_documented_sixteen() {
         assert_eq!(
             SUBAGENT_EXCLUDED_TOOLS.len(),
-            13,
-            "排除集条目数变了：RFC §5.3 的四组需要同步更新"
+            16,
+            "排除集条目数变了：RFC §5.3 的六组需要同步更新"
         );
         for name in [
+            // ① 分身边界
             "subagent",
             "subagent_status",
             "subagent_wait",
             "subagent_kill",
+            // ② D2 记忆隔离
             "memorize",
             "recall",
             "forget",
             "list_memories",
+            // ③ 跨会话泄漏
             "search_history",
+            // ④ D6 调度独占
             "schedule_create",
             "schedule_edit",
             "schedule_list",
             "schedule_view",
+            // ⑤⑥ D7 不面向用户、不照看后台任务
+            "send_file",
+            "query_task",
+            "generate_image",
         ] {
             assert!(
                 SUBAGENT_EXCLUDED_TOOLS.contains(&name),
@@ -1960,6 +1991,11 @@ mod tests {
                 name
             );
         }
+        // D5：子与父共享同一个 SkillRegistry，技能面是**刻意保留**的能力。
+        assert!(
+            !SUBAGENT_EXCLUDED_TOOLS.contains(&"load_skill"),
+            "load_skill 不该被排除：D5 决定子沿用父的技能清单"
+        );
     }
 
     /// 镜像 = 父集 − 排除集，且**保住宿主自己的领域工具**（这是路线 C「重建注册表」
@@ -1974,6 +2010,10 @@ mod tests {
             ("memorize", false),
             ("schedule_create", true),
             ("subagent", false),
+            // D7 三件：宿主注入的出站通道 + 异步生图与它的查询工具。父有，子必须没有。
+            ("send_file", false),
+            ("query_task", false),
+            ("generate_image", true),
             ("get_quote", false), // 宿主 extra_tools 的化身
         ]);
         let mirrored = tools.mirror_excluding(SUBAGENT_EXCLUDED_TOOLS);
@@ -1986,8 +2026,51 @@ mod tests {
         assert!(!mirrored.contains("memorize"));
         assert!(!mirrored.contains("search_history"));
         assert!(!mirrored.contains("schedule_create"));
+        // D7：出站通道、生图、任务查询必须在 registry 层就消失。只靠"子的 extensions
+        // 为空"或"异步结果反正收不到"会变成"模型看得见、调了必落空"，白烧一步还让它
+        // 误判失败（同 D6 的判断，RFC §5.3 第 ⑤⑥ 组）。
+        assert!(!mirrored.contains("send_file"));
+        assert!(!mirrored.contains("query_task"));
+        assert!(!mirrored.contains("generate_image"));
         // D3
         assert!(mirrored.contains("write") && mirrored.contains("bash"));
+    }
+
+    /// 三段口径必须一致：排除表、父侧提示词、子侧提示词说的是同一批能力。
+    ///
+    /// 这不是"文案钉子"式的形状测试——用户明确要求子的能力范围**写进两侧提示词**
+    /// （RFC §13-23），因为模型只有从提示词里才知道"这件事不该派给子"。任一侧漏项，
+    /// 症状都是父把带出站/生图需求的任务派下去，子空转一圈交回一份缺东西的报告。
+    #[test]
+    fn both_prompts_state_the_child_capability_boundary() {
+        // 父侧（agent.rs 的 SUBAGENT_PROMPT_SECTION 由 with_subagent 追加）
+        let parent = crate::agent::SUBAGENT_PROMPT_SECTION;
+        for needle in [
+            "Design goal",
+            "Capability scope",
+            "send files or images to the user",
+            "generate images",
+            "poll async task status",
+            "Once you dispatch, wrap up the turn",
+        ] {
+            assert!(
+                parent.contains(needle),
+                "父侧提示词缺了能力边界的一项：{needle}"
+            );
+        }
+        // 子侧
+        for needle in [
+            "独立完成一项任务",
+            "没有对话历史",
+            "向用户发文件或消息",
+            "生成图片",
+            "查异步任务进度",
+        ] {
+            assert!(
+                SUBAGENT_SYSTEM_PROMPT.contains(needle),
+                "子侧提示词缺了能力边界的一项：{needle}"
+            );
+        }
     }
 
     #[test]
