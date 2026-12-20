@@ -212,6 +212,35 @@ impl App {
             }
             // TUI 不运行调度器（RFC §11 决策），此事件不会到达；静默忽略。
             AgentEvent::ScheduledTaskFired { .. } => {}
+            // 子智能体里程碑（子智能体 RFC §9 M1）。
+            //
+            // 渲染成缩进的 SystemNotice 行：`ConversationEntry` 没有 parent/children
+            // 字段，`ui.rs` 也没有任何折叠能力（全 crate 零命中 expand/collapse），所以
+            // 真正的"卡片内嵌递归渲染"是 M2 的活。这里走最小改法——事件天然晚于对应
+            // `subagent` 卡片入列，视觉上就挂在那张卡下面。
+            // 量已被上游封顶：每子 ≤ MAX_ACTIVITY_EVENTS 条、每条 ≤200 字符。
+            AgentEvent::SubagentUpdate {
+                subagent_id,
+                label,
+                phase,
+                summary,
+                ..
+            } => {
+                self.commit_assistant_text();
+                let mark = match phase {
+                    robit_agent::SubAgentPhase::Started => "◆",
+                    robit_agent::SubAgentPhase::Activity => "·",
+                    robit_agent::SubAgentPhase::Completed => "✓",
+                    robit_agent::SubAgentPhase::Failed => "✗",
+                    robit_agent::SubAgentPhase::Cancelled => "⏹",
+                    robit_agent::SubAgentPhase::Timeout => "⏱",
+                };
+                self.conversation
+                    .push(ConversationEntry::SystemNotice(format!(
+                        "  {} [子 {}] {} — {}",
+                        mark, subagent_id, label, summary
+                    )));
+            }
             // 兜底路径回执：只有当 `/context` 是被转发进 Agent 时才会到这里
             // （主路径是下面 handle_slash_command 的本地分支，0ms）。
             AgentEvent::ContextInfo { report, mode } => {

@@ -42,7 +42,13 @@ export interface ToolCallInfo {
   tool_call_id: string;
   name: string;
   arguments: string;
-  status: "running" | "success" | "error" | "awaiting_confirmation";
+  /**
+   * `rejected` = 这次调用的确认**没有**走到"用户点按钮"那一步就结束（超时或
+   * responder 失效，见 Rust `frontend.rs` 的 `CONFIRM_TIMEOUT`）。它是终态：
+   * `ToolCard` 的 Allow/Deny 只在 `awaiting_confirmation` 下渲染
+   * （`components/ToolCard.tsx:172`），收口成 rejected 才能消掉点了没用的按钮。
+   */
+  status: "running" | "success" | "error" | "awaiting_confirmation" | "rejected";
   output?: string;
   requires_confirm: boolean;
 }
@@ -63,6 +69,43 @@ export type UiEvent =
       tool_call_id: string;
       content: string;
       is_error: boolean;
+    }
+  | {
+      /**
+       * 一次工具确认被后端放弃（等待超时 / responder 失效），`message` 是可直接
+       * 显示的中文原因。Rust 侧来源见 `events.rs` 的 `ConfirmationExpired`。
+       *
+       * 注意：这里**故意不**声明 `AsyncToolCompleted`——Rust 已经在发
+       * （`src/frontend.rs` 的 AsyncToolCompleted 臂），但补它属于子智能体 RFC
+       * 的 M2 项，与本次确认流程修复无关。
+       */
+      type: "ConfirmationExpired";
+      session_id: string;
+      tool_call_id: string;
+      message: string;
+    }
+  | {
+      /**
+       * 子智能体里程碑（子智能体 RFC §6.5 的转译事件）。
+       *
+       * `session_id` 是**事件层唯一的会话归属键**——`AgentEvent` 本身不带会话字段
+       * （RFC C1），它由 `GuiFrontend::on_event` 补上；`parent_tool_call_id` 指向父
+       * 那次 `subagent` 调用，M2 据此把子的活动挂到对应卡片下。
+       *
+       * `phase` 是 Rust `SubAgentPhase` 的小写变体名，当前取值
+       * `started | activity | completed | failed | cancelled | timeout`。这里刻意声明成
+       * `string` 而不是闭合联合：Rust 侧加阶段时前端不该假装知道全集（M1 根本不读它）。
+       *
+       * **本批只补类型、不补渲染**：`App.tsx` 的 switch 没有对应分支，帧到即被丢弃
+       * （无副作用）。渲染 + ToolCard 折叠过程区属于 RFC §9 的 M2 项。
+       */
+      type: "SubagentUpdate";
+      session_id: string;
+      parent_tool_call_id: string;
+      subagent_id: string;
+      label: string;
+      phase: string;
+      summary: string;
     }
   | { type: "TurnComplete"; session_id: string }
   | { type: "Error"; session_id: string; message: string }

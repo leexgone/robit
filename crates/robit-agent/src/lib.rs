@@ -60,4 +60,9 @@ pub use tool::load_skill::LoadSkillTool;
 pub use tool::async_runner::{AsyncTaskDone, AsyncTaskRunner, AsyncTaskWork};
 pub use tool::query_task::QueryTaskTool;
 pub use tool::task_registry::{AsyncTaskRecord, AsyncTaskStatus, TaskRegistry};
+pub use tool::subagent::{
+    SubAgentContext, SubAgentGroup, SubAgentKillTool, SubAgentPhase, SubAgentState,
+    SubAgentStatus, SubAgentStatusTool, SubAgentTool, SubAgentWaitTool,
+    MAX_PARALLEL_CEILING, MAX_PARALLEL_SUBAGENTS, SUBAGENT_EXCLUDED_TOOLS,
+};
 pub use tool::{Tool, ToolCallInfo, ToolContext, ToolImage, ToolRegistry, ToolResult};

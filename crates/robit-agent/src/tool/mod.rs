@@ -13,6 +13,7 @@ pub mod grep;
 pub mod memory;
 pub mod schedule;
 pub mod search_history;
+pub mod subagent;
 pub mod async_runner;
 pub mod task_registry;
 pub mod query_task;
@@ -208,7 +209,24 @@ pub struct ToolContext {
     /// Cancellation token for this tool call. Async tools pass a clone into
     /// `async_runner.submit` so the Agent can cancel the background work.
     /// Sync tools ignore it.
+    ///
+    /// Scope is **this one call**, and it is only ever fired for calls that the
+    /// Agent tracks as in-flight async work (the `pending_tasks` table) — a
+    /// synchronous tool waiting on this token would wait forever. A long
+    /// *synchronous* tool that must respond to `/stop` needs
+    /// [`ToolContext::turn_token`] instead.
     pub cancel_token: CancellationToken,
+    /// Cancellation token for the **whole current turn** — the snapshot
+    /// `TurnCancel::begin()` handed out when the turn started, i.e. exactly what
+    /// the loop's own cancel checkpoints read.
+    ///
+    /// Why this exists: `/stop` (TUI `Ctrl+D`, GUI stop, Bot `/stop`) fires
+    /// [`crate::cancel::TurnCancel::cancel`], which is a *shared handle* and
+    /// therefore reachable from a tool. `message_rx` is not: it is only polled
+    /// by the top-level `run()` select, which is parked while a tool executes.
+    /// A tool that runs for a long time (the subagent runner, for instance)
+    /// would otherwise be unstoppable until it finished on its own.
+    pub turn_token: CancellationToken,
     /// Shared registry tracking all async tasks for the current Agent. The
     /// `query_task` tool reads this; async tools register themselves here via
     /// the Agent when they submit. Cheap to clone (shared `Arc`).
@@ -219,6 +237,13 @@ pub struct ToolContext {
     /// `task_registry` (binding travels with the context, tools stay
     /// stateless singletons). Cheap to clone.
     pub schedule: Option<crate::schedule::ScheduleContext>,
+    /// Subagent handle, present only when `[app.subagent] enabled` is true (it
+    /// defaults to **on**) and the host attached it via `Agent::with_subagent`.
+    /// The four `subagent*` tools read it — same shared-handle pattern as
+    /// `schedule` (binding travels with the context, tools stay stateless
+    /// singletons, see RFC C11). `None` means the tools error out if somehow
+    /// registered; `bootstrap` does not register them in that case.
+    pub subagent: Option<crate::tool::subagent::SubAgentContext>,
 }
 
 // ============================================================================
@@ -231,6 +256,13 @@ pub struct ToolCallInfo {
     pub id: String,
     pub name: String,
     pub arguments: String,
+    /// 这次调用**是谁**要做的（子智能体 RFC §7）。`None` = Agent 自己的调用；
+    /// 子智能体冒泡确认时由 `SubAgentFrontend` 填成来源标签（如 `"subagent a1b2"`），
+    /// 让前端能把"父在问"和"子在问"区分开。
+    ///
+    /// 注意：**`name` 不得被用来携带来源**。GUI 等处按 `name` 查工具语义（图标、
+    /// 确认渲染），改 `name` 会连带破坏它们（见 RFC C8）。
+    pub origin: Option<String>,
 }
 
 // ============================================================================
@@ -239,7 +271,13 @@ pub struct ToolCallInfo {
 
 /// Registry that manages all available tools.
 pub struct ToolRegistry {
-    tools: HashMap<String, Box<dyn Tool>>,
+    /// `Arc`（而非 `Box`）是为了让 [`ToolRegistry::mirror_excluding`] 能在**不克隆
+    /// 工具实例**的前提下派生出一个子集注册表——子智能体要继承父的工具面（分身语义），
+    /// 而 `Box<dyn Tool>` 不可复制、工具也没有克隆协议。共享同一批实例是**正确**的：
+    /// `Tool: Send + Sync` 且工具必须无状态（per-run 状态一律走 [`ToolContext`]）。
+    ///
+    /// 对外 API 未变：`register` / `register_boxed` 仍收 `Box`（内部 `Arc::from`）。
+    tools: HashMap<String, Arc<dyn Tool>>,
 }
 
 impl ToolRegistry {
@@ -259,7 +297,35 @@ impl ToolRegistry {
     /// [`crate::bootstrap::BootstrapOptions::extra_tools`]) use this; for a
     /// concrete tool type, [`ToolRegistry::register`] is more convenient.
     pub fn register_boxed(&mut self, tool: Box<dyn Tool>) {
-        self.tools.insert(tool.name().to_string(), tool);
+        self.tools.insert(tool.name().to_string(), Arc::from(tool));
+    }
+
+    /// 派生一个新注册表：镜像 `self` 的**全部**工具，跳过 `excluding` 里列出的名字。
+    ///
+    /// 这是子智能体工具面的唯一闸门（子智能体 RFC §5.3）。**必须是注册表层**的
+    /// 剔除，不能靠"少注入一个运行期句柄"代替：后者只让调用失败，工具照样出现在
+    /// 发给模型的 schema 里（模型于是"看得见、必失败"，白占 token 还会重试）。
+    ///
+    /// 与 `create_tools_from_config_with` 的 `standard_tools` 白名单**不同层**：
+    /// 那条只挡通用工具，系统工具照样注册，而且重建注册表会**丢掉宿主经
+    /// `BootstrapOptions.extra_tools` 追加的领域工具**——那份清单在宿主手里，
+    /// 重建方无从得知。镜像则天然保留完整能力面。
+    pub fn mirror_excluding(&self, excluding: &[&str]) -> ToolRegistry {
+        let mut mirrored = ToolRegistry::new();
+        for (name, tool) in &self.tools {
+            if excluding.iter().any(|skip| *skip == name.as_str()) {
+                continue;
+            }
+            mirrored.tools.insert(name.clone(), Arc::clone(tool));
+        }
+        mirrored
+    }
+
+    /// Shared handle to a tool instance (used by the subagent runner to
+    /// re-register the same instance into a mirrored registry). `None` when the
+    /// tool is absent.
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools.get(name).map(Arc::clone)
     }
 
     /// Get a list of all registered tool names.
@@ -397,5 +463,121 @@ mod tests {
         assert!(result.is_error);
         assert!(result.content.contains("root cause"));
         assert!(result.content.contains("outer operation failed"));
+    }
+
+    /// Minimal tool to exercise registry mirroring. `confirm` exists so a test can
+    /// prove the mirrored entry is the **same instance**, not a copy.
+    struct StubTool {
+        name: &'static str,
+        confirm: bool,
+    }
+
+    #[async_trait]
+    impl Tool for StubTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "stub"
+        }
+        fn parameters_schema(&self) -> Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn requires_confirmation(&self) -> bool {
+            self.confirm
+        }
+        async fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolResult> {
+            Ok(ToolResult::success("stub"))
+        }
+    }
+
+    /// Build a registry through the **boxed** entry point on purpose: hosts hand
+    /// domain tools over as `Box<dyn Tool>` (`BootstrapOptions::extra_tools`), so
+    /// that path must keep working after the Box → Arc change.
+    fn registry_with(entries: &[(&'static str, bool)]) -> ToolRegistry {
+        let mut reg = ToolRegistry::new();
+        for (name, confirm) in entries {
+            reg.register_boxed(Box::new(StubTool {
+                name: *name,
+                confirm: *confirm,
+            }));
+        }
+        reg
+    }
+
+    fn sorted_names(list: &[&str]) -> Vec<String> {
+        let mut v: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn mirror_excluding_drops_named_tools_and_keeps_the_rest() {
+        let reg = registry_with(&[
+            ("read", false),
+            ("bash", true),
+            ("subagent", false),
+            ("subagent_kill", false),
+            ("schedule_create", true),
+        ]);
+
+        let mirrored = reg.mirror_excluding(&["subagent", "subagent_kill", "schedule_create"]);
+
+        assert_eq!(
+            sorted_names(&mirrored.tool_names()),
+            vec!["bash".to_string(), "read".to_string()]
+        );
+        // Mirroring is not destructive: the source registry is untouched.
+        assert_eq!(reg.tool_names().len(), 5);
+        // The advertised schema follows the same set (that is what the model sees).
+        assert_eq!(mirrored.tool_schemas().len(), 2);
+    }
+
+    #[test]
+    fn mirror_shares_the_same_tool_instance() {
+        // The reason for Arc over Box: a subagent inherits the parent's tool
+        // instances with no clone protocol, and `Tool` is required to be
+        // stateless (per-run state travels in ToolContext), so sharing is correct.
+        let reg = registry_with(&[("bash", true)]);
+        let mirrored = reg.mirror_excluding(&[]);
+
+        assert!(
+            mirrored.requires_confirmation("bash"),
+            "same instance ⇒ same confirm flag"
+        );
+        assert!(
+            !mirrored.requires_confirmation("absent"),
+            "unknown name must be false, not a panic"
+        );
+
+        let shared = reg.get("bash").expect("present in source");
+        let mirrored_shared = mirrored.get("bash").expect("present in mirror");
+        assert!(
+            Arc::ptr_eq(&shared, &mirrored_shared),
+            "mirroring must share the instance, not copy it"
+        );
+    }
+
+    #[test]
+    fn registry_exclusion_is_the_only_gate_that_hides_a_tool_from_the_schema() {
+        // Subagent RFC §5.3: withholding a runtime handle (e.g. never attaching
+        // ScheduleContext) makes a tool *fail* but leaves it **visible** to the
+        // model. Only registry-level exclusion removes it from the schema, so the
+        // asymmetry is pinned here instead of living only in a comment.
+        let reg = registry_with(&[("schedule_create", true), ("schedule_list", false)]);
+        assert!(reg.contains("schedule_create"));
+
+        let child_surface = reg.mirror_excluding(&["schedule_create", "schedule_list"]);
+        assert!(!child_surface.contains("schedule_create"));
+        assert!(!child_surface.contains("schedule_list"));
+        assert!(
+            child_surface.tool_schemas().is_empty(),
+            "an excluded tool must not reach the model at all"
+        );
+
+        // Contrast: keeping it in the surface still advertises it.
+        let kept = reg.mirror_excluding(&["schedule_list"]);
+        assert!(kept.contains("schedule_create"));
+        assert_eq!(kept.tool_schemas().len(), 1);
     }
 }

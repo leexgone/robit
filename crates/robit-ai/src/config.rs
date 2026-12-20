@@ -227,6 +227,73 @@ pub struct AppConfig {
     /// Scheduled-task settings (`[app.schedule]`). Absent = disabled:
     /// no schedule tools registered, no scheduler loop started.
     pub schedule: Option<ScheduleConfig>,
+    /// Subagent settings (`[app.subagent]`).
+    ///
+    /// **Absent = ENABLED** — unlike every other opt-in section here. That is a
+    /// deliberate break with the repo's "new capability defaults off, unconfigured
+    /// behavior is byte-for-byte unchanged" discipline, made per the user's call
+    /// (subagent RFC decision D4). Consequences that were accepted with it: every
+    /// existing deployment's system prompt gains four tool schemas plus a
+    /// delegation-discipline section, and the model gains a new way to misbehave.
+    /// The escape hatch is `enabled = false`, which registers nothing and appends
+    /// nothing. See CHANGELOG for the user-facing note.
+    pub subagent: Option<SubAgentConfig>,
+}
+
+/// Selector for `[app.subagent]` — deliberately tiny.
+///
+/// Quotas (parallel cap, timeout, report size) are **compile-time constants** in
+/// `robit_agent::tool::subagent`, not config keys: the user asked for a subagent
+/// that is "just a clone of the main agent's capabilities" with no role/config
+/// surface (RFC decisions D5 + §5.6). Adding knobs here would be the first step
+/// back toward the role system that was rejected.
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct SubAgentConfig {
+    /// Master switch. `None` (i.e. the section is absent, or the key is unset)
+    /// means **on**. `Some(false)` disables: no `subagent*` tools registered,
+    /// no prompt section appended, host does not attach the context.
+    pub enabled: Option<bool>,
+    /// In-flight subagent cap. Default 4; `0` is treated as unset (a cap of 0
+    /// would make the tool useless, almost certainly a typo). Clamped to a
+    /// ceiling by the implementation, not here.
+    ///
+    /// **Scope is per Agent instance** — i.e. per TUI session, per GUI session,
+    /// per Bot chat. With N live sessions the process-wide ceiling is
+    /// `N × max_parallel`, which is why this is not a global budget by default.
+    /// The reason a ceiling exists at all: every finished child sends one
+    /// message over `done_tx` (capacity 32) whose `send().await` blocks the
+    /// producer, and the Agent's exit drain only waits 5s before results are
+    /// logged as permanently lost. See `robit_agent::tool::subagent`.
+    pub max_parallel: Option<usize>,
+}
+
+/// Resolve the subagent switch with the D4 default applied.
+///
+/// Single source of truth so no host re-derives "absent means on" and gets it
+/// backwards (the schedule section inverts this, and that inversion is the trap).
+pub fn resolve_subagent_enabled(config: &RobitConfig) -> bool {
+    config
+        .app
+        .as_ref()
+        .and_then(|a| a.subagent.as_ref())
+        .and_then(|s| s.enabled)
+        .unwrap_or(true)
+}
+
+/// Raw `[app.subagent] max_parallel` value, **without defaulting or clamping**.
+///
+/// Deliberately returns `Option`: per the repo's split (see `RateLimitSection`'s
+/// doc — "the resolving/validating code lives with the implementation"), the
+/// default, the `0`-means-unset rule and the ceiling all belong to
+/// `robit_agent::tool::subagent::SubAgentGroup`, which owns the semaphore and can
+/// WARN at the point of use. Keeping a second copy of those numbers here is how
+/// two sources of truth get born.
+pub fn resolve_subagent_max_parallel(config: &RobitConfig) -> Option<usize> {
+    config
+        .app
+        .as_ref()
+        .and_then(|a| a.subagent.as_ref())
+        .and_then(|s| s.max_parallel)
 }
 
 /// Selector for the `[app] memory_mode` long-term memory mechanism.
@@ -1127,6 +1194,60 @@ mod tests {
         assert_eq!(partial.app.unwrap().schedule.unwrap().enabled, Some(false));
         let absent: RobitConfig = toml::from_str("[providers]\n[app]\nmax_steps = 10\n").unwrap();
         assert!(absent.app.unwrap().schedule.is_none());
+    }
+
+    /// 子智能体配置：`[app.subagent]` 全字段/部分/缺省都要能解析，并且**缺省方向**
+    /// 必须与 `[app.schedule]` 相反（enabled 缺省为真、max_parallel 缺省交由实现兜底）。
+    /// 键名同时钉一条——`SubAgentConfig` 不加 `deny_unknown_fields`（仓库惯例），
+    /// 写错的键会被**静默忽略**成死配置（`[channels.*.rate_limit]` 已踩过，见 CLAUDE.md）。
+    #[test]
+    fn test_parse_subagent_config_and_default_direction() {
+        let full: RobitConfig = toml::from_str(
+            r#"
+            [providers.default]
+            base_url = "https://example.com/v1"
+            api_key = "sk-test"
+            [[providers.default.models]]
+            id = "m"
+            [app.subagent]
+            enabled = false
+            max_parallel = 6
+            "#,
+        )
+        .unwrap();
+        let s = config_app(&full).subagent.clone().unwrap();
+        assert_eq!(s.enabled, Some(false));
+        assert_eq!(s.max_parallel, Some(6));
+        assert!(!resolve_subagent_enabled(&full));
+        assert_eq!(resolve_subagent_max_parallel(&full), Some(6));
+
+        // 只写一个键：另一个是 None，不是"跟着一起关"。
+        let partial: RobitConfig =
+            toml::from_str("[providers]\n[app.subagent]\nmax_parallel = 3\n").unwrap();
+        assert_eq!(resolve_subagent_max_parallel(&partial), Some(3));
+        assert!(
+            resolve_subagent_enabled(&partial),
+            "写了 max_parallel 不该把开关顺带关掉"
+        );
+
+        // **缺省方向**：整段缺省 = 开启（决策 D4），与 `[app.schedule]` 的缺省假相反。
+        let absent: RobitConfig = toml::from_str("[providers]\n[app]\nmax_steps = 10\n").unwrap();
+        assert!(config_app(&absent).subagent.is_none());
+        assert!(
+            resolve_subagent_enabled(&absent),
+            "缺省必须为真——这是有意的破例，改这里等于改默认行为"
+        );
+        assert_eq!(resolve_subagent_max_parallel(&absent), None);
+
+        // 键名写错时是静默 None（本解析器不吃未知键），所以宿主只能经 resolver 读值。
+        let typo: RobitConfig =
+            toml::from_str("[providers]\n[app.subagent]\nmax_parallelism = 8\n").unwrap();
+        assert_eq!(resolve_subagent_max_parallel(&typo), None);
+        assert!(config_app(&typo).subagent.is_some(), "节本身要存在");
+    }
+
+    fn config_app(config: &RobitConfig) -> &AppConfig {
+        config.app.as_ref().expect("test configs always carry [app]")
     }
 
     #[test]

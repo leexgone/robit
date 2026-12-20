@@ -10,18 +10,19 @@
 //!   events out on a `tokio::sync::broadcast` channel and turns
 //!   `request_tool_confirmation` into a push/resolve handshake: the confirm
 //!   request is broadcast to clients, and the agent task suspends on a
-//!   oneshot slot until [`WebBridge::resolve_confirm`] (or a timeout /
-//!   disconnect) answers it.
+//!   oneshot keyed by `tool_call_id` until [`WebBridge::resolve_confirm`] (or
+//!   a timeout / disconnect) answers it.
 //! * [`WebBridge`] — the host-facing wiring: message injection
 //!   ([`WebBridge::send_user_text`]) plus the subscribe/confirm endpoints.
 //!
-//! Wire format (one JSON object per event, discriminated by `type`):
+//! Wire format (one JSON object per event, discriminated by `type`); the
+//! `origin` below appears only when a subagent bubbled the request up:
 //!
 //! ```json
 //! {"type":"text_delta","text":"…"}
 //! {"type":"tool_call","tool_call_id":"…","name":"…","arguments":"…"}
 //! {"type":"tool_result","tool_call_id":"…","is_error":false,"content":"…"}
-//! {"type":"confirm_request","tool_call_id":"…","name":"…","arguments":"…"}
+//! {"type":"confirm_request","tool_call_id":"…","name":"…","arguments":"…","origin":"…"}
 //! {"type":"turn_complete"}
 //! ```
 //!
@@ -29,9 +30,13 @@
 //! on purpose: this crate has no HTTP framework dependency. A typical axum
 //! host maps `WebEvent` into SSE frames with `Event::default().json_data(e)`.
 //!
-//! Design note: single-slot confirmation matches the agent loop, which
-//! requests tool confirmations serially. Multi-session hosts should create
-//! one [`WebBridge`] per session.
+//! Design note: pending confirmations live in a map indexed by `tool_call_id`,
+//! not a single slot. A session can hold several outstanding requests at once
+//! — a subagent's confirmation bubbles up into its parent's frontend while the
+//! parent's own tool batch is still waiting (see `docs/robit-rfc-subagent.md`
+//! §2 C7 / §7.1) — so hosts must answer per id and may expect `origin` on
+//! `confirm_request`. Multi-session hosts still create one [`WebBridge`] per
+//! session.
 
 pub mod bridge;
 pub mod event;

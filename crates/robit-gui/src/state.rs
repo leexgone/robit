@@ -266,11 +266,16 @@ impl AppState {
 
         let confirmations = Arc::clone(&self.confirmations);
         let auto_approve = self.auto_approve;
+        // 与下面喂给 Agent 的 `tools` 是同一份 Arc：GuiFrontend 需要用它查
+        // `requires_confirmation`，判定必须和 Agent 侧同源（见 frontend.rs
+        // `GuiFrontend::tool_registry` / 子智能体 RFC C8）。
+        let tool_registry = Arc::clone(&self.tool_registry);
         let gui_frontend = Arc::new(GuiFrontend {
             event_tx,
             confirmations,
             session_id: session_id.to_string(),
             auto_approve,
+            tool_registry,
         });
 
         // Load history messages from database
@@ -293,6 +298,18 @@ impl AppState {
         let memory = robit_agent::memory::resolve_memory_settings(&self.config, &self.working_dir)
             .map_err(|e| format!("Failed to resolve memory settings: {}", e))?;
 
+        // 子智能体接线要用的几份克隆：`Agent::with_history` 会把 originals move 进去
+        // （口径同 robit-tui/src/main.rs 的同名注释）。
+        let sub_llm_client = Arc::clone(&llm_client);
+        let sub_tools = Arc::clone(&tools);
+        let sub_skills = Arc::clone(&skills);
+        // **本会话的** GuiFrontend：子的确认冒泡与里程碑事件因此落在发起那次调用的
+        // 会话 UI 上，而不是活跃会话或全局某处。
+        let sub_frontend = Arc::clone(&gui_frontend) as Arc<dyn robit_agent::Frontend>;
+        let sub_working_dir = working_dir.clone();
+        // 与 ToolContext 用的 `memory.dir` 同源（同一个 resolve_memory_settings 结果）。
+        let sub_memory_dir = memory.dir.clone();
+
         let agent = Agent::with_history(
             llm_client,
             tools,
@@ -314,6 +331,41 @@ impl AppState {
         ));
         // Per-turn LLM step cap from [app] max_steps (default 20 when absent).
         let agent = agent.with_max_steps(self.config.app.as_ref().and_then(|a| a.max_steps));
+
+        // 子智能体接线（子智能体 RFC §9 M1）。四个 `subagent*` 工具由 bootstrap 按
+        // `[app.subagent] enabled` 注册进**共享** registry，运行期句柄得宿主在这里附上：
+        // 只注册不附 ⇒ 模型看得见四个工具、每次调用都回 "not enabled in this session"
+        // （即"看得见但必失败"那个最坏形态）。
+        //
+        // **顺序是硬要求**：必须排在 `with_max_steps` 之后。`Agent::with_subagent` 读父
+        // 此刻的 `max_loop_iterations` 作为子的步数上限（D5：子不另设旋钮），写在它之前
+        // 子就会沿用构造期默认 20 而不是 `[app] max_steps` 的配置值。
+        //
+        // 开关一律走 `resolve_subagent_enabled`：它的缺省方向是**真**（D4），与
+        // `[app.schedule]` 那类缺省假相反，手抄 `unwrap_or(...)` 早晚抄反。
+        //
+        // GUI 是多会话的：每个会话的 Agent 各拿一份 `SubAgentContext` ⇒ 各自一份
+        // `SubAgentGroup` ⇒ `[app.subagent] max_parallel`（缺省 4）是**每会话**的额度，
+        // 不是全局额度。这是 RFC §5.6 的有意语义（配额跟着回合走），
+        // **不要"优化"成跨会话共享**——那样一个会话里的长任务会饿死其它会话。
+        let agent = if robit_ai::config::resolve_subagent_enabled(&self.config) {
+            agent.with_subagent(robit_agent::SubAgentContext::new(
+                sub_llm_client,
+                sub_tools,
+                sub_skills,
+                sub_frontend,
+                sub_working_dir,
+                sub_memory_dir,
+                context_config.cloned(),
+                context_window,
+                auto_approve,
+                // 原值交给 SubAgentGroup 收口（缺省/钳位在实现侧，见 RFC §5.6）。
+                robit_ai::config::resolve_subagent_max_parallel(&self.config),
+            ))
+        } else {
+            agent
+        };
+
         // Attach the scheduled-task handle bound to this session so the
         // schedule_* tools create tasks owned by (source="gui", session_id).
         let agent = match &self.schedule {

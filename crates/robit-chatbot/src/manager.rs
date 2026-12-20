@@ -435,9 +435,16 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         let text = msg.text.trim().to_lowercase();
 
         // If this is a confirmation reply, route it to the Confirmer (not the Agent).
+        // Awaited entry point: when the reply carries an address that cannot be
+        // resolved (`确认 9` out of range, or an id prefix matching several
+        // entries) the Confirmer sends a hint first and approves nothing — awaiting
+        // it keeps that hint ordered *before* the message falls through to the
+        // Agent, so the user does not watch the Agent answer while the "未批准任何
+        // 调用" notice is still in flight (subagent RFC §7.1 / §9 M0-C7-Bot).
         if self
             .confirmer
-            .check_confirmation_response(&chat_id, &text)
+            .handle_confirmation_reply(&chat_id, &text)
+            .await
             .is_some()
         {
             return;
@@ -1263,6 +1270,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
 
         tracing::debug!("spawn_session_agent: creating Agent with history...");
         let memory = robit_agent::memory::resolve_memory_settings(&self.config, &self.working_dir)?;
+        // `MemorySettings` is moved into `Agent::with_history` below, so the
+        // subagent handle's memory dir (which must be the same one the parent's
+        // `ToolContext.memory_dir` gets — agent.rs:291) is cloned here.
+        let sub_memory_dir = memory.dir.clone();
         let agent = Agent::with_history(
             Arc::clone(&self.llm_client),
             Arc::clone(&self.tool_registry),
@@ -1311,6 +1322,50 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
                 },
             }),
             None => agent,
+        };
+
+        // 子智能体接线（子智能体 RFC §7 / §9 M0–M1；TUI 先接，这里是 Bot 侧）。
+        //
+        // 顺序是硬要求：**必须晚于 `with_max_steps`**。`Agent::with_subagent` 把父此刻的
+        // `max_loop_iterations` 烘焙成子的回合步数上限（D5：子不另设旋钮），写反了子就
+        // 沿用构造期默认 20 而不是 `[app] max_steps`（agent.rs:371-373）。
+        //
+        // 判定只走 `resolve_subagent_enabled`：它的缺省方向是**真**（D4），与
+        // `[app.schedule]` 的缺省假相反，手抄 `unwrap_or(..)` 迟早和 robit-ai 漂移。
+        // 漏接这个句柄的形态更糟：四个 `subagent*` 工具由 bootstrap 无条件注册进共享
+        // registry（robit-ai 里那份），模型看得见、每次调用却回 "not enabled in this
+        // session"——"工具可见但必失败"。
+        //
+        // **每 chat 一份 `SubAgentContext`（因而一份 `SubAgentGroup`）是有意语义**：
+        // 在途子并发上限 4 计的是「这个会话有几个子」，不是全局（RFC §5.6）。把它提到
+        // `ChatbotManager` 上跨会话共享看着更省，实际是一个群跑满就饿死另一个群。
+        let agent = if robit_ai::config::resolve_subagent_enabled(&self.config) {
+            let sub_ctx = robit_agent::SubAgentContext::new(
+                Arc::clone(&self.llm_client),
+                Arc::clone(&self.tool_registry),
+                Arc::clone(&self.skill_registry),
+                // 父前端 = 本 chat 的 `ChatbotFrontend`：子的确认冒泡（走同一个
+                // `Confirmer`，于是落进刚做的 FIFO 寻址）与 `SubagentUpdate` 里程碑
+                // 都回到这个 chat（RFC §7）。
+                Arc::clone(&frontend) as Arc<dyn Frontend>,
+                self.working_dir.clone(),
+                sub_memory_dir,
+                self.config
+                    .app
+                    .as_ref()
+                    .and_then(|a| a.context.as_ref())
+                    .cloned(),
+                self.context_window,
+                // 与上面传给 `Agent::with_history` 的 `auto_approve` 同源：子的确认
+                // 姿态继承父（RFC §7），两个值不一致等于给子开了另一档权限。
+                self.auto_approve,
+                // `[app.subagent] max_parallel` 原值；缺省/钳位在 SubAgentGroup 里收口。
+                // 注意语义是**每 chat** 一份配额（下面注释解释过为何不跨会话共享）。
+                robit_ai::config::resolve_subagent_max_parallel(&self.config),
+            );
+            agent.with_subagent(sub_ctx)
+        } else {
+            agent
         };
 
         // 宿主侧句柄必须在 agent 被 move 进后台任务之前取走。

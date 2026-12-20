@@ -8,6 +8,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- **子智能体（subagent）：把自包含的子任务派给一个独立运行的内层 Agent 在后台执行**（`robit-agent::tool::subagent`，设计见 [`docs/robit-rfc-subagent.md`](docs/robit-rfc-subagent.md)）。四个新工具：`subagent`（派发，立即返回 id）、`subagent_status`（查状态，含**已触碰文件**清单）、`subagent_wait`（等并直接取回完整报告）、`subagent_kill`（终止在途子并回收并发额度）。
+  - **买的是什么**：主价值是**上下文隔离**——子的中间过程（读 20 个文件、跑三轮测试）不进父窗口，父只收到一份带执行痕迹的报告；其次是**不阻塞**（派发后父继续工作，完成时在回合边界收到通知）与**并行**（连着派几个就是并发）。
+  - **实现形状**：子在工具内部构造一个真 `Agent` 实例并**把它当作 `select!` 的一支来驱动**（不 spawn——`AsyncTaskRunner::submit` 取消时直接 drop work future，spawn 出去会留下一个仍在写文件的孤儿；不 drop 则 `Agent::Drop` 的级联取消自动生效）。整条主循环（压缩、重试、步数闸门、取消检查点）原样复用，**没有新增第二份回合循环**——`run_skill_turn` 已经示范过那样做的漂移成本。终局报告走既有的 `pending` + `handle_async_done` 通路，即 `docs/roadmap.md` 当年点名留给子智能体的那条路。
+  - **隔离是三层**：子的 `MemoryMode::Off`（`memory.md` 一个字都不注入）+ 四件记忆工具与 `search_history` 从工具面剔除 + `custom_prompt` 绕过父的 `AGENTS.md`/宿主人格。决策 D2「彻底隔离」。
+  - **能力是分身而非裁剪**：子的工具面 = 父 registry 的**镜像** − 排除集（13 件：`subagent*`×4 结构上杜绝孙智能体、记忆×4、`search_history`、`schedule_*`×4）。镜像而非重建，是因为重建会**丢掉宿主经 `BootstrapOptions.extra_tools` 追加的领域工具**。为此 `ToolRegistry` 内部从 `Box<dyn Tool>` 改为 `Arc<dyn Tool>` 并新增 `mirror_excluding` / `get`（**公开 API 零破坏**：`register` / `register_boxed` 签名不变）。决策 D3「子必须有写能力」、D6「调度仅主智能体可用」。
+  - **确认**：子的确认姿态**继承父的 `auto_approve`**（不新增配置）。手动模式下子的确认冒泡给同一个真人，来源标在新增的 `ToolCallInfo.origin` 上——**`name` 字段刻意不携带来源**，因为前端按 `name` 查 registry 决定要不要渲染确认按钮。
+  - ⚠️ **`[app.subagent] enabled` 缺省为真**，这是对本仓库「新能力一律缺省 off、不配置行为逐字节不变」惯例的**有意破例**（决策 D4，用户拍板）。后果：所有现存部署的系统提示词多出四个工具 schema 与一段委派纪律。**要回到旧行为，显式写 `[app.subagent] enabled = false`**——四个工具全部不注册、提示词段也不追加。
+  - **配置面只有两个键**（D5「无角色、无配置」的口径下唯一开口）：`enabled` 与 `max_parallel`（在途子智能体上限，缺省 4；`0` 视为未配置、超过 16 钳到 16 并 WARN）。超时 900s、报告 16KiB、里程碑 20 条仍是编译期常量。`max_parallel` 的语义是**每 Agent 实例**（每会话/每 chat），进程内总上界为 `活跃会话数 × max_parallel`；封顶理由是 `done_tx` 容量 32 且其 `send().await` 会阻塞生产方，而 Agent 退出时的 drain 只有 5 秒窗口——超配会得到一个**静默丢结果**的配置，所以宁可钳住并说明。缺省与钳位都在 `SubAgentGroup::with_capacity` 收口（robit-ai 只回原值，遵守"解析面不放策略"的既有分工）。所有面向模型的文案（拒绝原因、状态表的"并发上限 N"）读**生效值**而非常量——有变异验证钉着：把文案改回读常量，`rejection_and_status_report_the_effective_capacity_not_the_default` 立刻以"真实上限 2、文案却说 4"变红。
+  - 已知不足（不是 bug，是设计边界，详见 RFC §12）：多个子并写同一文件**无锁保护**（靠 `subagent_status` 暴露已触碰清单 + 委派纪律把编排责任交回主智能体）；`subagent_wait` 期间父回合冻结、用户消息排队；子随父 Agent 被 drop 而终止且报告不可恢复。
+  - **验证**：`cargo test --workspace` **1032 passed / 0 failed / 3 ignored**（基线 983，净 +49 条）；`cargo check --workspace --all-targets` 0 warning 0 error。关键不变式做了**变异验证**（不只是"跑绿了"）：把子的 `TextDelta` 改成转发给父前端，`child_stream_never_leaks_into_parent_channel` 立刻以 `子事件泄漏进父通道：["TextDelta"]` 变红；把 `ToolContext::turn_token` 改成一个新建令牌，`sync_tool_observes_turn_cancellation_mid_batch` 在 4 秒后变红（其余取消测试全照绿——这条钉子买到了别处买不到的覆盖）；把 `FinalizeOnDrop` 的落定调用注释掉，`cancel_via_async_runner_...` 以"实际仍是 Running"变红；把配额文案改回读常量，`rejection_and_status_report_the_effective_capacity_not_the_default` 以"真实上限 2、文案却说 4"变红。Bot 侧的 FIFO 修复另有实证：同形状 key 三次独立进程的 `HashMap` 顺序各不相同、三次都没答最早那条，故 `concurrent_inserts_drain_in_seq_order` 在旧实现下约 1/8! 概率通过。
+
 ### Changed
 
 - **收掉 edition 2024 解锁的全部 `collapsible_if`：40 处嵌套 `if` 合成 let 链（`style` 提交，零行为变更、零 API 变更）**。把 `if let P = x { if Q { … } }` 写成 `if let P = x && Q { … }`，取值与校验挤在同一行，读起来是一句完整的前置条件而不是两层缩进。
@@ -16,6 +29,16 @@
   **一处判断修正**：原计划跳过 body 超过 15 行的 4 处（`tui/ui.rs:544` 47 行、`agent.rs:2318` 34 行、`agent.rs:2267` 25 行、`context/mod.rs:215` 22 行）以免空白 churn 打死 `git blame`，实做后改为**全部转换**：这 4 处全是「同一个值连续解构两次」这一 let 链的教科书场景，且与已转换的同形代码必须一致——留成「36 改 4 不改、又不写 `#[allow]` 说明」是最糟的混合状态。空白改动用 `git blame -w` 可穿透。也没加任何 `#[allow]`：CI 无 clippy / `-D warnings` 门禁，压制注释在这里纯属噪音。
   **vendored 层零改动**：`crates/robit-feishu/src/feishu_ws/` 与 `crates/robit-wechat/src/weixin_agent/` 一条都没命中（`git diff --name-only` 过滤确证），与上游的逐字可比性完好。
   **验证**：`cargo check --workspace --all-targets` 0 warning 0 error；`cargo clippy --workspace --all-targets` raw 39 条、`collapsible_if` 归零、九类计数与 edition 2021 基线逐类相同；`cargo test --workspace` **983 passed / 0 failed / 3 ignored**，与发版基线完全一致。净 `+76 / −117`。
+
+- **事件与确认面的两处扩展**（都是 additive，旧前端加一臂即可）：
+  - `AgentEvent::SubagentUpdate { parent_tool_call_id, subagent_id, label, phase, summary }`——子智能体进展的**唯一**合法出口。存在理由是 `AgentEvent` 不带会话归属字段：子的 `TextDelta`/`TurnComplete` 原样进父事件流会让 GUI 把父正文拼上子的话、并把父会话状态打成「已空闲」。`parent_tool_call_id` 因此是必须保留的归属键。不渲染子过程的端可安全忽略（与 `ScheduledTaskFired` 同纪律）。`robit-web` 侧对应新帧 `subagent_update`、`confirm_request` 帧新增可选 `origin`（见 `docs/protocol.md`）。
+  - **并发待批**：引入后台运行的子之后，一个会话可以同时挂多条待确认，而三处实现原本都隐含「一条串行确认流」。因此 Web 的 `ConfirmSlot` 从单槽改为按 `tool_call_id` 索引的 map（只有重复同 id 才顶替旧的）；Bot 的确认文案加 `[N/M]` 序号与来源、答复支持「裸关键词 = 最早一条 / `确认 2` = 第 N 条 / `确认 <id前缀>` = 唯一前缀」；`robit-web` 的 `resolve_confirm` / `reject_pending_confirms` **签名未变**，宿主无需改代码。详见 `docs/architecture.md` 工具确认一节。
+
+### Fixed
+
+- **GUI：需确认的工具在界面上没有可点按钮、回合永久卡死**（`robit-gui/src/frontend.rs`）。根因是把「哪些工具要确认」在 GUI 侧**又写了一遍**——硬编码 `matches!(name, "bash" | "write" | "edit")`，而注册表里 `generate_image` / `forget` / `schedule_create` / `schedule_edit` 四者的 `requires_confirmation()` 都返回 `true`。于是 Agent 侧阻塞等确认、React 侧因 `requires_confirm=false` 把卡片直接标成 `running`、按钮条不渲染。改为读同一份 `Arc<ToolRegistry>::requires_confirmation(name)`，判定与 Agent 侧严格同源。**这是用户现在就能踩到的缺陷，与子智能体无关**，随手修在本次 M0 里。
+- **GUI：确认等待没有超时**（同上文件）。原 `rx.await.unwrap_or(false)` 在 WebView 断线/关闭时永久挂起，且 `confirmations` map 里的 responder 不会自愈。现包一层 60s 超时（具名常量，与 Bot `confirm_timeout_secs` 缺省同口径；GUI 暂无该配置项），并在答复/失效/超时三条路径统一摘 key，避免僵尸条目单调增长。超时后新增 `UiEvent::ConfirmationExpired` 帧把卡片收口为 `rejected`，不再依赖上游「Agent 随后会发一条 ToolCallResult」这条不变式。
+- **Bot：多条并发待批时，答复命中哪一条是随机的**（`robit-chatbot/src/confirmer.rs`）。原实现用 `HashMap::keys().find(前缀匹配)` 取「第一个」，而 `HashMap` 迭代顺序**每进程重新播种**——实测三次独立进程分别命中 `call_02` / `call_01` / `call_01`，都不是最早那条。现给待批加单调 `seq`，FIFO 只按 `seq` 排，注册与算 `[N/M]` 在同一次持锁内完成（提示词上的位置与解析器看到的位置不会不一致）。裸关键词行为逐字兼容。顺带修掉两处同文件缺陷：`chat_id` 含 `:` 时前缀匹配会**跨会话串答复**（`group` 抢走 `group:1` 的待批），改为精确匹配；极端情形下旧代码会删掉条目却返回 `None`（槽位静默消失）。
 
 _维护提示：新变更按 `### Added` / `### Changed` / `### Fixed` 分组记在本节，发版时整节改名成 `## [X.Y.Z] - YYYY-MM-DD`，再在文件头补回一个空的 `[Unreleased]`、并把底部 compare link 块加上本版那一行——漏了那行，版本标题在 GitHub 上就渲染成字面量而不是链接（0.2.x ~ 0.15.x 曾这样断掉，见 `bfb4db9`）。流程见 `CLAUDE.md` 发版步骤 2。_
 

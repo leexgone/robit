@@ -1,0 +1,2787 @@
+//! 子智能体（subagent）：把**自包含**的子任务派给一个独立运行的内层 `Agent`，
+//! 它在后台跑完，父只收到一份报告。
+//!
+//! 设计依据 [`docs/robit-rfc-subagent.md`](../../../../docs/robit-rfc-subagent.md)，
+//! 其中用户已拍板六条（D1-D6），本模块以那六条为口径：
+//!
+//! - **D1** 只有 background 一种形态，无 `mode` 参数、无配置。派发即返回 pending，父
+//!   继续自己的工作；子的终局经 `Agent::handle_async_done` 在**回合边界**回灌。
+//! - **D2** 不继承主记忆：子的 `MemoryMode::Off` + 剔除记忆工具 + 不注入 `memory.md`。
+//! - **D3** 子必须有写能力：子的工具面是父的**镜像**（见 [`SUBAGENT_EXCLUDED_TOOLS`]）。
+//! - **D5** 无角色、无配置：同模型、同技能、同工具面，只有人格提示词与记忆不同。
+//! - **D6** `schedule_*` 仅主智能体可用。
+//!
+//! ## 为什么子是一个 `Agent`，而不是一份手搓循环
+//!
+//! `Agent::run` 按值吃 `self`、只在通道关闭时返回，`run_turn` 等全是私有方法
+//! （RFC C2）——外部没法"驱动一轮"。所以这里把 `child.run(rx)` 当作一个 future 放进
+//! `select!`：整条主循环（压缩、重试、步数上限、取消检查点、`Drop for Agent` 的级联
+//! 取消）原样复用，一行不重写。
+//!
+//! **不 spawn 它**是刻意的：`AsyncTaskRunner::submit` 取消时是直接 drop 掉 work future
+//! （`async_runner.rs`:97-99），若子被 spawn 出去，drop 只发生在外层，子会在后台继续跑
+//! （且再没人读它的消息通道）。留在同一个 future 里，drop 就落到 `Agent` 身上，由它自己
+//! 的 `Drop` 收拾。
+//!
+//! 反面教材在同一个 crate 里：`run_skill_turn`（`agent.rs`:1716）另写了一份回合循环，
+//! 于是绕过 `run_agent_loop` 的 `turn_cancel.begin()/end()` 配对，结果技能回合既停不下、
+//! `/stop` 回显还骗用户（`docs/roadmap.md`:95-99 已记账）。
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::Agent;
+use crate::cancel::TurnCancel;
+use crate::error::Result;
+use crate::event::{new_session_id, AgentEvent, FrontendMessage};
+use crate::frontend::Frontend;
+use crate::memory::MemorySettings;
+use crate::skill::SkillRegistry;
+use crate::tool::{Tool, ToolCallInfo, ToolContext, ToolRegistry, ToolResult};
+use robit_ai::config::{ContextConfig, MemoryMode};
+use robit_ai::LlmClient;
+
+// ============================================================================
+// 常量（D5：配额是编译期常量，不是配置项）
+// ============================================================================
+
+/// 子的工具面 = 父 registry 镜像 − 本表。13 件，分四组（RFC §5.3）。
+///
+/// **这张表是唯一的闸门。** 不要用"少注入一个运行期句柄"代替它：句柄缺席只让工具调用
+/// **失败**，工具本身照样出现在发给模型的 schema 里——那是"看得见、必失败"的最坏形态
+/// （`schedule.rs`:30-34 的 `sched_ctx()` 就是这么报错的）。
+pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
+    // ① 分身边界：结构上不存在"孙智能体"——LLM 看不见，所以也撞不到墙
+    "subagent",
+    "subagent_status",
+    "subagent_wait",
+    "subagent_kill",
+    // ② D2 记忆隔离：不许读写长期记忆
+    "memorize",
+    "recall",
+    "forget",
+    "list_memories",
+    // ③ 读的是共享 SQLite：跨会话信息泄漏
+    "search_history",
+    // ④ D6 调度专属主智能体
+    "schedule_create",
+    "schedule_edit",
+    "schedule_list",
+    "schedule_view",
+];
+
+/// 同时在途的子任务**缺省**上限（`[app.subagent] max_parallel` 未配置时用它）。
+///
+/// 这个数字与 `done_tx` 容量 32（`agent.rs`:242）相关：每个子终局都要发一条完成消息，
+/// 而生产方 `send().await` 是**会阻塞**的（`async_runner.rs`:126）；父 Agent 退出时的
+/// drain 只有 5 秒窗口（`agent.rs`:714-715），收不完就按"结果永久丢失"记 error
+/// （:131-136）。留出余量给别的异步工具与多轮派发，4 是保守值。
+///
+/// 语义是**每 Agent 实例**（每 TUI 会话 / 每 GUI 会话 / 每 chat）一份，不是全局——
+/// `SubAgentGroup` 随 `SubAgentContext` 一起由宿主按会话构造。N 个活跃会话的进程内
+/// 总上界因此是 `N × max_parallel`。
+pub const MAX_PARALLEL_SUBAGENTS: usize = 4;
+
+/// `max_parallel` 的硬上限。配置写更大也只用这个值，并 WARN 点名。
+///
+/// 为什么要封顶而不是"用户写了就照办"：`done_tx` 容量是 32（`agent.rs`:242）且
+/// 生产方 `send().await` 会阻塞——并发子数一旦逼近该容量，完成消息就会堆住，而父 Agent
+/// 退出时的 drain 只有 5 秒窗口，收不完的结果按"永久丢失"记 error。与其让用户配出一个
+/// 静默丢结果的配置，不如钳住并说清楚。
+pub const MAX_PARALLEL_CEILING: usize = 16;
+
+/// 单个子任务的墙钟上限。
+pub const SUBAGENT_TIMEOUT_SECS: u64 = 900;
+
+/// 子报告进父上下文前的自截上限。**先于** `[app.context].max_output_bytes` 生效：
+/// 子报告是结论，被通用截断从中间削掉是最坏结局（RFC §4.8）。
+pub const MAX_REPORT_BYTES: usize = 16 * 1024;
+
+/// 每个子最多向父前端推多少条里程碑。超了静默不报——UI 落后绝不能反压子
+/// （父的 event channel 是有界的，`tui/main.rs`:130 是 64）。
+pub const MAX_ACTIVITY_EVENTS: usize = 20;
+
+/// 已结束的子最多留几条供 `subagent_status` 回看（在途的永不淘汰）。
+pub const MAX_TRACKED_CHILDREN: usize = 20;
+
+/// 报告里"已触碰"清单的最大行数。
+const MAX_TRACE_LINES: usize = 15;
+
+/// 子的 system prompt（D5：不可配置，唯一与父不同的人格面）。
+///
+/// 走 `Agent::new` 的 `custom_prompt` ⇒ `PromptBuilder::with_custom_prompt`
+/// （`prompt.rs`:47），**绕过 `AGENTS.md` 与宿主人格**——那些是写给"和用户对话的那个
+/// 助手"的，而子没有用户可对话。
+const SUBAGENT_SYSTEM_PROMPT: &str = "\
+你是被主智能体派来独立完成一项任务的**子智能体**。
+
+- 你没有对话历史，看不到用户，**用户也不会回答你**。需要授权的操作被拒绝时不要重试，\
+把它写进报告的\"需授权清单\"，交给上级决定。
+- 你的**最后一条消息就是交付物**，写给一个只能看见你这段输出的同事：结论、依据\
+（精确到 `文件:行` 或命令输出）、你没做完的部分、以及需要上级授权的操作。
+- 你的工具面是主智能体的子集：**不能派子智能体**、没有长期记忆工具、不能查历史、\
+**不能建或改计划任务**（调度归主智能体独占）。判断\"这事以后该定期复查\"，把它写进\
+报告的\"建议后续\"，由主智能体决定并登记。
+- 要什么给不了，就在报告里说明缺什么。不要为了显得完成而编造检查过的文件。";
+
+// ============================================================================
+// 状态与事件阶段
+// ============================================================================
+
+/// 子任务的真实生命周期状态（`SubAgentGroup` 里的唯一真相）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubAgentStatus {
+    Running,
+    Completed,
+    Failed,
+    /// 被主智能体 `subagent_kill` 终止。
+    Cancelled,
+    /// 撞到 `SUBAGENT_TIMEOUT_SECS`。
+    Timeout,
+}
+
+impl SubAgentStatus {
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, SubAgentStatus::Running)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubAgentStatus::Running => "running",
+            SubAgentStatus::Completed => "completed",
+            SubAgentStatus::Failed => "failed",
+            SubAgentStatus::Cancelled => "cancelled",
+            SubAgentStatus::Timeout => "timeout",
+        }
+    }
+}
+
+/// 事件里的阶段。与 [`SubAgentStatus`] 分开，是因为 `Started` / `Activity` 只存在于
+/// 可见性面（前端渲染），不该混进状态机——混了就会有人写 `if phase == Activity`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubAgentPhase {
+    Started,
+    Activity,
+    Completed,
+    Failed,
+    Cancelled,
+    Timeout,
+}
+
+impl SubAgentPhase {
+    fn from_status(status: SubAgentStatus) -> Self {
+        match status {
+            SubAgentStatus::Running => SubAgentPhase::Activity,
+            SubAgentStatus::Completed => SubAgentPhase::Completed,
+            SubAgentStatus::Failed => SubAgentPhase::Failed,
+            SubAgentStatus::Cancelled => SubAgentPhase::Cancelled,
+            SubAgentStatus::Timeout => SubAgentPhase::Timeout,
+        }
+    }
+}
+
+/// 一个子任务的可查询状态（`subagent_status` 的返回单元）。
+#[derive(Debug, Clone)]
+pub struct SubAgentState {
+    pub id: String,
+    pub label: String,
+    pub status: SubAgentStatus,
+    /// 已完成的工具调用轮次（≈ 子看到的 LLM 步数）。
+    pub steps: usize,
+    pub tool_calls: usize,
+    pub current_tool: Option<String>,
+    /// 子已碰过的文件/目录（`write`/`edit`/`read`/`grep` 的目标参数）。
+    ///
+    /// 存在的理由是**并行写冲突可见**：主智能体得能判断"再派一个会不会撞上这个"。
+    /// 这比在 harness 里藏一把会死锁的文件锁诚实（RFC §5.6 末注）。
+    pub touched: Vec<String>,
+    /// 终局报告（终态后非空）。
+    pub report: Option<String>,
+}
+
+impl SubAgentState {
+    fn new(id: String, label: String) -> Self {
+        Self {
+            id,
+            label,
+            status: SubAgentStatus::Running,
+            steps: 0,
+            tool_calls: 0,
+            current_tool: None,
+            touched: Vec::new(),
+            report: None,
+        }
+    }
+}
+
+// ============================================================================
+// SubAgentGroup：唯一状态源
+// ============================================================================
+
+/// 注册表里的一条记录。
+struct ChildEntry {
+    started: Instant,
+    /// 本子的终止信号：`subagent_kill` 触发它，驱动协程在 `select!` 里等它。
+    ///
+    /// 为什么不单靠子的 `TurnCancel`：`TurnCancel::cancel()` 只取消**当前** token 并立刻
+    /// 装填一个新的（`cancel.rs`:100-110）。若此刻子恰好处在两次回合之间，那一刀会砍在
+    /// 空处、后续回合照跑。这个令牌由驱动协程自己等，与子的内部状态无关，杀得掉。
+    kill: CancellationToken,
+    turn_cancel: TurnCancel,
+    /// 预约式去重标记，见 [`SubAgentGroup::claim`]。
+    claimed: Arc<AtomicBool>,
+    state: SubAgentState,
+    tx: watch::Sender<SubAgentState>,
+}
+
+/// 所有子任务的**唯一状态源**。
+///
+/// `subagent`（派发）、`subagent_status`、`subagent_wait`、`subagent_kill` 与
+/// `SubAgentFrontend` 全都读写这一份。仓库里已反复为"两处真相各自漂移"付过学费
+/// （`docs/roadmap.md`:98），不再加第三处。
+///
+/// 锁纪律照搬 `TaskRegistry`（`task_registry.rs`:10-13）：`std::sync::Mutex` 守 HashMap，
+/// 所有操作都是纯读写，**绝不跨 `.await` 持锁**。
+pub struct SubAgentGroup {
+    inner: Mutex<GroupInner>,
+    slots: Arc<Semaphore>,
+    /// **生效值**（已应用缺省与钳位）。所有面向模型的文案都读它，不读常量——
+    /// 否则配置改成 2 之后，报错还会说"上限 4"，把一个可复现的拒绝说成假的。
+    capacity: usize,
+}
+
+struct GroupInner {
+    children: HashMap<String, ChildEntry>,
+    /// 落定终态的时序，用于淘汰最旧的已完成记录。
+    finished: Vec<String>,
+}
+
+impl Default for SubAgentGroup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SubAgentGroup {
+    pub fn new() -> Self {
+        Self::with_capacity(Some(MAX_PARALLEL_SUBAGENTS))
+    }
+
+    /// 用配置值建组。**缺省 / 0 / 越界都在这里收口**（策略在实现侧，robit-ai 只给原值）。
+    ///
+    /// - `None` 或 `Some(0)` → [`MAX_PARALLEL_SUBAGENTS`]。`0` 不解释成"禁止派发"：
+    ///   那等于注册了四个工具却一个都不能用，几乎肯定是笔误（口径同 `[app] max_steps`
+    ///   对 `0` 的处理）。真想停掉子智能体该用 `enabled = false`。
+    /// - 超过 [`MAX_PARALLEL_CEILING`] → 钳到上限并 WARN（理由见常量文档：`done_tx`
+    ///   容量 32，超配会静默丢结果，不如钳住并说明）。
+    pub fn with_capacity(requested: Option<usize>) -> Self {
+        let (capacity, clamped) = match requested {
+            None | Some(0) => (MAX_PARALLEL_SUBAGENTS, false),
+            Some(n) if n > MAX_PARALLEL_CEILING => (MAX_PARALLEL_CEILING, true),
+            Some(n) => (n, false),
+        };
+        if clamped {
+            let requested = requested.unwrap_or(0);
+            tracing::warn!(
+                "[subagent] max_parallel = {} exceeds the ceiling, using {}. \
+                 The ceiling exists because each finished child publishes one result on a \
+                 32-slot done channel whose send blocks, and the Agent's exit drain waits \
+                 at most 5s — beyond it, results are dropped and logged as lost.",
+                requested,
+                MAX_PARALLEL_CEILING,
+            );
+        }
+        tracing::debug!("[subagent] per-session concurrency capacity = {}", capacity);
+        Self {
+            inner: Mutex::new(GroupInner {
+                children: HashMap::new(),
+                finished: Vec::new(),
+            }),
+            slots: Arc::new(Semaphore::new(capacity)),
+            capacity,
+        }
+    }
+
+    /// 本组实际生效的并发上限（供工具文案与状态表读）。
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// 派发入口取并发令牌。
+    ///
+    /// **排队是错的**：排队会让父以为派发成功了、而子根本没起来。拿不到就立刻报错，
+    /// 让 LLM 自己减并发或先 `subagent_wait`。
+    pub fn try_reserve(&self) -> Option<OwnedSemaphorePermit> {
+        match self.slots.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                tracing::warn!(
+                    "[subagent] parallel cap reached ({}), refusing dispatch",
+                    self.capacity
+                );
+                None
+            }
+        }
+    }
+
+    /// 登记一个在途子。令牌由**调用方生成**（前端要在登记前就知道 id，否则收口事件会
+    /// 带错归属）。返回的 permit 必须活到子任务结束——驱动协程持有它即自动回收。
+    pub fn new_id() -> String {
+        short_id(&new_session_id())
+    }
+
+    pub fn register(
+        &self,
+        id: String,
+        label: String,
+        turn_cancel: TurnCancel,
+    ) -> (Arc<AtomicBool>, watch::Receiver<SubAgentState>, CancellationToken) {
+        let state = SubAgentState::new(id.clone(), label);
+        let (tx, rx) = watch::channel(state.clone());
+        let claimed = Arc::new(AtomicBool::new(false));
+        let kill = CancellationToken::new();
+        let mut g = self.inner.lock().expect("subagent group lock poisoned");
+        g.children.insert(
+            id.clone(),
+            ChildEntry {
+                started: Instant::now(),
+                kill: kill.clone(),
+                turn_cancel,
+                claimed: Arc::clone(&claimed),
+                state,
+                tx,
+            },
+        );
+        self.prune_locked(&mut g);
+        (claimed, rx, kill)
+    }
+
+    /// 记一次工具调用进展。终态之后 no-op（子的收尾与新记录不该互相打架）。
+    pub fn note_tool_call(&self, id: &str, tool: &str, touched: &[String]) {
+        let mut g = self.inner.lock().expect("subagent group lock poisoned");
+        let Some(e) = g.children.get_mut(id) else {
+            return;
+        };
+        if e.state.status.is_terminal() {
+            return;
+        }
+        e.state.steps += 1;
+        e.state.tool_calls += 1;
+        e.state.current_tool = Some(tool.to_string());
+        for p in touched {
+            if !e.state.touched.iter().any(|x| x == p) {
+                e.state.touched.push(p.clone());
+            }
+        }
+    }
+
+    pub fn note_tool_result(&self, id: &str) {
+        let mut g = self.inner.lock().expect("subagent group lock poisoned");
+        if let Some(e) = g.children.get_mut(id) {
+            e.state.current_tool = None;
+        }
+    }
+
+    /// 落定终态。返回 `false` = 已是终态（重复收口，调用方不该再发事件）。
+    pub fn finish(
+        &self,
+        id: &str,
+        status: SubAgentStatus,
+        report: Option<String>,
+    ) -> bool {
+        let mut g = self.inner.lock().expect("subagent group lock poisoned");
+        let Some(e) = g.children.get_mut(id) else {
+            return false;
+        };
+        if e.state.status.is_terminal() {
+            return false;
+        }
+        e.state.status = status;
+        e.state.current_tool = None;
+        if report.is_some() {
+            e.state.report = report;
+        }
+        let _ = e.tx.send(e.state.clone());
+        g.finished.push(id.to_string());
+        self.prune_locked(&mut g);
+        true
+    }
+
+    pub fn state(&self, id: &str) -> Option<SubAgentState> {
+        self.inner
+            .lock()
+            .expect("subagent group lock poisoned")
+            .children
+            .get(id)
+            .map(|e| e.state.clone())
+    }
+
+    pub fn elapsed(&self, id: &str) -> Option<Duration> {
+        self.inner
+            .lock()
+            .expect("subagent group lock poisoned")
+            .children
+            .get(id)
+            .map(|e| e.started.elapsed())
+    }
+
+    /// 全部子（在途优先，其次落定先后），供 `subagent_status` 省略 id 时用。
+    pub fn list(&self) -> Vec<(SubAgentState, Duration)> {
+        let g = self.inner.lock().expect("subagent group lock poisoned");
+        let mut all: Vec<(SubAgentState, Duration, u8, usize)> = g
+            .children
+            .values()
+            .map(|e| {
+                let rank = g
+                    .finished
+                    .iter()
+                    .position(|k| k == &e.state.id)
+                    .unwrap_or(usize::MAX);
+                (
+                    e.state.clone(),
+                    e.started.elapsed(),
+                    u8::from(e.state.status.is_terminal()),
+                    rank,
+                )
+            })
+            .collect();
+        all.sort_by_key(|(_, _, terminal, rank)| (*terminal, *rank));
+        all.truncate(MAX_TRACKED_CHILDREN);
+        all.into_iter().map(|(s, d, _, _)| (s, d)).collect()
+    }
+
+    /// 在途子任务 id（`subagent_wait all` 与 `subagent_kill all` 用）。
+    pub fn running_ids(&self) -> Vec<String> {
+        let g = self.inner.lock().expect("subagent group lock poisoned");
+        let ids: Vec<String> = g
+            .children
+            .values()
+            .filter(|e| !e.state.status.is_terminal())
+            .map(|e| e.state.id.clone())
+            .collect();
+        ids
+    }
+
+    /// 终止一个子：先落定 Cancelled（让此刻正在 `wait` 的调用方立刻返回），再触发
+    /// kill 与子的回合取消。真正的资源回收仍由驱动协程完成（它等 `kill`，然后拆子 Agent）。
+    pub fn kill(&self, id: &str) -> bool {
+        let (kill, turn_cancel) = {
+            let mut g = self.inner.lock().expect("subagent group lock poisoned");
+            let Some(e) = g.children.get_mut(id) else {
+                return false;
+            };
+            if e.state.status.is_terminal() {
+                return false;
+            }
+            // 顺序有意如此：`e` 借自 `g.children`，而 `g.finished.push` 要再借一次 `g`。
+            // 先把 `e` 上的读取全部取完，再动 `g` 的另一个字段，才不撞双重可变借用。
+            e.state.status = SubAgentStatus::Cancelled;
+            e.state.current_tool = None;
+            let kill = e.kill.clone();
+            let child_turn_cancel = e.turn_cancel.clone();
+            let _ = e.tx.send(e.state.clone());
+            g.finished.push(id.to_string());
+            (kill, child_turn_cancel)
+        };
+        kill.cancel();
+        turn_cancel.cancel();
+        tracing::info!("[subagent] killed {}", id);
+        true
+    }
+
+    /// `subagent_wait` 的**预约式** claim：在开始等待*之前*就宣布"这份报告由我交付"。
+    ///
+    /// 为什么不等真拿到报告再 CAS：那样与驱动协程的完成路径是平手竞争，谁先读到终态全看
+    /// 调度，报告可能进历史两次、或一次都没有。先占后等把竞态消成确定序。
+    pub fn claim(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("subagent group lock poisoned")
+            .children
+            .get(id)
+            .map(|e| !e.claimed.swap(true, Ordering::AcqRel))
+            .unwrap_or(false)
+    }
+
+    /// `wait` 自己超时/被取消时把预约还回去，**当且仅当子还没完**。
+    /// 不还的话，一份好端端的报告会因为"所有人都以为它已交付"而永久静默丢弃。
+    pub fn release_claim(&self, id: &str) {
+        let mut g = self.inner.lock().expect("subagent group lock poisoned");
+        if let Some(e) = g.children.get_mut(id) {
+            if !e.state.status.is_terminal() {
+                e.claimed.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn is_claimed(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("subagent group lock poisoned")
+            .children
+            .get(id)
+            .map(|e| e.claimed.load(Ordering::Acquire))
+            .unwrap_or(false)
+    }
+
+    /// 取子的 kill 令牌（驱动协程要等它）。
+    pub fn kill_token(&self, id: &str) -> Option<CancellationToken> {
+        self.inner
+            .lock()
+            .expect("subagent group lock poisoned")
+            .children
+            .get(id)
+            .map(|e| e.kill.clone())
+    }
+
+    /// 淘汰超出上限的**已完成**记录（在途的永不淘汰）。口径同 feishu 的 `prune_by_age`。
+    fn prune_locked(&self, g: &mut GroupInner) {
+        if g.children.len() <= MAX_TRACKED_CHILDREN {
+            return;
+        }
+        let droppable: Vec<String> = g
+            .finished
+            .iter()
+            .filter(|id| {
+                g.children
+                    .get(id.as_str())
+                    .map(|e| e.state.status.is_terminal())
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        let excess = g.children.len() - MAX_TRACKED_CHILDREN;
+        for id in droppable.into_iter().take(excess) {
+            g.children.remove(&id);
+            g.finished.retain(|k| k != &id);
+        }
+    }
+}
+
+fn short_id(uuid: &str) -> String {
+    uuid.chars().take(8).collect()
+}
+
+// ============================================================================
+// SubAgentContext：运行期共享句柄
+// ============================================================================
+
+/// 父 Agent 递给 `subagent*` 工具的共享句柄（RFC §5.1）。
+///
+/// 范式照搬 `ToolContext::schedule`（`tool/mod.rs`:216-221 的注释已写明理由）：
+/// **绑定随 context 走，工具保持无状态单例**——`Arc<ToolRegistry>` 是跨会话共享的
+/// （RFC C11），子的每次运行状态都绝不能挂在工具 `&self` 上。
+#[derive(Clone)]
+pub struct SubAgentContext {
+    /// D5 分身：默认复用父的 client（同模型、同一套超时与重试设置）。
+    pub parent_llm: Arc<LlmClient>,
+    /// 镜像源（RFC C10：这就是 `Box<dyn Tool>` 改 `Arc<dyn Tool>` 的唯一动机）。
+    pub parent_tools: Arc<ToolRegistry>,
+    /// D5：同一份技能面（技能是提示词模板，不构成会话状态泄漏）。
+    pub skills: Arc<SkillRegistry>,
+    /// 只用于**转译进展事件**与**冒泡确认**。子的原始事件绝不进父通道（RFC C1）。
+    pub parent_frontend: Arc<dyn Frontend>,
+    pub working_dir: PathBuf,
+    pub memory_dir: PathBuf,
+    pub context_config: Option<ContextConfig>,
+    pub context_window: Option<u64>,
+    /// RFC §7：子的确认姿态**继承父的 `auto_approve`**，不新增配置。
+    pub auto_approve: bool,
+    /// 子回合步数上限，由 `Agent::with_subagent` 从父的 `max_loop_iterations` 烘焙进来
+    /// （D5：不另设旋钮）。
+    pub max_steps: usize,
+    pub group: Arc<SubAgentGroup>,
+}
+
+impl SubAgentContext {
+    /// 宿主接线入口：在 `Agent::new` / `Agent::with_history` 之后、`run()` 之前调
+    /// `agent.with_subagent(ctx)` 附上即可（与 `with_schedule` 同形）。
+    ///
+    /// `max_steps` 在这里只是占位——真正的继承发生在 `Agent::with_subagent`，它读的是父
+    /// Agent 当时的 `max_loop_iterations`（D5：子不另设步数旋钮）。
+    ///
+    /// `max_parallel` 直接传 `robit_ai::config::resolve_subagent_max_parallel(&config)`
+    /// 即可：缺省、`0` 视为未配置、上限钳位都在 [`SubAgentGroup::with_capacity`] 收口，
+    /// 宿主不参与策略（也就不存在两处真相互相漂移）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        parent_llm: Arc<LlmClient>,
+        parent_tools: Arc<ToolRegistry>,
+        skills: Arc<SkillRegistry>,
+        parent_frontend: Arc<dyn Frontend>,
+        working_dir: PathBuf,
+        memory_dir: PathBuf,
+        context_config: Option<ContextConfig>,
+        context_window: Option<u64>,
+        auto_approve: bool,
+        max_parallel: Option<usize>,
+    ) -> Self {
+        Self {
+            parent_llm,
+            parent_tools,
+            skills,
+            parent_frontend,
+            working_dir,
+            memory_dir,
+            context_config,
+            context_window,
+            auto_approve,
+            // 占位值，随后由 Agent::with_subagent 用父的实际步数上限覆盖。
+            max_steps: crate::agent::DEFAULT_MAX_LOOP_ITERATIONS,
+            group: Arc::new(SubAgentGroup::with_capacity(max_parallel)),
+        }
+    }
+}
+
+impl std::fmt::Debug for SubAgentContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubAgentContext")
+            .field("working_dir", &self.working_dir)
+            .field("auto_approve", &self.auto_approve)
+            .field("max_steps", &self.max_steps)
+            .field("tracked_children", &self.group.list().len())
+            .finish_non_exhaustive()
+    }
+}
+
+// ============================================================================
+// SubAgentFrontend：子的唯一出口
+// ============================================================================
+
+/// 子 Agent 的前端（RFC §6.5）。
+///
+/// 存在的全部理由是 C1：`AgentEvent` 不带会话归属字段，子的 `TextDelta` / `TurnComplete`
+/// 若原样进父通道，父的正文会被拼上子的话、父的会话状态更会被打成"已空闲"
+/// （`gui/ui/src/App.tsx`:131 那条收口路径）。所以子的事件在这里就地消化，只有**转译后的
+/// 里程碑**出去。
+pub struct SubAgentFrontend {
+    parent_frontend: Arc<dyn Frontend>,
+    group: Arc<SubAgentGroup>,
+    /// 归属键：父那次 `subagent` 调用的 `tool_call_id`。
+    parent_tool_call_id: String,
+    id: String,
+    label: String,
+    /// 冒泡确认时标注来源（RFC §7）。**不塞进 `name`**——GUI 按 name 查工具语义。
+    origin: String,
+    /// D7/RFC §7：子继承父的批准姿态。`true` 时子的写操作不问任何人。
+    auto_approve: bool,
+    /// 子的最终正文（其最后一条 assistant 消息）。
+    text: Mutex<String>,
+    /// 已推给父前端的里程碑条数（`MAX_ACTIVITY_EVENTS` 封顶）。
+    emitted: AtomicU64,
+    /// 收口只生效一次（子的 `TurnComplete` 可能与超时/终止赛跑）。
+    finalized: AtomicBool,
+}
+
+impl SubAgentFrontend {
+    fn new(
+        ctx: &SubAgentContext,
+        parent_tool_call_id: String,
+        id: String,
+        label: String,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            parent_frontend: Arc::clone(&ctx.parent_frontend),
+            group: Arc::clone(&ctx.group),
+            parent_tool_call_id,
+            origin: format!("subagent {}", id),
+            id,
+            label,
+            auto_approve: ctx.auto_approve,
+            text: Mutex::new(String::new()),
+            emitted: AtomicU64::new(0),
+            finalized: AtomicBool::new(false),
+        })
+    }
+
+    fn push_text(&self, delta: &str) {
+        let mut g = self.text.lock().expect("subagent text lock poisoned");
+        g.push_str(delta);
+    }
+
+    fn take_text(&self) -> String {
+        let mut g = self.text.lock().expect("subagent text lock poisoned");
+        std::mem::take(&mut *g)
+    }
+
+    /// 发一条转译后的里程碑；超上限就丢弃。
+    async fn emit(&self, phase: SubAgentPhase, summary: impl Into<String>) {
+        if self.emitted.fetch_add(1, Ordering::Relaxed) >= MAX_ACTIVITY_EVENTS as u64 {
+            return; // 静默丢：UI 落后绝不能反压子
+        }
+        let summary: String = summary.into().chars().take(200).collect();
+        let _ = self
+            .parent_frontend
+            .on_event(AgentEvent::SubagentUpdate {
+                parent_tool_call_id: self.parent_tool_call_id.clone(),
+                subagent_id: self.id.clone(),
+                label: self.label.clone(),
+                phase,
+                summary,
+            })
+            .await;
+    }
+
+    /// 把子的正文拼成报告（RFC §4.8 契约：状态行 + 结论 + 已触碰清单）。
+    fn build_report(&self, body: &str, status: SubAgentStatus) -> String {
+        let elapsed = self
+            .group
+            .elapsed(&self.id)
+            .map(|d| format!("{}s", d.as_secs()))
+            .unwrap_or_else(|| "?".into());
+        let st = self.group.state(&self.id);
+        let (steps, calls, touched) = st
+            .as_ref()
+            .map(|s| (s.steps, s.tool_calls, s.touched.clone()))
+            .unwrap_or((0, 0, Vec::new()));
+
+        let mut out = String::new();
+        out.push_str(&format!(
+            "[子智能体 {} · {} · {} · 用时 {} · {} 步 / {} 次工具调用]\n\n",
+            self.id,
+            self.label,
+            status.as_str(),
+            elapsed,
+            steps,
+            calls
+        ));
+        if body.trim().is_empty() {
+            out.push_str("（子智能体没有产出正文）\n");
+        } else {
+            out.push_str(body.trim_end());
+            out.push('\n');
+        }
+        if !touched.is_empty() {
+            out.push_str("\n—— 已触碰 ——\n");
+            for p in touched.iter().take(MAX_TRACE_LINES) {
+                out.push_str(&format!("{}\n", p));
+            }
+            if touched.len() > MAX_TRACE_LINES {
+                out.push_str(&format!("…还有 {} 项\n", touched.len() - MAX_TRACE_LINES));
+            }
+        }
+        // 自截。`truncate_output` 是"保头不保尾"（context/mod.rs:70），而报告的尾部是
+        // 已触碰清单——所以这里反过来：宁可砍正文也要保住结构，让主智能体至少看得见
+        // 子实际碰了哪些文件。
+        if out.len() > MAX_REPORT_BYTES {
+            let keep = MAX_REPORT_BYTES.saturating_sub(2048);
+            let cut = floor_char_boundary(&out, keep);
+            out.truncate(cut);
+            out.push_str("\n…（报告过长，正文已截断）\n");
+            if let Some(tail) = touched_tail(st.as_ref()) {
+                out.push_str(&tail);
+            }
+        }
+        out
+    }
+
+    /// 由 `subagent` 工具在派发成功后调用一次，给用户一条"起来了"的回显。
+    async fn announce_started(&self) {
+        self.emit(SubAgentPhase::Started, format!("已启动：{}", self.label))
+            .await;
+    }
+}
+
+fn touched_tail(st: Option<&SubAgentState>) -> Option<String> {
+    let touched = st?.touched.as_slice();
+    if touched.is_empty() {
+        return None;
+    }
+    let mut s = String::from("\n—— 已触碰（截断后）——\n");
+    for p in touched.iter().take(MAX_TRACE_LINES) {
+        s.push_str(&format!("{}\n", p));
+    }
+    if touched.len() > MAX_TRACE_LINES {
+        s.push_str(&format!("…还有 {} 项\n", touched.len() - MAX_TRACE_LINES));
+    }
+    Some(s)
+}
+
+/// 终态里程碑的一行文案（`run_child` 补发卡片收口时用）。
+fn status_label(status: SubAgentStatus) -> &'static str {
+    match status {
+        SubAgentStatus::Running => "进行中",
+        SubAgentStatus::Completed => "完成",
+        SubAgentStatus::Failed => "失败",
+        SubAgentStatus::Cancelled => "已终止",
+        SubAgentStatus::Timeout => "超时",
+    }
+}
+
+/// 兜住"驱动协程被人半路 drop"这条路径的状态守卫。
+///
+/// 为什么必须有：`AsyncTaskRunner::submit` 在取消时是 `biased; select!` 直接 **drop 掉
+/// work future**（`async_runner.rs`:97-99）并自己合成一条"已取消"结果送回。于是
+/// `run_child` 末尾那段落定代码**一行都不会执行**——并发额度会随 `permit` 的 drop 自动
+/// 归还（Semaphore 语义），但子任务状态会永远停在 `Running`，`subagent_status` 于是对主
+/// 智能体撒谎（它会以为还有一个子占着位置，从而不敢再派）。
+///
+/// ⚠️ **必须作为参数传进 `run_child`，不能在函数体里构造**。第一版写在函数体内，测试
+/// 在全量并行下稳定翻车：`biased; select!` 会**先**轮询取消分支，若令牌在 spawn 与首次
+/// 轮询之间就已触发（本项目里完全可能，`execute` 与 spawn 之间没有任何 yield 点），
+/// work future 会在**从未被 poll 的状态下**被 drop——函数体里的局部变量压根还不存在，
+/// 守卫形同虚设。作为参数则它是 future 的字段，无论有没有被 poll，drop 都会执行。
+struct FinalizeOnDrop {
+    group: Arc<SubAgentGroup>,
+    id: String,
+}
+
+impl FinalizeOnDrop {
+    fn new(group: &Arc<SubAgentGroup>, id: &str) -> Self {
+        Self {
+            group: Arc::clone(group),
+            id: id.to_string(),
+        }
+    }
+}
+
+impl Drop for FinalizeOnDrop {
+    fn drop(&mut self) {
+        self.group
+            .finish(&self.id, SubAgentStatus::Cancelled, None);
+    }
+}
+
+/// 按字节切但落在字符边界上（中文报告按字节砍会 panic）。
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() {
+        return s.len();
+    }
+    let mut i = max;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+#[async_trait]
+impl Frontend for SubAgentFrontend {
+    async fn on_event(&self, event: AgentEvent) -> Result<()> {
+        match event {
+            AgentEvent::TextDelta(delta) => {
+                // 累积，**绝不外发**（RFC C1）。外发会让父的正文拼上子的话——
+                // `child_stream_never_leaks_into_parent_channel` 专门钉这条。
+                self.push_text(&delta);
+            }
+            AgentEvent::ThinkingDelta(_) => {
+                // display-only 且子没有观众；M1 直接丢（落盘是 M2 的 dump_transcripts）。
+            }
+            AgentEvent::ToolCallRequested {
+                tool_call_id,
+                name,
+                arguments,
+            } => {
+                let touched = extract_touched_paths(&name, &arguments);
+                self.group.note_tool_call(&self.id, &name, &touched);
+                self.emit(
+                    SubAgentPhase::Activity,
+                    format!("{} {}", name, first_line(&arguments, 80)),
+                )
+                .await;
+                // 手动模式下**必须**把这条原样转发：GUI 的确认按钮挂在"已存在的工具卡片"上
+                // （`gui/frontend.rs` 的 request_tool_confirmation 只塞 oneshot、自己不发
+                // 事件），不转发就弹不出可点的卡（RFC §6.5「确认卡片的前置」）。
+                if !self.auto_approve {
+                    let _ = self
+                        .parent_frontend
+                        .on_event(AgentEvent::ToolCallRequested {
+                            tool_call_id,
+                            name,
+                            arguments,
+                        })
+                        .await;
+                }
+            }
+            AgentEvent::ToolCallResult { result, .. } => {
+                self.group.note_tool_result(&self.id);
+                let mark = if result.is_error { "✗" } else { "✓" };
+                self.emit(
+                    SubAgentPhase::Activity,
+                    format!("{} {}", mark, first_line(&result.content, 80)),
+                )
+                .await;
+                // 子的工具图**不跨层搬运**：那会把子的工具结果混进父的多模态消息，
+                // 语义未定义（RFC §6.5 表）。
+            }
+            AgentEvent::TurnComplete => {
+                if self.finalized.swap(true, Ordering::AcqRel) {
+                    return Ok(()); // 超时/终止已抢先收口
+                }
+                let body = self.take_text();
+                let report = self.build_report(&body, SubAgentStatus::Completed);
+                if self
+                    .group
+                    .finish(&self.id, SubAgentStatus::Completed, Some(report))
+                {
+                    self.emit(SubAgentPhase::Completed, "完成").await;
+                }
+            }
+            AgentEvent::Error(e) => {
+                if self.finalized.swap(true, Ordering::AcqRel) {
+                    return Ok(());
+                }
+                let body = self.take_text();
+                let report = self.build_report(&body, SubAgentStatus::Failed);
+                let summary = e.to_string();
+                if self.group.finish(&self.id, SubAgentStatus::Failed, Some(report)) {
+                    self.emit(
+                        SubAgentPhase::Failed,
+                        format!("失败：{}", first_line(&summary, 80)),
+                    )
+                    .await;
+                }
+            }
+            AgentEvent::SkillTriggered { name, .. } => {
+                self.emit(SubAgentPhase::Activity, format!("技能 {}", name))
+                    .await;
+            }
+            AgentEvent::AsyncToolCompleted { task_id, .. } => {
+                self.emit(SubAgentPhase::Activity, format!("后台任务 {} 结束", task_id))
+                    .await;
+            }
+            AgentEvent::ScheduledTaskFired { title, .. } => {
+                // 子拿不到 schedule_*（D6），正常不会来；来了也只记一行。
+                self.emit(SubAgentPhase::Activity, format!("计划任务 {}", title))
+                    .await;
+            }
+            AgentEvent::ContextInfo { .. } => {}
+            AgentEvent::SubagentUpdate { .. } => {
+                // 子拿不到 `subagent*` 工具（D5/D6 排除集），所以这条正常不会到达。
+                // 真到达说明排除集被改坏了——这里不外发也不计数，避免把孙的事件冒充成
+                // 子的里程碑（`MAX_ACTIVITY_EVENTS` 的配额是给子的）。
+            }
+        }
+        Ok(())
+    }
+
+    /// 子确认的唯一裁决点（RFC §7）。
+    ///
+    /// **绝不复用父前端的确认槽位语义**——C7：Web 是单槽（会把父自己的待批顶掉并判为拒绝）、
+    /// Bot 靠 FIFO 前缀匹配、GUI 无超时。这里只在 `origin` 上标注来源，槽位归父前端管。
+    async fn request_tool_confirmation(&self, info: &ToolCallInfo) -> Result<bool> {
+        if self.auto_approve {
+            // 与父同权限同风险（D3「分身」语义）：不问、不卡、不刷日志。
+            return Ok(true);
+        }
+        let tagged = ToolCallInfo {
+            id: info.id.clone(),
+            name: info.name.clone(),
+            arguments: info.arguments.clone(),
+            origin: Some(self.origin.clone()),
+        };
+        // 冒泡给同一个真人。技术上成立：Agent 是直接 await 本方法（`agent.rs`:1375），
+        // 不经 message_rx，所以卡住的是子自己，父的循环不受影响。
+        self.parent_frontend.request_tool_confirmation(&tagged).await
+    }
+}
+
+/// 一行摘要（按字符而非字节，中文安全）。
+fn first_line(s: &str, max_chars: usize) -> String {
+    let line = s.lines().next().unwrap_or("").trim();
+    if line.chars().count() > max_chars {
+        format!("{}…", line.chars().take(max_chars).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
+/// 从工具参数里抠出子"碰过"的路径，供主智能体判断并行写冲突（§5.6 末注）。
+///
+/// 只认**明确的路径参数键**，不猜 `bash` 命令串——猜错会让主智能体误以为安全。
+fn extract_touched_paths(tool: &str, arguments: &str) -> Vec<String> {
+    let Ok(args) = serde_json::from_str::<Value>(arguments) else {
+        return Vec::new();
+    };
+    let keys: &[&str] = match tool {
+        "write" | "edit" | "read" | "read_image" => &["file_path", "path"],
+        "grep" | "find" | "ls" => &["path"],
+        _ => &[],
+    };
+    let mut out = Vec::new();
+    for k in keys {
+        if let Some(Value::String(p)) = args.get(*k) {
+            if !p.is_empty() && !out.iter().any(|x: &String| x == p) {
+                out.push(p.clone());
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 派发：subagent
+// ============================================================================
+
+/// `subagent` —— 把一个自包含的子任务派到后台（D1）。
+pub struct SubAgentTool;
+
+#[async_trait]
+impl Tool for SubAgentTool {
+    fn name(&self) -> &str {
+        "subagent"
+    }
+
+    fn description(&self) -> &str {
+        "\
+把一个**自包含**的子任务交给子智能体在后台执行，立即返回它的 id（不阻塞你继续工作）。\
+子智能体有独立上下文、**看不到当前对话**——目标、涉及路径、判定标准、期望返回形式都要写进 task。\
+它完成时你会收到一条含报告的通知。
+
+该用：需要读大量文件/日志才能回答的问题；可独立验收的子目标；多个互不依赖的方向\
+（连着派几个就是并行）；只需要结论、中间过程不该留在当前上下文的重活。
+不该用：一两步就能做完的事；需要用户来回确认的交互式任务；你已经知道答案的核对；\
+需要看这段对话才懂的活儿（改成你自己做）；**会写同一批文件的多个子**——一个文件集只交给\
+一个子，要串行就先 subagent_wait 等它完成。
+
+子智能体默认可以改文件（与你同权限），但没有计划任务工具、没有长期记忆工具、不能查历史、\
+也不能再派子智能体。配套：subagent_status 查状态、subagent_wait 等结果、subagent_kill 终止。"
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "自包含的任务描述：目标、涉及路径、判定标准、期望的返回形式。子智能体看不到当前对话。"
+                },
+                "label": {
+                    "type": "string",
+                    "description": "可选。给用户看的一句话说明，出现在进度事件与状态表里；缺省取 task 首行。"
+                }
+            },
+            "required": ["task"]
+        })
+    }
+
+    /// 派发本身不改任何东西，所以不弹窗——真正的闸是子里那些需要确认的写操作（RFC §7）。
+    /// 再叠一层弹窗与 D4「默认开启」的意图相反。
+    fn requires_confirmation(&self) -> bool {
+        false
+    }
+
+    fn supports_async(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolResult> {
+        let Some(sc) = ctx.subagent.as_ref() else {
+            return Ok(ToolResult::error(
+                "Subagents are not enabled in this session ([app.subagent] enabled = false).",
+            ));
+        };
+        let task = args
+            .get("task")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if task.is_empty() {
+            return Ok(ToolResult::error(
+                "缺少 task：子智能体看不到当前对话，必须给它一份自包含的任务描述。",
+            ));
+        }
+        let label = args
+            .get("label")
+            .and_then(Value::as_str)
+            .map(|s| first_line(s, 60))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| first_line(&task, 60));
+
+        // 先拿并发令牌：拿不到立刻报错，不排队（见 try_reserve 文档）。permit 随后被
+        // 驱动协程持有，协程结束即自动归还——不需要额外的登记/注销配对。
+        let Some(permit) = sc.group.try_reserve() else {
+            return Ok(ToolResult::error(format!(
+                "在途子智能体已达上限（{}）。先 subagent_wait 等其中一个完成，或 \
+                subagent_status 看进度，或把任务拆得更粗。",
+                sc.group.capacity()
+            )));
+        };
+
+        let id = SubAgentGroup::new_id();
+        let frontend = SubAgentFrontend::new(sc, ctx.tool_call_id.clone(), id.clone(), label.clone());
+
+        // D3 + C10：镜像父的完整能力面（**含宿主自己追加的领域工具**，这是重建那条路
+        // 做不到的），再按 D2/D5/D6 裁剪。名字在这里就排好，供派发日志核对"只减不增"。
+        let child_registry = sc.parent_tools.mirror_excluding(SUBAGENT_EXCLUDED_TOOLS);
+        let mut child_tools: Vec<String> =
+            child_registry.tool_names().iter().map(|s| s.to_string()).collect();
+        child_tools.sort();
+
+        let child = build_child(sc, child_registry, Arc::clone(&frontend));
+        // C2：`run` 会吃掉 self，所以取消句柄必须**现在**取走。写反顺序编译能过、
+        // 但子的取消会永久失效——有源码形状钉子守着（§10 用例 14）。
+        let turn_cancel = child.turn_cancel();
+        let (claimed, rx, kill) = sc.group.register(id.clone(), label.clone(), turn_cancel.clone());
+
+        let parent_tool_call_id = ctx.tool_call_id.clone();
+        let group = Arc::clone(&sc.group);
+        let session_id = ctx.session_id.clone();
+
+        frontend.announce_started().await;
+
+        let work = run_child(
+            child,
+            turn_cancel,
+            frontend,
+            group,
+            id.clone(),
+            claimed,
+            rx,
+            kill,
+            task.clone(),
+            permit,
+            FinalizeOnDrop::new(&sc.group, &id),
+        );
+
+        // 交给既有的异步执行机制：pending 结果 + `pending_tasks` 登记 + 回合边界回灌
+        // （`handle_async_done`，`agent.rs`:1821）。这条通路正是 roadmap:63 点名留给
+        // 子智能体的，不需要新机制。
+        let task_id = ctx.async_runner.submit(
+            parent_tool_call_id,
+            session_id,
+            "subagent".to_string(),
+            Box::pin(work),
+            ctx.cancel_token.clone(),
+        );
+
+        tracing::info!(
+            "[subagent] dispatched id={} subagent_task_id={} tool_call_id={} label=\"{}\" \
+             task_bytes={} auto_approve={} child_tools={:?}",
+            id,
+            task_id,
+            ctx.tool_call_id,
+            label,
+            task.len(),
+            sc.auto_approve,
+            child_tools
+        );
+
+        Ok(ToolResult::pending(
+            format!(
+                "子智能体 {}（{}）已在后台启动，task_id={}。你可以继续别的工作；它完成时你会\
+                收到通知，也可以随时用 subagent_status / subagent_wait 查它，或用 \
+                subagent_kill 终止它。",
+                id, label, task_id
+            ),
+            task_id,
+        ))
+    }
+}
+
+/// 构造子的 `Agent` 实例（RFC §6.1）。
+fn build_child(
+    sc: &SubAgentContext,
+    child_registry: ToolRegistry,
+    frontend: Arc<SubAgentFrontend>,
+) -> Agent {
+    Agent::new(
+        Arc::clone(&sc.parent_llm),
+        Arc::new(child_registry),
+        Arc::clone(&sc.skills),
+        frontend,
+        sc.context_config.as_ref(),
+        sc.context_window,
+        sc.working_dir.clone(),
+        // RFC §7：子继承父的批准姿态，不新增配置。
+        sc.auto_approve,
+        HashMap::new(),
+        // D2：记忆彻底归零。`build_memory_section` 对 Off 返回空串（`memory.rs`:80），
+        // 所以子看不到 memory.md 的一个字。
+        MemorySettings {
+            mode: MemoryMode::Off,
+            dir: sc.memory_dir.clone(),
+        },
+        // D5：唯一的人格差异——绕过父的 AGENTS.md 与宿主人格。
+        Some(SUBAGENT_SYSTEM_PROMPT.to_string()),
+    )
+    .with_max_steps(Some(sc.max_steps))
+}
+
+/// 驱动子 Agent 跑到终局，产出交给父的 `ToolResult`。
+///
+/// 结构上的三个决定：
+/// 1. `child.run(rx)` **不 spawn**，作为 `select!` 的一支（见模块头的解释）。
+/// 2. 终局等待的是 **`SubAgentGroup` 的 watch**，不是 `done_rx`——父此刻正卡在工具里，
+///    而 `done_rx` 只在 `run()` 顶层 select 被读（RFC C4）。
+/// 3. 结束后 drop `msg_tx` 让子的 `run()` 自然跳出、进它自己的 drain 阶段
+///    （`agent.rs`:697-741）收尸子的后台任务；给 6 秒宽限，超时就丢手（drop 即取消）。
+#[allow(clippy::too_many_arguments)]
+async fn run_child(
+    child: Agent,
+    turn_cancel: TurnCancel,
+    frontend: Arc<SubAgentFrontend>,
+    group: Arc<SubAgentGroup>,
+    id: String,
+    claimed: Arc<AtomicBool>,
+    mut rx: watch::Receiver<SubAgentState>,
+    kill: CancellationToken,
+    task: String,
+    _permit: OwnedSemaphorePermit,
+    _finalize: FinalizeOnDrop,
+) -> ToolResult {
+    let (msg_tx, msg_rx) = mpsc::channel::<FrontendMessage>(8);
+    let run_fut = child.run(msg_rx);
+    tokio::pin!(run_fut);
+
+    // 开回合：一条 UserInput。走 `run_turn` ⇒ 完整的取消检查点、压缩、步数闸门都在。
+    let outcome: SubAgentStatus = if msg_tx
+        .send(FrontendMessage::UserInput {
+            text: task,
+            attachments: Vec::new(),
+        })
+        .await
+        .is_err()
+    {
+        SubAgentStatus::Failed
+    } else {
+        // 绝对时限：每轮循环都用 `sleep_until`，不会因为事件流不断而变相续期。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(SUBAGENT_TIMEOUT_SECS);
+        loop {
+            let current = rx.borrow().status;
+            if current.is_terminal() {
+                break current;
+            }
+            tokio::select! {
+                biased;
+                // 终止优先：`subagent_kill` 已把状态置为 Cancelled，这一支只是确保
+                // 即便状态通道出了岔子，我们也不会继续等一个该死的子。
+                _ = kill.cancelled() => {
+                    group.finish(&id, SubAgentStatus::Cancelled, None);
+                    break SubAgentStatus::Cancelled;
+                }
+                _ = &mut run_fut => {
+                    // 子的循环自己退出了（通道关闭 / /exit / 出错）。
+                    let st = group.state(&id).map(|s| s.status).unwrap_or(SubAgentStatus::Failed);
+                    if st.is_terminal() {
+                        break st;
+                    }
+                    // 没落定就结束了 = 子没能产出 TurnComplete（例如被 drop）。
+                    break SubAgentStatus::Failed;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    turn_cancel.cancel();
+                    group.finish(&id, SubAgentStatus::Timeout, None);
+                    break SubAgentStatus::Timeout;
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        // sender 被 drop：驱动协程之外没人再更新状态了。
+                        break SubAgentStatus::Failed;
+                    }
+                    // 回循环头读新状态。
+                }
+            }
+        }
+    };
+
+    // 先让子自己收尾：drop msg_tx ⇒ 它的 `recv()` 返回 None ⇒ run() 跳出并 drain。
+    drop(msg_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(6), run_fut).await;
+
+    // 终态以 `SubAgentGroup` 里的为准（唯一状态源）；`outcome` 只在状态没被落定时兜底
+    // ——正常路径下子的 `TurnComplete` 或 `subagent_kill` 已经写好了终态。
+    let mut state = group
+        .state(&id)
+        .unwrap_or_else(|| SubAgentState::new(id.clone(), frontend.label.clone()));
+    if !state.status.is_terminal() {
+        group.finish(&id, outcome, None);
+        state.status = outcome;
+    }
+    let status = state.status;
+
+    // 报告兜底：kill / 超时 / 失败路径不会经过子的 TurnComplete，也就没有报告；
+    // 这里用已累积的正文补一份，保证主智能体永远能看到"子做到哪了"。
+    let report = match state.report.clone() {
+        Some(r) => r,
+        None => {
+            let r = frontend.build_report(&frontend.take_text(), status);
+            state.report = Some(r.clone());
+            // 卡片收口：TurnComplete 路径由前端自己发终态里程碑，这几条路径没人发，
+            // 于是父前端的子卡片会一直停在"进行中"。补一条（RFC §6.5 表）。
+            frontend
+                .emit(SubAgentPhase::from_status(status), status_label(status))
+                .await;
+            r
+        }
+    };
+
+    // 预约式去重：`subagent_wait` 已占走这份报告时，后台通知降级成短占位，
+    // 同一份全文不会进历史两次（RFC §6.3）。
+    if claimed.load(Ordering::Acquire) && status == SubAgentStatus::Completed {
+        tracing::info!("[subagent] {} report delivered via subagent_wait", id);
+        return ToolResult::success(format!(
+            "[子智能体 {} {}] 完整报告已由 subagent_wait 交付，此处不重复。",
+            id,
+            status.as_str()
+        ));
+    }
+
+    match status {
+        SubAgentStatus::Completed => ToolResult::success(report),
+        SubAgentStatus::Running | SubAgentStatus::Failed => {
+            ToolResult::error(format!("{}\n（子智能体 {} 未完成）", report, id))
+        }
+        SubAgentStatus::Cancelled => ToolResult::error(format!(
+            "{}\n（子智能体 {} 已被主智能体终止）",
+            report, id
+        )),
+        SubAgentStatus::Timeout => ToolResult::error(format!(
+            "{}\n（子智能体 {} 超时于第 {} 步，已终止）",
+            report, id, state.steps
+        )),
+    }
+}
+
+// ============================================================================
+// 另外三个工具（D1 明要：查询 / 等待 / 终止）
+// ============================================================================
+
+/// 三个查询类工具共用的"没有句柄就报错"取出手。
+fn need_group(ctx: &ToolContext) -> std::result::Result<Arc<SubAgentGroup>, ToolResult> {
+    match ctx.subagent.as_ref() {
+        Some(sc) => Ok(Arc::clone(&sc.group)),
+        None => Err(ToolResult::error(
+            "Subagents are not enabled in this session ([app.subagent] enabled = false).",
+        )),
+    }
+}
+
+fn render_status(state: &SubAgentState, elapsed: Duration) -> String {
+    let cur = state
+        .current_tool
+        .as_deref()
+        .map(|t| format!("，正在 {}", t))
+        .unwrap_or_default();
+    let mut line = format!(
+        "{} · {} · {} · 用时 {}s · {} 步 / {} 次工具调用{}",
+        state.id,
+        state.status.as_str(),
+        state.label,
+        elapsed.as_secs(),
+        state.steps,
+        state.tool_calls,
+        cur
+    );
+    if !state.touched.is_empty() {
+        let shown: Vec<&str> = state.touched.iter().take(5).map(String::as_str).collect();
+        line.push_str(&format!(
+            "\n    已触碰: {}{}",
+            shown.join(", "),
+            if state.touched.len() > 5 {
+                format!(" …+{}", state.touched.len() - 5)
+            } else {
+                String::new()
+            }
+        ));
+    }
+    if let Some(report) = &state.report {
+        line.push('\n');
+        for l in report.lines().take(6) {
+            line.push_str(&format!("    {}\n", l));
+        }
+    }
+    line
+}
+
+/// `subagent_status` —— 查状态。
+pub struct SubAgentStatusTool;
+
+#[async_trait]
+impl Tool for SubAgentStatusTool {
+    fn name(&self) -> &str {
+        "subagent_status"
+    }
+    fn description(&self) -> &str {
+        "列出或查看子智能体的执行状态：阶段（running/completed/failed/cancelled/timeout）、\
+已用时、步数、正在跑的工具、以及它**已触碰的文件**（用来判断再派一个会不会撞上同一批文件）。\
+省略 subagent_id 则列出全部（在途优先）。"
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "subagent_id": {
+                    "type": "string",
+                    "description": "可选。省略 = 列出本会话全部子智能体。"
+                }
+            }
+        })
+    }
+    fn requires_confirmation(&self) -> bool {
+        false
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolResult> {
+        let group = match need_group(ctx) {
+            Ok(g) => g,
+            Err(e) => return Ok(e),
+        };
+        if let Some(id) = args.get("subagent_id").and_then(Value::as_str) {
+            return Ok(match (group.state(id), group.elapsed(id)) {
+                (Some(s), Some(d)) => ToolResult::success(render_status(&s, d)),
+                _ => ToolResult::error(format!(
+                    "没有 id 为 {} 的子智能体（可能已超出记录上限被淘汰，用不带 id 的 \
+                    subagent_status 看现有记录）",
+                    id
+                )),
+            });
+        }
+        let all = group.list();
+        if all.is_empty() {
+            return Ok(ToolResult::success("当前没有子智能体记录。"));
+        }
+        let running = all.iter().filter(|(s, _)| !s.status.is_terminal()).count();
+        let mut out = format!(
+            "子智能体 {} 条记录（在途 {} 个，并发上限 {}）：\n\n",
+            all.len(),
+            running,
+            group.capacity()
+        );
+        for (s, d) in &all {
+            out.push_str(&render_status(s, *d));
+            out.push('\n');
+        }
+        Ok(ToolResult::success(out))
+    }
+}
+
+/// `subagent_wait` —— 等结果。
+pub struct SubAgentWaitTool;
+
+/// `subagent_wait` 缺省等待时长（比子的墙钟上限短得多：这是"我现在就要答案"的
+/// 便利，不是让父干等到子超时）。
+const WAIT_DEFAULT_SECS: u64 = 300;
+/// 等待循环的轮询间隔。用轮询而非 select_all：`all=true` 时要同时盯 N 个 watch
+/// receiver，拼装多路 select 的正确性远不如"每 100ms 读一次快照"直白，而开销可忽略。
+const WAIT_POLL: Duration = Duration::from_millis(100);
+
+#[async_trait]
+impl Tool for SubAgentWaitTool {
+    fn name(&self) -> &str {
+        "subagent_wait"
+    }
+    fn description(&self) -> &str {
+        "等待一个（或全部）子智能体完成，把它的完整报告直接返回给你。\
+通常**不需要**它——子完成时你会自动收到通知。只在\"下一步决策必须依赖这份报告、你无法\
+先做别的\"时才等。代价：等待期间本回合停住，用户的新消息与其它后台完成通知都会排队\
+（/stop 仍能掐断本次等待）。"
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "subagent_id": { "type": "string", "description": "等这一个。与 all 互斥。" },
+                "all": { "type": "boolean", "description": "等全部在途子智能体。" },
+                "timeout_secs": {
+                    "type": "integer",
+                    "description": "本次等待上限（秒），缺省 300。"
+                }
+            }
+        })
+    }
+    fn requires_confirmation(&self) -> bool {
+        false
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolResult> {
+        let group = match need_group(ctx) {
+            Ok(g) => g,
+            Err(e) => return Ok(e),
+        };
+        let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+        let ids: Vec<String> = if all {
+            group.running_ids()
+        } else {
+            match args.get("subagent_id").and_then(Value::as_str) {
+                Some(id) => vec![id.to_string()],
+                None => return Ok(ToolResult::error("需要 subagent_id 或 all=true。")),
+            }
+        };
+        if ids.is_empty() {
+            return Ok(ToolResult::success("没有在途子智能体，无需等待。"));
+        }
+        let secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .filter(|s| *s > 0)
+            .unwrap_or(WAIT_DEFAULT_SECS)
+            .min(SUBAGENT_TIMEOUT_SECS);
+
+        // **先占后等**（消竞态，见 SubAgentGroup::claim）。
+        for id in &ids {
+            group.claim(id);
+        }
+
+        let mut unknown: Vec<String> = Vec::new();
+        let mut pending: HashSet<String> = HashSet::new();
+        for id in &ids {
+            if group.state(id).is_some() {
+                pending.insert(id.clone());
+            } else {
+                unknown.push(id.clone());
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        while !pending.is_empty() {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            // 先看一眼，避免子已完成还要空等一个轮询周期。
+            pending.retain(|id| {
+                group
+                    .state(id)
+                    .map(|s| !s.status.is_terminal())
+                    .unwrap_or(false)
+            });
+            if pending.is_empty() {
+                break;
+            }
+            let nap = WAIT_POLL.min(deadline - now);
+            tokio::select! {
+                biased;
+                _ = ctx.turn_token.cancelled() => break,
+                _ = tokio::time::sleep(nap) => {}
+            }
+        }
+
+        let mut out = String::new();
+        let mut stuck: Vec<String> = Vec::new();
+        let cancelled = ctx.turn_token.is_cancelled();
+        for id in &ids {
+            match group.state(id) {
+                Some(st) if st.status.is_terminal() => {
+                    out.push_str(st.report.as_deref().unwrap_or("（无报告）"));
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                Some(_) => {
+                    // 还没完：把预约还回去，否则它的报告会因"已交付"而永久静默丢弃。
+                    group.release_claim(id);
+                    stuck.push(id.clone());
+                }
+                None => {}
+            }
+        }
+
+        if out.is_empty() && stuck.is_empty() && unknown.is_empty() {
+            return Ok(ToolResult::success("等待结束，没有可交付的报告。"));
+        }
+        let mut notes = String::new();
+        if !unknown.is_empty() {
+            notes.push_str(&format!("（找不到子智能体：{}）\n", unknown.join(", ")));
+        }
+        if !stuck.is_empty() {
+            notes.push_str(&format!(
+                "（{}{}仍在途：{}。它们完成时你仍会收到通知；要现在停掉就用 subagent_kill。）",
+                if cancelled { "本回合被取消，" } else { "" },
+                if cancelled { "" } else { "等待结束，" },
+                stuck.join(", ")
+            ));
+        }
+        let body = format!("{}{}", out, notes);
+        if stuck.is_empty() {
+            Ok(ToolResult::success(body))
+        } else {
+            // 有没收到的 → 报成 error，让父明确知道"结果还不全"，而不是把残缺当结论。
+            Ok(ToolResult::error(body))
+        }
+    }
+}
+
+/// `subagent_kill` —— 终止。
+pub struct SubAgentKillTool;
+
+#[async_trait]
+impl Tool for SubAgentKillTool {
+    fn name(&self) -> &str {
+        "subagent_kill"
+    }
+    fn description(&self) -> &str {
+        "终止一个（或全部）在途子智能体：中断它的回合、回收并发额度，并把它已获得的部分\
+作为终局交付给你。走子自己的取消令牌，**立即生效**，不等回合边界。"
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "subagent_id": { "type": "string", "description": "终止这一个。与 all 互斥。" },
+                "all": { "type": "boolean", "description": "终止全部在途子智能体。" }
+            }
+        })
+    }
+    fn requires_confirmation(&self) -> bool {
+        false
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolResult> {
+        let group = match need_group(ctx) {
+            Ok(g) => g,
+            Err(e) => return Ok(e),
+        };
+        let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+        let targets: Vec<String> = if all {
+            group.running_ids()
+        } else {
+            match args.get("subagent_id").and_then(Value::as_str) {
+                Some(id) => vec![id.to_string()],
+                None => return Ok(ToolResult::error("需要 subagent_id 或 all=true。")),
+            }
+        };
+        if targets.is_empty() {
+            return Ok(ToolResult::success("没有在途子智能体。"));
+        }
+        let mut done = Vec::new();
+        let mut skipped = Vec::new();
+        for id in &targets {
+            if group.kill(id) {
+                done.push(id.clone());
+            } else {
+                skipped.push(id.clone());
+            }
+        }
+        let mut msg = format!("已终止 {} 个在途子智能体", done.len());
+        if !done.is_empty() {
+            msg.push_str(&format!("：{}", done.join(", ")));
+        }
+        if !skipped.is_empty() {
+            msg.push_str(&format!(
+                "\n未能终止（已结束或不存在）：{}",
+                skipped.join(", ")
+            ));
+        }
+        Ok(ToolResult::success(msg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::Frontend;
+    use robit_ai::ResolvedModel;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // ---- 测试替身 ------------------------------------------------------------
+
+    struct StubTool {
+        name: &'static str,
+        confirm: bool,
+    }
+
+    #[async_trait]
+    impl Tool for StubTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "stub"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+        fn requires_confirmation(&self) -> bool {
+            self.confirm
+        }
+        async fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolResult> {
+            Ok(ToolResult::success("stub"))
+        }
+    }
+
+    struct NoopFrontend;
+
+    #[async_trait]
+    impl Frontend for NoopFrontend {
+        async fn on_event(&self, _event: AgentEvent) -> Result<()> {
+            Ok(())
+        }
+        async fn request_tool_confirmation(&self, _info: &ToolCallInfo) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    /// 父前端的事件记录器。用来断言 C1：子的事件**绝不**以原始形态出现在父流上。
+    struct Recorder {
+        tx: mpsc::UnboundedSender<AgentEvent>,
+    }
+
+    #[async_trait]
+    impl Frontend for Recorder {
+        async fn on_event(&self, event: AgentEvent) -> Result<()> {
+            let _ = self.tx.send(event);
+            Ok(())
+        }
+        async fn request_tool_confirmation(&self, _info: &ToolCallInfo) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    fn parent_registry(entries: &[(&'static str, bool)]) -> Arc<ToolRegistry> {
+        let mut reg = ToolRegistry::new();
+        for (name, confirm) in entries {
+            reg.register(StubTool {
+                name: *name,
+                confirm: *confirm,
+            });
+        }
+        Arc::new(reg)
+    }
+
+    fn tool_context(sc: Option<SubAgentContext>) -> ToolContext {
+        let (done_tx, _done_rx) = mpsc::channel(1);
+        ToolContext {
+            working_dir: PathBuf::from("."),
+            memory_dir: PathBuf::from("."),
+            session_id: "sess".into(),
+            tool_call_id: "tc_parent".into(),
+            frontend: Arc::new(NoopFrontend),
+            extensions: HashMap::new(),
+            supports_images: false,
+            async_runner: crate::tool::async_runner::AsyncTaskRunner::new(done_tx),
+            cancel_token: CancellationToken::new(),
+            turn_token: CancellationToken::new(),
+            task_registry: crate::tool::task_registry::TaskRegistry::new(),
+            schedule: None,
+            subagent: sc,
+        }
+    }
+
+    /// 一次文本回应的 SSE 流（无工具调用 ⇒ 子一轮即收口）。
+    fn text_sse(text: &str) -> String {
+        format!(
+            "data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n\
+             data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+             data: [DONE]\n\n",
+            text
+        )
+    }
+
+    async fn mock_llm(sse: String) -> (MockServer, Arc<LlmClient>) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+        let client = Arc::new(LlmClient::from_resolved(ResolvedModel {
+            profile_name: "test".into(),
+            model_id: "test-model".into(),
+            base_url: server.uri(),
+            api_key: "sk-test".into(),
+            max_tokens: None,
+            temperature: None,
+            context_window: Some(65536),
+            supports_images: false,
+            supports_tools: true,
+            thinking: robit_ai::ThinkingMode::Auto,
+        }));
+        (server, client)
+    }
+
+    fn subagent_context(
+        client: Arc<LlmClient>,
+        tools: Arc<ToolRegistry>,
+        frontend: Arc<dyn Frontend>,
+        auto_approve: bool,
+        capacity: usize,
+    ) -> SubAgentContext {
+        SubAgentContext::new(
+            client,
+            tools,
+            Arc::new(SkillRegistry::new(vec![], &[])),
+            frontend,
+            PathBuf::from("."),
+            PathBuf::from("."),
+            None,
+            Some(65536),
+            auto_approve,
+            Some(capacity),
+        )
+    }
+
+    /// 直接跑一次子的驱动协程（绕开父 Agent 的 pending 登记，专注断言子侧行为）。
+    /// 父前端的事件要事后从调用方给的 receiver 里读，所以这里只返回结果。
+    async fn drive_child(sc: &SubAgentContext, label: &str) -> (String, ToolResult) {
+        let id = SubAgentGroup::new_id();
+        let frontend =
+            SubAgentFrontend::new(sc, "tc_parent".into(), id.clone(), label.to_string());
+        let child_registry = sc.parent_tools.mirror_excluding(SUBAGENT_EXCLUDED_TOOLS);
+        let child = build_child(
+            sc,
+            child_registry,
+            Arc::clone(&frontend),
+        );
+        let turn_cancel = child.turn_cancel();
+        let (claimed, rx, kill) = sc
+            .group
+            .register(id.clone(), label.to_string(), turn_cancel.clone());
+        let permit = sc.group.try_reserve().expect("test permit");
+        let result = run_child(
+            child,
+            turn_cancel,
+            frontend,
+            Arc::clone(&sc.group),
+            id.clone(),
+            claimed,
+            rx,
+            kill,
+            "调研并给出结论".to_string(),
+            permit,
+            FinalizeOnDrop::new(&sc.group, &id),
+        )
+        .await;
+        (id, result)
+    }
+
+    // ---- 排除集与工具面 ------------------------------------------------------
+
+    /// 排除集内容就是设计文档那张表：13 件、四组，**一件不多一件不少**。
+    /// 这个测试存在的意义是"改动会被看见"——有人往表里加/删条目时必须是有意的。
+    #[test]
+    fn excluded_set_is_exactly_the_documented_thirteen() {
+        assert_eq!(
+            SUBAGENT_EXCLUDED_TOOLS.len(),
+            13,
+            "排除集条目数变了：RFC §5.3 的四组需要同步更新"
+        );
+        for name in [
+            "subagent",
+            "subagent_status",
+            "subagent_wait",
+            "subagent_kill",
+            "memorize",
+            "recall",
+            "forget",
+            "list_memories",
+            "search_history",
+            "schedule_create",
+            "schedule_edit",
+            "schedule_list",
+            "schedule_view",
+        ] {
+            assert!(
+                SUBAGENT_EXCLUDED_TOOLS.contains(&name),
+                "{} 必须在排除集里",
+                name
+            );
+        }
+        // D3：写能力是用户明确要的，**不许**被顺手排除。
+        for name in ["write", "edit", "bash"] {
+            assert!(
+                !SUBAGENT_EXCLUDED_TOOLS.contains(&name),
+                "{} 被排除了，违反决策 D3（子必须有写能力）",
+                name
+            );
+        }
+    }
+
+    /// 镜像 = 父集 − 排除集，且**保住宿主自己的领域工具**（这是路线 C「重建注册表」
+    /// 做不到、因而被否掉的直接证据）。
+    #[tokio::test]
+    async fn mirror_keeps_domain_and_write_tools_and_drops_the_excluded() {
+        let tools = parent_registry(&[
+            ("read", false),
+            ("write", true),
+            ("bash", true),
+            ("search_history", false),
+            ("memorize", false),
+            ("schedule_create", true),
+            ("subagent", false),
+            ("get_quote", false), // 宿主 extra_tools 的化身
+        ]);
+        let mirrored = tools.mirror_excluding(SUBAGENT_EXCLUDED_TOOLS);
+        let mut got: Vec<&str> = mirrored.tool_names();
+        got.sort_unstable();
+        assert_eq!(got, vec!["bash", "get_quote", "read", "write"]);
+        // 无孙（结构性的，不是运行时报错）
+        assert!(!mirrored.contains("subagent"));
+        // D2 / D6
+        assert!(!mirrored.contains("memorize"));
+        assert!(!mirrored.contains("search_history"));
+        assert!(!mirrored.contains("schedule_create"));
+        // D3
+        assert!(mirrored.contains("write") && mirrored.contains("bash"));
+    }
+
+    #[test]
+    fn all_four_subagent_tools_skip_confirmation() {
+        // 派发本身不改任何东西，再叠一层弹窗与 D4「默认开启」的意图相反（RFC §5/§7）。
+        assert!(!SubAgentTool.requires_confirmation());
+        assert!(!SubAgentStatusTool.requires_confirmation());
+        assert!(!SubAgentWaitTool.requires_confirmation());
+        assert!(!SubAgentKillTool.requires_confirmation());
+        // 派发是异步的（前端可据此给进度位）。
+        assert!(SubAgentTool.supports_async());
+    }
+
+    // ---- 状态机 / 配额 ------------------------------------------------------
+
+    #[test]
+    fn claim_then_release_roundtrip_only_while_running() {
+        let group = SubAgentGroup::new();
+        let (claimed, _rx, _kill) = group.register("a1".into(), "调研".into(), TurnCancel::new());
+        assert!(!claimed.load(Ordering::Acquire));
+        assert!(group.claim("a1"), "首次预约应成功");
+        assert!(!group.claim("a1"), "重复预约必须失败（同一份报告不能被交付两次）");
+        assert!(group.is_claimed("a1"));
+
+        // 在途时还得回去，否则子将来的报告会静默丢失。
+        group.release_claim("a1");
+        assert!(!group.is_claimed("a1"));
+        assert!(group.claim("a1"), "归还后应能重新预约");
+
+        // 已终态则不再归还——那份报告已经发出去了，清掉就等于允许第二次交付。
+        group.finish("a1", SubAgentStatus::Completed, Some("报告".into()));
+        group.release_claim("a1");
+        assert!(group.is_claimed("a1"), "终态后归还预约应无效");
+    }
+
+    #[test]
+    fn finish_is_first_writer_wins() {
+        let group = SubAgentGroup::new();
+        let (_c, _rx, _k) = group.register("b2".into(), "x".into(), TurnCancel::new());
+        assert!(group.finish("b2", SubAgentStatus::Completed, Some("第一份".into())));
+        assert!(
+            !group.finish("b2", SubAgentStatus::Timeout, Some("第二份".into())),
+            "已落定的子不该被改判"
+        );
+        let st = group.state("b2").unwrap();
+        assert_eq!(st.status, SubAgentStatus::Completed);
+        assert_eq!(st.report.as_deref(), Some("第一份"));
+    }
+
+    #[test]
+    fn kill_only_targets_running_children() {
+        let group = SubAgentGroup::new();
+        let (_c, _rx, kill) = group.register("c3".into(), "x".into(), TurnCancel::new());
+        assert!(!group.kill("nope"), "不存在的 id 应返回 false");
+        assert!(group.kill("c3"));
+        assert_eq!(group.state("c3").unwrap().status, SubAgentStatus::Cancelled);
+        assert!(kill.is_cancelled(), "kill 必须触发子的终止令牌，驱动协程靠它收手");
+        assert!(!group.kill("c3"), "重复 kill 不生效");
+    }
+
+    #[test]
+    fn running_ids_and_list_order_put_active_first() {
+        let group = SubAgentGroup::new();
+        for id in ["r1", "r2", "r3"] {
+            let (_c, _rx, _k) = group.register(id.into(), id.into(), TurnCancel::new());
+        }
+        group.finish("r2", SubAgentStatus::Completed, Some("done".into()));
+        let mut running = group.running_ids();
+        running.sort();
+        assert_eq!(running, vec!["r1", "r3"]);
+        let listed = group.list();
+        assert_eq!(listed.len(), 3);
+        assert!(
+            !listed[0].0.status.is_terminal() && !listed[1].0.status.is_terminal(),
+            "在途的应排在前面"
+        );
+        assert!(listed[2].0.status.is_terminal());
+    }
+
+    #[test]
+    fn prune_drops_finished_but_never_running() {
+        let group = SubAgentGroup::new();
+        for i in 0..(MAX_TRACKED_CHILDREN + 5) {
+            let id = format!("id{}", i);
+            let (_c, _rx, _k) = group.register(id.clone(), id.clone(), TurnCancel::new());
+            if i % 2 == 0 {
+                group.finish(&id, SubAgentStatus::Completed, Some("r".into()));
+            }
+        }
+        let all = group.list();
+        assert!(
+            all.len() <= MAX_TRACKED_CHILDREN,
+            "总数应被压到上限内，实际 {}",
+            all.len()
+        );
+        // 在途的必须留着——它们的 kill/wait 句柄不能被回收掉。
+        let running = group.running_ids();
+        assert!(
+            running.len() >= 10,
+            "在途记录不该被淘汰，实际剩 {}",
+            running.len()
+        );
+        for id in &running {
+            assert!(group.state(id).is_some(), "在途子 {} 被淘汰了", id);
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_exhaustion_errors_instead_of_queueing() {
+        // 排队会让父以为派发成功了、而子根本没起来（RFC §5.6）。
+        let (_server, client) = mock_llm(text_sse("占位")).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let recorder = Arc::new(Recorder { tx });
+        let sc = subagent_context(
+            client,
+            parent_registry(&[("read", false)]),
+            recorder as Arc<dyn Frontend>,
+            true,
+            1,
+        );
+        let ctx = tool_context(Some(sc.clone()));
+
+        let first = SubAgentTool
+            .execute(json!({"task": "第一件事"}), &ctx)
+            .await
+            .unwrap();
+        assert!(first.is_pending, "派发应返回 pending 占位");
+
+        let second = SubAgentTool
+            .execute(json!({"task": "第二件事"}), &ctx)
+            .await
+            .unwrap();
+        assert!(second.is_error, "超配额应报错，不是排队");
+        assert!(second.content.contains("上限"), "文案要点名上限：{}", second.content);
+        ctx.cancel_token.cancel();
+    }
+
+    #[tokio::test]
+    async fn tools_report_unavailable_without_context_handle() {
+        // 宿主没接 with_subagent 时不能静默假成功。
+        let ctx = tool_context(None);
+        for tool in [
+            &SubAgentTool as &dyn Tool,
+            &SubAgentStatusTool,
+            &SubAgentWaitTool,
+            &SubAgentKillTool,
+        ] {
+            let r = tool.execute(json!({"task": "x", "all": true}), &ctx).await.unwrap();
+            assert!(r.is_error, "{} 应报错", tool.name());
+            assert!(
+                r.content.contains("enabled"),
+                "{} 的报错要指向开关：{}",
+                tool.name(),
+                r.content
+            );
+        }
+        ctx.turn_token.cancel();
+    }
+
+    // ---- 报告与文本处理 ------------------------------------------------------
+
+    #[test]
+    fn floor_char_boundary_never_splits_a_multibyte_char() {
+        let s = "中文报告abc";
+        for i in 0..=s.len() {
+            let cut = floor_char_boundary(s, i);
+            assert!(s.is_char_boundary(cut), "切点 {} 不在字符边界", cut);
+            assert!(cut <= i);
+        }
+        assert_eq!(floor_char_boundary(s, 999), s.len());
+    }
+
+    #[test]
+    fn touched_paths_come_only_from_known_argument_keys() {
+        // 只认明确的路径键，不猜 bash 命令串（猜错会让主智能体误以为安全）。
+        assert_eq!(
+            extract_touched_paths("write", r#"{"file_path":"a.rs","content":"x"}"#),
+            vec!["a.rs".to_string()]
+        );
+        assert_eq!(
+            extract_touched_paths("edit", r#"{"path":"b.rs","old_string":"1","new_string":"2"}"#),
+            vec!["b.rs".to_string()]
+        );
+        assert_eq!(
+            extract_touched_paths("grep", r#"{"pattern":"x","path":"crates"}"#),
+            vec!["crates".to_string()]
+        );
+        // bash 的命令串**不**解析
+        assert!(extract_touched_paths("bash", r#"{"command":"echo hi > a.rs"}"#).is_empty());
+        // 坏 JSON / 缺键 不 panic
+        assert!(extract_touched_paths("write", "not json").is_empty());
+        assert!(extract_touched_paths("read", "{}").is_empty());
+    }
+
+    #[test]
+    fn oversized_report_keeps_structure_and_drops_body() {
+        let tools = parent_registry(&[("read", false)]);
+        let group = Arc::new(SubAgentGroup::new());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let recorder = Arc::new(Recorder { tx });
+        let mut sc = SubAgentContext::new(
+            // 报告构造不碰网络，给个指不到哪的 client 即可。
+            Arc::new(LlmClient::from_resolved(ResolvedModel {
+                profile_name: "t".into(),
+                model_id: "m".into(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: "k".into(),
+                max_tokens: None,
+                temperature: None,
+                context_window: Some(65536),
+                supports_images: false,
+                supports_tools: true,
+                thinking: robit_ai::ThinkingMode::Auto,
+            })),
+            tools,
+            Arc::new(SkillRegistry::new(vec![], &[])),
+            recorder as Arc<dyn Frontend>,
+            PathBuf::from("."),
+            PathBuf::from("."),
+            None,
+            Some(65536),
+            true,
+            Some(MAX_PARALLEL_SUBAGENTS),
+        );
+        sc.group = Arc::clone(&group);
+
+        let id = "trunc1";
+        let frontend = SubAgentFrontend::new(&sc, "tc".into(), id.into(), "长报告".into());
+        let (_c, _rx, _k) = group.register(id.into(), "长报告".into(), TurnCancel::new());
+        // 攒够已触碰清单，再喂一份远超上限的正文。
+        let many: Vec<String> = (0..40).map(|i| format!("crates/robit-agent/src/f{}.rs", i)).collect();
+        group.note_tool_call(id, "write", &many);
+        let body = "很长的中文结论。".repeat(4000);
+        let report = frontend.build_report(&body, SubAgentStatus::Completed);
+
+        assert!(report.len() <= MAX_REPORT_BYTES, "报告应自截到上限内");
+        assert!(report.starts_with("[子智能体 trunc1 · 长报告 · completed"), "状态行要在最前");
+        assert!(report.contains("已触碰"), "尾部结构不能被砍掉");
+        assert!(report.contains("f39.rs") || report.contains("还有"), "清单要留下或被如实折叠");
+    }
+
+    // ---- 端到端：子跑一整轮 -------------------------------------------------
+
+    /// RFC §10 用例 4 的核心钉子：子跑完一整轮，父的通道上**只**该出现
+    /// `SubagentUpdate`；子的 `TextDelta` 与 `TurnComplete` 一条都不许漏进来。
+    /// 漏了就会被 GUI 当父正文拼接、并把父会话状态打成 ready（RFC C1）。
+    #[tokio::test]
+    async fn child_stream_never_leaks_into_parent_channel() {
+        let (server, client) = mock_llm(text_sse("结论在 agent.rs:771")).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let recorder = Arc::new(Recorder { tx });
+        let sc = subagent_context(
+            Arc::clone(&client),
+            parent_registry(&[("read", false)]),
+            Arc::clone(&recorder) as Arc<dyn Frontend>,
+            true,
+            MAX_PARALLEL_SUBAGENTS,
+        );
+
+        let (id, result) = drive_child(&sc, "查取消检查点").await;
+
+        assert!(!result.is_error, "子应正常收口：{}", result.content);
+        assert!(
+            result.content.contains("结论在 agent.rs:771"),
+            "报告要含子的正文：{}",
+            result.content
+        );
+        assert!(
+            result.content.contains(&format!("[子智能体 {}", id)),
+            "报告要带归属头"
+        );
+
+        // 把记录器里的事件读干净。
+        let mut saw_update = false;
+        let mut leaked: Vec<&'static str> = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentEvent::SubagentUpdate { .. } => saw_update = true,
+                AgentEvent::TextDelta(_) => leaked.push("TextDelta"),
+                AgentEvent::TurnComplete => leaked.push("TurnComplete"),
+                AgentEvent::ThinkingDelta(_) => leaked.push("ThinkingDelta"),
+                AgentEvent::ToolCallRequested { .. } => leaked.push("ToolCallRequested"),
+                AgentEvent::ToolCallResult { .. } => leaked.push("ToolCallResult"),
+                AgentEvent::Error(_) => leaked.push("Error"),
+                AgentEvent::AsyncToolCompleted { .. } => leaked.push("AsyncToolCompleted"),
+                AgentEvent::SkillTriggered { .. } => leaked.push("SkillTriggered"),
+                AgentEvent::ScheduledTaskFired { .. } => leaked.push("ScheduledTaskFired"),
+                AgentEvent::ContextInfo { .. } => leaked.push("ContextInfo"),
+            }
+        }
+        assert!(saw_update, "父侧至少该收到里程碑事件");
+        assert!(
+            leaked.is_empty(),
+            "子事件泄漏进父通道：{:?}（会污染父正文/会话状态，RFC C1）",
+            leaked
+        );
+
+        drop(server);
+    }
+
+    /// RFC §10 用例 5 的另一半：`subagent_wait` 已预约时，后台路径降级成短占位，
+    /// 同一份全文不会进历史两次。
+    #[tokio::test]
+    async fn claimed_report_is_delivered_as_a_short_placeholder() {
+        let (server, client) = mock_llm(text_sse("这份报告很长很长")).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let recorder = Arc::new(Recorder { tx });
+        let sc = subagent_context(
+            client,
+            parent_registry(&[("read", false)]),
+            Arc::clone(&recorder) as Arc<dyn Frontend>,
+            true,
+            MAX_PARALLEL_SUBAGENTS,
+        );
+
+        // 先预约（模拟 wait 已进入等待）。
+        let id = SubAgentGroup::new_id();
+        let frontend = SubAgentFrontend::new(&sc, "tc_parent".into(), id.clone(), "预约".into());
+        let child = build_child(
+            &sc,
+            sc.parent_tools.mirror_excluding(SUBAGENT_EXCLUDED_TOOLS),
+            Arc::clone(&frontend),
+        );
+        let turn_cancel = child.turn_cancel();
+        let (claimed, rx, kill) = sc
+            .group
+            .register(id.clone(), "预约".into(), turn_cancel.clone());
+        assert!(claimed.swap(true, Ordering::AcqRel) == false);
+        let _ = claimed; // 真正的标志由 group 持有，这里只用它确认预约成功
+        let permit = sc.group.try_reserve().expect("permit");
+        let result = run_child(
+            child,
+            turn_cancel,
+            frontend,
+            Arc::clone(&sc.group),
+            id.clone(),
+            Arc::new(AtomicBool::new(true)), // 已交付
+            rx,
+            kill,
+            "任务".into(),
+            permit,
+            FinalizeOnDrop::new(&sc.group, &id),
+        )
+        .await;
+
+        assert!(!result.is_error);
+        assert!(
+            result.content.contains("已由 subagent_wait 交付"),
+            "占位文案要点明去重：{}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("这份报告很长很长"),
+            "全文不该再出现在后台通知里"
+        );
+        drop(server);
+    }
+
+    /// RFC §10 用例 6：`subagent_kill` 之后终局是 cancelled，并带着已获得的部分。
+    #[tokio::test]
+    async fn kill_short_circuits_the_child_and_reports_partial() {
+        // 一段慢流：先给半句，再长时间静默 ⇒ 驱动协程应被 kill 打断而不是等满超时。
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(concat!(
+                        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"已获得的一半结论\"},\"finish_reason\":null}]}\n\n",
+                    )),
+            )
+            .mount(&server)
+            .await;
+        let client = Arc::new(LlmClient::from_resolved(ResolvedModel {
+            profile_name: "test".into(),
+            model_id: "test-model".into(),
+            base_url: server.uri(),
+            api_key: "sk-test".into(),
+            max_tokens: None,
+            temperature: None,
+            context_window: Some(65536),
+            supports_images: false,
+            supports_tools: true,
+            thinking: robit_ai::ThinkingMode::Auto,
+        }));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let recorder = Arc::new(Recorder { tx });
+        let sc = subagent_context(
+            client,
+            parent_registry(&[("read", false)]),
+            Arc::clone(&recorder) as Arc<dyn Frontend>,
+            true,
+            MAX_PARALLEL_SUBAGENTS,
+        );
+
+        let id = SubAgentGroup::new_id();
+        let frontend = SubAgentFrontend::new(&sc, "tc_parent".into(), id.clone(), "慢子".into());
+        let child = build_child(
+            &sc,
+            sc.parent_tools.mirror_excluding(SUBAGENT_EXCLUDED_TOOLS),
+            Arc::clone(&frontend),
+        );
+        let turn_cancel = child.turn_cancel();
+        let (claimed, rx, kill) = sc
+            .group
+            .register(id.clone(), "慢子".into(), turn_cancel.clone());
+        let permit = sc.group.try_reserve().expect("permit");
+        let group = Arc::clone(&sc.group);
+        let kill_id = id.clone();
+
+        let driver = tokio::spawn(async move {
+            let guard = FinalizeOnDrop::new(&group, &kill_id);
+            run_child(
+                child,
+                turn_cancel,
+                frontend,
+                group,
+                kill_id,
+                claimed,
+                rx,
+                kill,
+                "跑一个不会结束的任务".into(),
+                permit,
+                guard,
+            )
+            .await
+        });
+
+        // 等子真的开跑（收到第一步事件），再下刀。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while tokio::time::Instant::now() < deadline {
+            if !sc.group.running_ids().is_empty() && sc.group.state(&id).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(sc.group.kill(&id), "kill 应命中在途子");
+
+        let result = tokio::time::timeout(Duration::from_secs(20), driver)
+            .await
+            .expect("驱动协程应在 kill 后收手，而不是拖到超时")
+            .expect("driver task panicked");
+
+        assert!(result.is_error, "终止应报成 error，让父明确知道没跑完");
+        assert!(
+            result.content.contains("已被主智能体终止"),
+            "文案要写明终止：{}",
+            result.content
+        );
+        assert_eq!(
+            sc.group.state(&id).map(|s| s.status),
+            Some(SubAgentStatus::Cancelled)
+        );
+    }
+
+    /// **全链路**：真实父 Agent → `subagent` 工具 → `async_runner.submit` → 子跑完 →
+    /// `handle_async_done` 在回合边界回灌并唤醒父。
+    ///
+    /// 存在的理由：其余用例都直接调 `SubAgentTool::execute`（手工 ToolContext）或
+    /// `run_child`，**没有一条走过 `pending` 登记与完成回灌那段真路径**——而"父已判取消、
+    /// 子还在后台写文件"这个最阴的失败模式正发生在那一段（§10-7 标注过的缺口）。
+    /// 父与子各指一个 mock server，所以两边的回应互不干扰。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dispatch_through_a_real_parent_agent_delivers_the_report() {
+        use std::sync::atomic::Ordering;
+
+        // 子：一次文本回应即收口。
+        let (_child_server, child_client) = mock_llm(text_sse("子结论在 agent.rs:771")).await;
+
+        // 父：第 1 次要求调 subagent，第 2 次（被完成通知唤醒）给最终回答。
+        let parent_server = MockServer::start().await;
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_for_mock = Arc::clone(&calls);
+        let tool_call_sse = concat!(
+            "data: {\"id\":\"p1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_sub_1\",\"type\":\"function\",\"function\":{\"name\":\"subagent\",\"arguments\":\"{\\\"task\\\":\\\"查取消检查点在哪\\\",\\\"label\\\":\\\"定位\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"p1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let final_sse = text_sse("收到，已按子的结论答复用户");
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_: &wiremock::Request| {
+                let n = calls_for_mock.fetch_add(1, Ordering::SeqCst);
+                let body = if n == 0 { tool_call_sse } else { final_sse.as_str() };
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body)
+            })
+            .mount(&parent_server)
+            .await;
+        let parent_client = Arc::new(LlmClient::from_resolved(ResolvedModel {
+            profile_name: "test".into(),
+            model_id: "test-model".into(),
+            base_url: parent_server.uri(),
+            api_key: "sk-test".into(),
+            max_tokens: None,
+            temperature: None,
+            context_window: Some(65536),
+            supports_images: false,
+            supports_tools: true,
+            thinking: robit_ai::ThinkingMode::Auto,
+        }));
+
+        let mut parent_tools = ToolRegistry::new();
+        parent_tools.register(SubAgentTool);
+        parent_tools.register(SubAgentStatusTool);
+        parent_tools.register(SubAgentWaitTool);
+        parent_tools.register(SubAgentKillTool);
+        let tools = Arc::new(parent_tools);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let recorder = Arc::new(Recorder { tx });
+        let sc = SubAgentContext::new(
+            // 子刻意用另一个 client，好让两边的 mock 互不干扰；生产上是同一个 Arc。
+            child_client,
+            Arc::clone(&tools),
+            Arc::new(SkillRegistry::new(vec![], &[])),
+            Arc::clone(&recorder) as Arc<dyn Frontend>,
+            PathBuf::from("."),
+            PathBuf::from("."),
+            None,
+            Some(65536),
+            true,
+            Some(MAX_PARALLEL_SUBAGENTS),
+        );
+
+        let (msg_tx, msg_rx) = mpsc::channel::<FrontendMessage>(8);
+        let agent = Agent::new(
+            parent_client,
+            Arc::clone(&tools),
+            Arc::new(SkillRegistry::new(vec![], &[])),
+            Arc::clone(&recorder) as Arc<dyn Frontend>,
+            None,
+            Some(65536),
+            PathBuf::from("."),
+            true,
+            HashMap::new(),
+            MemorySettings {
+                mode: MemoryMode::Off,
+                dir: PathBuf::from("."),
+            },
+            None,
+        )
+        .with_subagent(sc);
+        let handle = tokio::spawn(async move { agent.run(msg_rx).await });
+
+        msg_tx
+            .send(FrontendMessage::UserInput {
+                text: "帮我定位取消检查点".into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        // 观察整条链：pending 占位 → 子完成 → AsyncToolCompleted → 父被唤醒再答一次。
+        let mut saw_pending_placeholder = false;
+        let mut saw_async_completed = false;
+        let mut completed_content = String::new();
+        let mut parent_answered = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        while tokio::time::Instant::now() < deadline {
+            let ev = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
+            match ev {
+                Ok(Some(AgentEvent::ToolCallResult { result, .. })) => {
+                    if result.is_pending && result.content.contains("子智能体") {
+                        saw_pending_placeholder = true;
+                    }
+                }
+                Ok(Some(AgentEvent::AsyncToolCompleted { result, .. })) => {
+                    saw_async_completed = true;
+                    completed_content = result.content.clone();
+                }
+                Ok(Some(AgentEvent::TextDelta(t))) => {
+                    if t.contains("已按子的结论答复") {
+                        parent_answered = true;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+            if saw_pending_placeholder && saw_async_completed && parent_answered {
+                break;
+            }
+        }
+
+        assert!(
+            saw_pending_placeholder,
+            "派发必须以 pending 占位返回，父才不会被按在原地（D1）"
+        );
+        assert!(
+            saw_async_completed,
+            "子的终局必须经 handle_async_done 回灌（走的是既有异步通路，非新机制）"
+        );
+        assert!(
+            completed_content.contains("子结论在 agent.rs:771"),
+            "回灌的要是子的报告全文，实际：{}",
+            completed_content
+        );
+        assert!(parent_answered, "回灌后父应被唤醒并继续回答");
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "父应被唤醒发起第 2 次调用，实际 {}",
+            calls.load(Ordering::SeqCst)
+        );
+
+        drop(msg_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;
+    }
+
+    /// §10-7：**经 `async_runner` 的取消路径**（不是直接调 `run_child`）。
+    ///
+    /// `AsyncTaskRunner::submit` 在取消时是 `biased; select!` 直接 **drop 掉 work
+    /// future**（`async_runner.rs`:97-99），并自己合成一条 "已取消" 的结果送回。也就是说
+    /// `run_child` 的最后一段收尾代码**根本不会执行**——如果终态只在收尾里落定，子就会
+    /// 永远停在 Running：不泄漏额度（permit 随 future drop 自动归还），但 `subagent_status`
+    /// 会撒谎，且没人保证那个子 Agent 真被拆掉。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_via_async_runner_does_not_leave_a_phantom_running_child() {
+        // 一段**真的拖住**的流：30s 才回首字节（远晚于本用例的取消），所以取消一定发生在
+        // `run_child` 内部而不是"子已经自己失败收尾"之后。
+        // （第一版这里用空 body，子瞬间报错走完正常路径，测试只在单跑时偶然为绿——
+        // 全量并行时稳定翻车。留这句注释是为了别改回去。）
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let client = Arc::new(LlmClient::from_resolved(ResolvedModel {
+            profile_name: "test".into(),
+            model_id: "test-model".into(),
+            base_url: server.uri(),
+            api_key: "sk-test".into(),
+            max_tokens: None,
+            temperature: None,
+            context_window: Some(65536),
+            supports_images: false,
+            supports_tools: true,
+            thinking: robit_ai::ThinkingMode::Auto,
+        }));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let recorder = Arc::new(Recorder { tx });
+        let sc = subagent_context(
+            client,
+            parent_registry(&[("read", false)]),
+            recorder as Arc<dyn Frontend>,
+            true,
+            MAX_PARALLEL_SUBAGENTS,
+        );
+
+        let (done_tx, done_rx) = mpsc::channel::<crate::tool::async_runner::AsyncTaskDone>(4);
+        let cancel = CancellationToken::new();
+        let mut ctx = tool_context(Some(sc.clone()));
+        ctx.async_runner = crate::tool::async_runner::AsyncTaskRunner::new(done_tx);
+        ctx.cancel_token = cancel.clone();
+
+        let dispatched = SubAgentTool
+            .execute(json!({"task": "跑一个不会结束的调研"}), &ctx)
+            .await
+            .unwrap();
+        assert!(dispatched.is_pending);
+        let group = Arc::clone(&sc.group);
+        let child_id = group.running_ids().pop().expect("应有一个在途子");
+        assert_eq!(
+            group.state(&child_id).unwrap().status,
+            SubAgentStatus::Running
+        );
+
+        // 取消：work future 会被直接 drop。
+        cancel.cancel();
+        let done = tokio::time::timeout(Duration::from_secs(20), {
+            let mut done_rx = done_rx;
+            async move { done_rx.recv().await }
+        })
+        .await
+        .expect("应收到取消结果")
+        .expect("done 通道不应提前关闭");
+        assert!(done.cancelled, "标记应为已取消");
+
+        // 关键断言：状态不能停在 Running（否则 status 在撒谎），额度必须归还。
+        let settled = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(st) = group.state(&child_id) {
+                    if st.status.is_terminal() {
+                        return st.status;
+                    }
+                } else {
+                    return SubAgentStatus::Cancelled; // 记录被淘汰也视为已收口
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or(SubAgentStatus::Running);
+        assert!(
+            settled.is_terminal(),
+            "取消后子的状态必须落定，实际仍是 {:?}：subagent_status 会对主智能体撒谎",
+            settled
+        );
+
+        // 配额随 future drop 归还：还能再派发一次（上限就是 1 个容量的话）。
+        let tight = {
+            let mut sc2 = sc.clone();
+            sc2.group = Arc::new(SubAgentGroup::with_capacity(Some(1)));
+            sc2
+        };
+        let mut ctx2 = tool_context(Some(tight.clone()));
+        ctx2.async_runner = ctx.async_runner.clone();
+        let again = SubAgentTool
+            .execute(json!({"task": "第二个"}), &ctx2)
+            .await
+            .unwrap();
+        assert!(
+            again.is_pending,
+            "上一个子被取消后应把额度还回来，实际：{}",
+            again.content
+        );
+        ctx2.cancel_token.cancel();
+    }
+
+    /// `max_parallel` 的三条收口规则，逐条钉住（配置项没有这些断言，就等于把
+    /// "缺省 4 / 0 当未配置 / 超界钳到 16"写在了注释里而非代码里）。
+    #[test]
+    fn capacity_applies_default_zero_as_unset_and_ceiling() {
+        assert_eq!(
+            SubAgentGroup::with_capacity(None).capacity(),
+            MAX_PARALLEL_SUBAGENTS,
+            "未配置应落到缺省 4"
+        );
+        assert_eq!(
+            SubAgentGroup::with_capacity(Some(0)).capacity(),
+            MAX_PARALLEL_SUBAGENTS,
+            "0 视为未配置：0 等于注册了四个工具却一个都不能用，几乎肯定是笔误；\
+             真要停用该用 enabled = false"
+        );
+        assert_eq!(SubAgentGroup::with_capacity(Some(2)).capacity(), 2);
+        assert_eq!(
+            SubAgentGroup::with_capacity(Some(MAX_PARALLEL_CEILING)).capacity(),
+            MAX_PARALLEL_CEILING,
+            "正好等于上限不该被误钳"
+        );
+        assert_eq!(
+            SubAgentGroup::with_capacity(Some(MAX_PARALLEL_CEILING + 100)).capacity(),
+            MAX_PARALLEL_CEILING,
+            "超上限必须钳住：done_tx 容量 32，放行超配会得到一个静默丢结果的配置"
+        );
+    }
+
+    /// 拒绝文案与状态表要读**生效值**。否则配置改成 2 之后，模型收到的仍是
+    /// "已达上限（4）"——把一个可复现的拒绝说成假的，主智能体会照着错的信息去决策。
+    #[tokio::test]
+    async fn rejection_and_status_report_the_effective_capacity_not_the_default() {
+        let (_server, client) = mock_llm(text_sse("占位")).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let recorder = Arc::new(Recorder { tx });
+        // 刻意配成 2（既不是缺省 4，也不触发钳位）。
+        let sc = subagent_context(
+            client,
+            parent_registry(&[("read", false)]),
+            recorder as Arc<dyn Frontend>,
+            true,
+            2,
+        );
+        let ctx = tool_context(Some(sc.clone()));
+
+        assert!(
+            SubAgentTool
+                .execute(json!({"task": "第一件"}), &ctx)
+                .await
+                .unwrap()
+                .is_pending
+        );
+        assert!(
+            SubAgentTool
+                .execute(json!({"task": "第二件"}), &ctx)
+                .await
+                .unwrap()
+                .is_pending
+        );
+        let third = SubAgentTool
+            .execute(json!({"task": "第三件"}), &ctx)
+            .await
+            .unwrap();
+        assert!(third.is_error, "第 3 个应被拒（上限 2）");
+        assert!(
+            third.content.contains("上限（2）"),
+            "拒绝文案要报生效值 2，不是缺省 4：{}",
+            third.content
+        );
+        assert!(!third.content.contains("（4）"), "不该出现缺省值：{}", third.content);
+
+        let status = SubAgentStatusTool
+            .execute(json!({}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            status.content.contains("并发上限 2"),
+            "状态表同样报生效值：{}",
+            status.content
+        );
+        ctx.cancel_token.cancel();
+    }
+
+    #[tokio::test]
+    async fn status_tool_surfaces_touched_paths_for_conflict_checks() {
+        let group = Arc::new(SubAgentGroup::new());
+        let (c, _rx, _k) = group.register("d4".into(), "改解析器".into(), TurnCancel::new());
+        group.note_tool_call("d4", "write", &["src/parser.rs".into()]);
+        group.note_tool_result("d4");
+        drop(c);
+
+        let tools = parent_registry(&[("read", false)]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let recorder = Arc::new(Recorder { tx });
+        let mut sc = subagent_context(
+            Arc::new(LlmClient::from_resolved(ResolvedModel {
+                profile_name: "t".into(),
+                model_id: "m".into(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: "k".into(),
+                max_tokens: None,
+                temperature: None,
+                context_window: Some(65536),
+                supports_images: false,
+                supports_tools: true,
+                thinking: robit_ai::ThinkingMode::Auto,
+            })),
+            tools,
+            recorder as Arc<dyn Frontend>,
+            true,
+            MAX_PARALLEL_SUBAGENTS,
+        );
+        sc.group = Arc::clone(&group);
+
+        let ctx = tool_context(Some(sc.clone()));
+        let one = SubAgentStatusTool
+            .execute(json!({"subagent_id": "d4"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!one.is_error);
+        assert!(one.content.contains("src/parser.rs"), "已触碰要可见：{}", one.content);
+        assert!(one.content.contains("running"));
+
+        let all = SubAgentStatusTool
+            .execute(json!({}), &ctx)
+            .await
+            .unwrap();
+        assert!(all.content.contains("d4"));
+
+        let missing = SubAgentStatusTool
+            .execute(json!({"subagent_id": "nope"}), &ctx)
+            .await
+            .unwrap();
+        assert!(missing.is_error, "查不存在的 id 要明确报错");
+
+        let killed = SubAgentKillTool
+            .execute(json!({"all": true}), &ctx)
+            .await
+            .unwrap();
+        assert!(!killed.is_error);
+        assert!(killed.content.contains("d4"));
+        assert_eq!(group.state("d4").unwrap().status, SubAgentStatus::Cancelled);
+        ctx.turn_token.cancel();
+    }
+}

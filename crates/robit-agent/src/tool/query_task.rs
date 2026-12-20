@@ -232,8 +232,10 @@ mod tests {
             supports_images: false,
             async_runner: crate::tool::async_runner::AsyncTaskRunner::new(done_tx),
             cancel_token: CancellationToken::new(),
+            turn_token: CancellationToken::new(),
             task_registry: registry,
             schedule: None,
+            subagent: None,
         }
     }
 }

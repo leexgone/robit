@@ -1,6 +1,7 @@
 //! [`WebBridge`] / [`WebFrontend`] — channel plumbing between an Agent task
 //! and one or more web clients.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,18 +15,31 @@ use crate::event::WebEvent;
 
 /// A tool call awaiting user confirmation.
 ///
-/// `tool_call_id` matches the id pushed in [`WebEvent::ConfirmRequest`];
+/// `tool_call_id` duplicates the map key the entry lives under: it is the id
+/// pushed in [`WebEvent::ConfirmRequest`], and `resolve_confirm` matched on it
+/// before the map existed. Keeping it makes a drained entry self-describing
+/// (host shutdown logs, "which request is still parked?" debugging) at the
+/// cost of one `String` per outstanding request — there are only a handful.
 /// `responder` completes the suspended `request_tool_confirmation` call.
 pub struct PendingConfirm {
     pub tool_call_id: String,
     responder: oneshot::Sender<bool>,
 }
 
-/// Single-slot confirmation state shared between the frontend and the host.
-/// The agent loop requests confirmations serially, so one slot per session
-/// is sufficient; replacing the slot drops the old responder, which makes
-/// the previous waiter resolve as denied.
-type ConfirmSlot = Arc<Mutex<Option<PendingConfirm>>>;
+/// Confirmation state shared between the frontend and the host, keyed by
+/// `tool_call_id`.
+///
+/// The alias keeps its "slot" name so `docs/robit-rfc-subagent.md` §7.1 / §9
+/// M0 (which track this change as "C7-Web") and the `confirm_slot` field stay
+/// greppable, but the state is a **map** now: one session can hold several
+/// outstanding requests at once, because a subagent's confirmation bubbles up
+/// into its parent's frontend while the parent's own tool batch is still
+/// waiting (that RFC's §2 C7). Under the old single slot the child's request
+/// evicted the parent's responder and silently denied the parent's whole batch.
+///
+/// Each entry is still one request's oneshot, so the per-entry rule is
+/// unchanged: a dropped responder resolves *that* waiter as denied.
+type ConfirmSlot = Arc<Mutex<HashMap<String, PendingConfirm>>>;
 
 /// The error returned when the agent loop's message channel is gone (the
 /// `Agent::run` receiver was dropped, i.e. the agent task exited).
@@ -47,9 +61,10 @@ impl std::error::Error for FrontendGone {}
 ///   is watching; the agent should keep running.
 /// * `request_tool_confirmation` pushes a [`WebEvent::ConfirmRequest`],
 ///   suspends on a oneshot, and resolves with the host's answer
-///   (see [`WebBridge::resolve_confirm`]). A dropped responder (replaced
-///   request, [`WebBridge::reject_pending_confirms`], bridge teardown)
-///   counts as **deny**.
+///   (see [`WebBridge::resolve_confirm`]). A dropped responder (a duplicate
+///   request for the same `tool_call_id`, [`WebBridge::reject_pending_confirms`],
+///   bridge teardown) counts as **deny**. Several requests may be outstanding
+///   at the same time — they are keyed by id, not stacked in one slot.
 pub struct WebFrontend {
     events: broadcast::Sender<WebEvent>,
     confirm_slot: ConfirmSlot,
@@ -79,20 +94,45 @@ impl Frontend for WebFrontend {
     async fn request_tool_confirmation(&self, info: &ToolCallInfo) -> Result<bool> {
         let (tx, rx) = oneshot::channel();
         {
-            let mut slot = self.confirm_slot.lock().await;
-            *slot = Some(PendingConfirm {
-                tool_call_id: info.id.clone(),
-                responder: tx,
-            });
+            let mut pending = self.confirm_slot.lock().await;
+            // Insert before broadcasting: a client that answers instantly must
+            // find the entry, or its own request would be unresolvable.
+            //
+            // A duplicate id should be impossible — `ToolCallInfo::id` is the
+            // provider's tool-call id, unique per call (the
+            // `ToolCallInfo { id: tc.id.clone(), .. }` construction in
+            // `robit-agent/src/agent.rs`), and a bubbling subagent's ids come
+            // from its own loop. But the map must never strand a waiter, so if
+            // it does happen the replaced entry's responder is dropped right
+            // here: that waiter resolves as denied (same answer the old
+            // single slot gave) instead of parking until the agent is cancelled.
+            if pending
+                .insert(
+                    info.id.clone(),
+                    PendingConfirm {
+                        tool_call_id: info.id.clone(),
+                        responder: tx,
+                    },
+                )
+                .is_some()
+            {
+                tracing::warn!(
+                    tool_call_id = %info.id,
+                    "duplicate confirmation request for the same tool_call_id: the previous waiter resolves as denied"
+                );
+            }
         }
         let _ = self.events.send(WebEvent::ConfirmRequest {
             tool_call_id: info.id.clone(),
             name: info.name.clone(),
             arguments: info.arguments.clone(),
+            origin: info.origin.clone(),
         });
-        // Suspend until the host resolves over HTTP (or the request is
-        // replaced / rejected / the bridge is dropped) — anything but an
-        // explicit approval is a deny.
+        // Suspend until the host resolves over HTTP — or this one request is
+        // superseded by a duplicate id, rejected by
+        // WebBridge::reject_pending_confirms, or the bridge is dropped.
+        // Anything but an explicit approval is a deny. Requests pending under
+        // other ids are untouched by any of that.
         match rx.await {
             Ok(approved) => Ok(approved),
             Err(_) => Ok(false),
@@ -128,7 +168,7 @@ impl WebBridge {
     pub fn new(event_capacity: usize, message_capacity: usize) -> Self {
         let (events, _) = broadcast::channel(event_capacity.max(1));
         let (message_tx, message_rx) = mpsc::channel(message_capacity.max(1));
-        let confirm_slot: ConfirmSlot = Arc::new(Mutex::new(None));
+        let confirm_slot: ConfirmSlot = Arc::new(Mutex::new(HashMap::new()));
         let frontend = WebFrontend::new(events, confirm_slot.clone());
         Self {
             frontend,
@@ -203,24 +243,42 @@ impl WebBridge {
         }
     }
 
-    /// Answer a pending confirmation. Returns `false` when there is no
-    /// pending request matching `tool_call_id` (stale or wrong id).
+    /// Answer the pending confirmation for `tool_call_id`. Returns `false`
+    /// when no request is pending under that id (stale id, already answered,
+    /// or never requested).
+    ///
+    /// Removing the entry before sending is the point: an id is only ever
+    /// answered once, so a second `resolve_confirm` for the same id returns
+    /// `false` rather than resolving a *different* waiter that happened to
+    /// reuse the id.
     pub async fn resolve_confirm(&self, tool_call_id: &str, approved: bool) -> bool {
-        let mut guard = self.confirm_slot.lock().await;
-        let matched = guard
-            .as_ref()
-            .map(|p| p.tool_call_id == tool_call_id)
-            .unwrap_or(false);
-        if matched && let Some(pending) = guard.take() {
-            let _ = pending.responder.send(approved);
+        let entry = self.confirm_slot.lock().await.remove(tool_call_id);
+        match entry {
+            Some(pending) => {
+                // Send error = that agent task already gave up on the await;
+                // nothing left to notify.
+                let _ = pending.responder.send(approved);
+                true
+            }
+            None => false,
         }
-        matched
     }
 
-    /// Reject whatever is pending (host shutdown, session teardown, a
-    /// "deny all" control). Returns whether there was a pending request.
+    /// Reject everything currently pending (host shutdown, session teardown, a
+    /// "deny all" control). Returns whether there was at least one pending
+    /// request; with subagents bubbling confirmations there may be several and
+    /// all of them must be released — a leftover entry parks its agent task
+    /// forever.
     pub async fn reject_pending_confirms(&self) -> bool {
-        self.confirm_slot.lock().await.take().is_some()
+        let mut pending = self.confirm_slot.lock().await;
+        let had = !pending.is_empty();
+        // Send an explicit `false` rather than letting the drop imply it: the
+        // waiter's answer is the same (deny), but the intent outlives a future
+        // refactor of the `rx.await` error arm.
+        for (_, entry) in pending.drain() {
+            let _ = entry.responder.send(false);
+        }
+        had
     }
 }
 
@@ -263,6 +321,7 @@ mod tests {
             id: id.to_string(),
             name: "bash".to_string(),
             arguments: "{}".to_string(),
+            origin: None,
         }
     }
 
@@ -292,6 +351,7 @@ mod tests {
                 tool_call_id: "tc1".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
+                origin: None,
             }
         );
         assert!(bridge.resolve_confirm("tc1", true).await);
@@ -313,23 +373,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replaced_request_denies_the_old_waiter() {
+    async fn concurrent_confirms_do_not_interfere() {
+        // RFC §2 C7 / §7.1: the parent's request must survive the child's.
+        // This replaces `replaced_request_denies_the_old_waiter`, which pinned
+        // the single-slot behaviour the map exists to remove (evicting the
+        // parent here would silently deny its whole tool batch).
         let bridge = WebBridge::new(16, 16);
         let mut rx = bridge.subscribe();
-        let fe1 = bridge.frontend();
-        let fe2 = bridge.frontend();
-        let old = tokio::spawn(async move { fe1.request_tool_confirmation(&info("tc1")).await });
+        let fe_parent = bridge.frontend();
+        let parent =
+            tokio::spawn(async move { fe_parent.request_tool_confirmation(&info("tc1")).await });
         rx.recv().await.unwrap();
-        let new = tokio::spawn(async move { fe2.request_tool_confirmation(&info("tc2")).await });
+        let fe_child = bridge.frontend();
+        let child =
+            tokio::spawn(async move { fe_child.request_tool_confirmation(&info("tc2")).await });
         let second = rx.recv().await.unwrap();
         assert!(matches!(
             second,
             WebEvent::ConfirmRequest { ref tool_call_id, .. } if tool_call_id == "tc2"
         ));
-        // old slot was replaced: its waiter resolves as deny without any answer
-        assert!(!old.await.unwrap().unwrap());
+        // Only the child gets an answer; the parent is still parked and stays
+        // answerable afterwards.
         assert!(bridge.resolve_confirm("tc2", true).await);
-        assert!(new.await.unwrap().unwrap());
+        assert!(child.await.unwrap().unwrap());
+        tokio::task::yield_now().await;
+        assert!(!parent.is_finished(), "the child's request must not evict the parent");
+        assert!(
+            bridge.resolve_confirm("tc1", false).await,
+            "the parent's entry must still be in the map"
+        );
+        assert!(!parent.await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn duplicate_id_denies_the_previous_waiter() {
+        // The invariant the map introduces: a repeat request under an id that
+        // is already pending must not leave the older waiter parked forever.
+        // The new entry owns the id afterwards.
+        let bridge = WebBridge::new(16, 16);
+        let mut rx = bridge.subscribe();
+        let fe1 = bridge.frontend();
+        let old = tokio::spawn(async move { fe1.request_tool_confirmation(&info("tc1")).await });
+        rx.recv().await.unwrap();
+        let fe2 = bridge.frontend();
+        let fresh = tokio::spawn(async move { fe2.request_tool_confirmation(&info("tc1")).await });
+        rx.recv().await.unwrap();
+        assert!(!old.await.unwrap().unwrap());
+        assert!(bridge.resolve_confirm("tc1", true).await);
+        assert!(fresh.await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn confirm_request_frame_carries_origin() {
+        // Subagent RFC §7: `origin` tells the client who is asking. It is a
+        // plain passthrough of `ToolCallInfo::origin`, never derived from
+        // `name` (see the C8 warning on `ToolCallInfo::origin` in robit-agent).
+        let bridge = WebBridge::new(16, 16);
+        let mut rx = bridge.subscribe();
+        let fe = bridge.frontend();
+        let mut bubbling = info("tc9");
+        bubbling.origin = Some("subagent a1b2".into());
+        let handle = tokio::spawn(async move { fe.request_tool_confirmation(&bubbling).await });
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            WebEvent::ConfirmRequest {
+                tool_call_id: "tc9".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+                origin: Some("subagent a1b2".into()),
+            }
+        );
+        assert!(bridge.resolve_confirm("tc9", true).await);
+        assert!(handle.await.unwrap().unwrap());
     }
 
     #[tokio::test]
@@ -343,6 +458,42 @@ mod tests {
         assert!(bridge.reject_pending_confirms().await);
         assert!(!bridge.reject_pending_confirms().await);
         assert!(!handle.await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn reject_pending_confirms_drains_the_whole_map() {
+        // One teardown signal has to release every outstanding request, not
+        // just the last one registered.
+        let bridge = WebBridge::new(16, 16);
+        let mut rx = bridge.subscribe();
+        let fe1 = bridge.frontend();
+        let first =
+            tokio::spawn(async move { fe1.request_tool_confirmation(&info("tc1")).await });
+        let fe2 = bridge.frontend();
+        let second =
+            tokio::spawn(async move { fe2.request_tool_confirmation(&info("tc2")).await });
+        let fe3 = bridge.frontend();
+        let third =
+            tokio::spawn(async move { fe3.request_tool_confirmation(&info("tc3")).await });
+        for _ in 0..3 {
+            rx.recv().await.unwrap();
+        }
+        // All three are genuinely outstanding at this point. Without this
+        // check the test would still pass under the old single slot, where the
+        // first two waiters had already been evicted (and thus denied) long
+        // before the drain.
+        tokio::task::yield_now().await;
+        assert!(
+            !first.is_finished() && !second.is_finished() && !third.is_finished(),
+            "three requests must be pending simultaneously"
+        );
+        assert!(bridge.reject_pending_confirms().await);
+        assert!(!bridge.reject_pending_confirms().await, "second call is a no-op");
+        for w in [first, second, third] {
+            assert!(!w.await.unwrap().unwrap());
+        }
+        // Nothing left to answer.
+        assert!(!bridge.resolve_confirm("tc2", true).await);
     }
 
     #[tokio::test]

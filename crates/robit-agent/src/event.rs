@@ -136,6 +136,26 @@ pub enum AgentEvent {
     /// without schedule support may safely ignore this event.
     ScheduledTaskFired { task_id: String, title: String },
 
+    /// 子智能体进展（子智能体 RFC §6.5）。
+    ///
+    /// **唯一**合法的父子可见性通道。存在理由是 `AgentEvent` 不带会话归属字段
+    /// （RFC C1）：子 Agent 自己的 `TextDelta` / `TurnComplete` 若原样进父事件流，
+    /// 父的正文会被拼上子的话、父的会话状态更会被打成"已空闲"。所以子的原始事件
+    /// 在 `SubAgentFrontend` 里就地消化，只有**转译后的里程碑**以本变体外发，
+    /// 且自带 `parent_tool_call_id` 作归属键——前端据此把子的活动挂到对应的
+    /// `subagent` 工具卡片下。
+    ///
+    /// 契约：`summary` 是一行可直接显示的文本（≤200 字符，发送侧已截）；每个子最多
+    /// `MAX_ACTIVITY_EVENTS` 条，超出的被静默丢弃。不渲染子过程的端可安全忽略本事件
+    /// （与 `ScheduledTaskFired` 同纪律）。
+    SubagentUpdate {
+        parent_tool_call_id: String,
+        subagent_id: String,
+        label: String,
+        phase: crate::tool::subagent::SubAgentPhase,
+        summary: String,
+    },
+
     /// `/context` 的只读回执（自省报告）。
     ///
     /// 由 `Agent::build_report` 产出——全仓库唯一的报告生成点；`mode` 是命令

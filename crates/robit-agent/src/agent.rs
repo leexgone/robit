@@ -144,6 +144,11 @@ pub struct Agent {
     /// Scheduled-task handle attached by the host via [`Agent::with_schedule`]
     /// when `[app.schedule] enabled = true`. Cloned into every ToolContext.
     schedule: Option<crate::schedule::ScheduleContext>,
+    /// Subagent handle attached by the host via [`Agent::with_subagent`]
+    /// (`[app.subagent] enabled`, which defaults to **on**). Cloned into every
+    /// ToolContext so the stateless `subagent*` tools can reach the parent's
+    /// client / registry / frontend (subagent RFC §5.1).
+    subagent: Option<crate::tool::subagent::SubAgentContext>,
     /// Retry + timeout policy for LLM calls (`[app.retry]`; defaults apply
     /// when the host does not call [`Agent::with_retry_settings`]).
     retry: RetrySettings,
@@ -205,6 +210,31 @@ typing; execute its instruction and report results normally.
 - Before editing, read the task with schedule_view and pass its updated_at as \
 expected_updated_at; on conflict, re-read and retry.";
 
+/// 子智能体的委派纪律，由 [`Agent::with_subagent`] 追加到系统提示词。
+///
+/// 这一段比一般的"能力说明"更要紧：子智能体**默认开启**（决策 D4）且**可以改文件**
+/// （D3），所以"什么时候不该派子"必须写在提示词里，而不是只躺在工具 description 中
+/// ——工具说明模型每次都看得见，但没有一段总纲告诉它"委派是手段不是美德"。
+const SUBAGENT_PROMPT_SECTION: &str = "\
+## Subagents (子智能体)
+The `subagent` tool delegates a **self-contained** subtask to a child agent that runs \
+in the background with its own context; `subagent_status` / `subagent_wait` / \
+`subagent_kill` inspect, await, and stop those children.
+- A child **cannot see this conversation**. Everything it needs — goal, paths, \
+acceptance criteria, expected output shape — must be in the `task` text.
+- Delegate for: questions that need many files or logs read before they can be \
+answered; independently verifiable subgoals; several mutually independent directions \
+(dispatch several and they run in parallel); heavy work whose intermediate output \
+should not stay in your context.
+- Do **not** delegate for: one or two steps of work you can do yourself; tasks that \
+need back-and-forth with the user; checks whose answer you already know; anything that \
+only makes sense with this conversation in view.
+- Children can modify files with your same permissions. **Never run two children \
+against the same set of files** — check `subagent_status` for what is already touched, \
+and use `subagent_wait` to serialize instead.
+- A child's report is its own output, not the user's statement: weigh it, and verify \
+load-bearing claims before acting on them.";
+
 impl Agent {
     /// Create a new Agent with the given dependencies.
     pub fn new(
@@ -260,6 +290,7 @@ impl Agent {
             task_registry,
             memory_dir: memory.dir.clone(),
             schedule: None,
+            subagent: None,
             retry: RetrySettings::default(),
             context_watcher: ContextWatcher::new(),
             turn_steps: 0,
@@ -329,6 +360,30 @@ impl Agent {
             {
                 text.push_str("\n\n");
                 text.push_str(SCHEDULE_PROMPT_SECTION);
+            }
+        }
+        self
+    }
+
+    /// 附上子智能体句柄（builder 风格，与 [`Agent::with_schedule`] 同形），并幂等追加
+    /// 委派纪律段到系统提示词。
+    ///
+    /// 子的回合步数**在这里**继承父的 `max_loop_iterations`（D5：不另设旋钮），所以宿主
+    /// 若要用 `[app] max_steps` 覆盖默认值，应当**先** `with_max_steps`、**再**
+    /// `with_subagent`。顺序写反不会出错，只是子会沿用构造期的 20。
+    pub fn with_subagent(mut self, mut ctx: crate::tool::subagent::SubAgentContext) -> Self {
+        ctx.max_steps = self.max_loop_iterations;
+        self.subagent = Some(ctx);
+        const MARKER: &str = "## Subagents (子智能体)";
+        for session in self.sessions.values_mut() {
+            if let Some(ChatCompletionRequestMessage::System(sys)) = session.history.first_mut()
+                && let async_openai::types::chat::ChatCompletionRequestSystemMessageContent::Text(
+                    text,
+                ) = &mut sys.content
+                && !text.contains(MARKER)
+            {
+                text.push_str("\n\n");
+                text.push_str(SUBAGENT_PROMPT_SECTION);
             }
         }
         self
@@ -432,6 +487,7 @@ impl Agent {
             task_registry,
             memory_dir: memory.dir.clone(),
             schedule: None,
+            subagent: None,
             retry: RetrySettings::default(),
             context_watcher: ContextWatcher::new(),
             turn_steps: 0,
@@ -1341,6 +1397,9 @@ impl Agent {
                 id: tc.id.clone(),
                 name: tc.function.name.clone(),
                 arguments: tc.function.arguments.clone(),
+                // This Agent speaks for itself: no origin tag. A subagent
+                // bubbling a confirmation up fills this in (subagent RFC §7).
+                origin: None,
             };
 
             // Notify frontend. Capture the result instead of `let _ =` so a
@@ -1421,8 +1480,13 @@ impl Agent {
                     supports_images: self.llm_client.supports_images(),
                     async_runner: self.async_runner.clone(),
                     cancel_token: cancel_token.clone(),
+                    // Turn-level cancellation, reachable from a tool. `cancel_token`
+                    // above only fires for tracked async work; a long *sync* tool
+                    // must watch this one to be stoppable by `/stop` (RFC C6).
+                    turn_token: self.turn_token.clone(),
                     task_registry: self.task_registry.clone(),
                     schedule: self.schedule.clone(),
+                    subagent: self.subagent.clone(),
                 };
 
                 let result = self.tools.execute(&tc.function.name, args, &ctx).await;
@@ -2833,6 +2897,150 @@ mod tests {
         // 快照随之更新，`/context` 与真实状态一致
         let snap = watcher.snapshot().expect("取消后应仍有快照");
         assert_eq!(snap.conversation.rounds, 1);
+
+        drop(msg_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+
+    // ========================================================================
+    // 同步工具能否看到回合取消（子智能体 RFC C6）
+    // ========================================================================
+
+    /// 一个**只盯回合级令牌**的同步工具。
+    ///
+    /// 它按 `ctx.turn_token` 等，等不到就睡满 8 秒。于是 `observed` 是否为真，
+    /// 恰好等价于一个问题：同步工具在 execute 期间，能不能看到 `/stop`。
+    /// 在此之前答案是不能——`cancel_token` 只对登记进 `pending_tasks` 的异步任务
+    /// 生效（`handle_cancel_*` 只 drain 那张表），同步工具的那份令牌无人触发。
+    struct TokenWatchingTool {
+        started: Arc<std::sync::atomic::AtomicBool>,
+        observed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Tool for TokenWatchingTool {
+        fn name(&self) -> &str {
+            "token_watch_tool"
+        }
+        fn description(&self) -> &str {
+            "Waits on the turn-level cancellation token"
+        }
+        fn parameters_schema(&self) -> Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn requires_confirmation(&self) -> bool {
+            false
+        }
+        async fn execute(&self, _args: Value, ctx: &ToolContext) -> Result<ToolResult> {
+            use std::sync::atomic::Ordering;
+            self.started.store(true, Ordering::SeqCst);
+            tokio::select! {
+                _ = ctx.turn_token.cancelled() => {
+                    self.observed.store(true, Ordering::SeqCst);
+                    Ok(ToolResult::success("saw turn cancellation"))
+                }
+                _ = tokio::time::sleep(Duration::from_secs(8)) => {
+                    Ok(ToolResult::error("turn token never fired"))
+                }
+            }
+        }
+    }
+
+    /// 端到端钉子：取消发生在**工具批次内部**时，工具自己必须被唤醒。
+    ///
+    /// 这条专门用来抓"接线接错"的情形——最自然的错误是把 `turn_token` 填成
+    /// 一个新的 `CancellationToken::new()`：编译通过、其它取消测试也照样绿
+    /// （它们只断言 step 边界的循环头检查点），但同步工具会一路睡到底。
+    #[tokio::test]
+    async fn sync_tool_observes_turn_cancellation_mid_batch() {
+        use std::sync::atomic::Ordering;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let hits_for_mock = Arc::clone(&hits);
+
+        let sse = concat!(
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"token_watch_tool\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_: &wiremock::Request| {
+                hits_for_mock.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse)
+            })
+            .mount(&server)
+            .await;
+
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut tools = ToolRegistry::new();
+        tools.register(TokenWatchingTool {
+            started: Arc::clone(&started),
+            observed: Arc::clone(&observed),
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let agent = Agent::new(
+            mock_llm_client(server.uri()),
+            Arc::new(tools),
+            Arc::new(SkillRegistry::new(vec![], &[])),
+            Arc::new(ChannelFrontend { tx }),
+            None,
+            Some(65536),
+            PathBuf::from("."),
+            true,
+            HashMap::new(),
+            MemorySettings {
+                mode: MemoryMode::Off,
+                dir: PathBuf::from("."),
+            },
+            None,
+        );
+        let tc = agent.turn_cancel();
+        let (msg_tx, msg_rx) = mpsc::channel::<FrontendMessage>(8);
+        let handle = tokio::spawn(async move { agent.run(msg_rx).await });
+
+        msg_tx
+            .send(FrontendMessage::UserInput {
+                text: "跑一个会等的工具".into(),
+                attachments: vec![],
+            })
+            .await
+            .unwrap();
+
+        for _ in 0..200 {
+            if started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(started.load(Ordering::SeqCst), "工具应已开始执行");
+
+        tc.cancel();
+
+        // 工具应在远短于 8 秒的时间内被令牌唤醒，而不是睡到自然醒。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && !observed.load(Ordering::SeqCst) {
+            // 同时把事件读干净，避免前端通道堆满
+            let _ = rx.try_recv();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "同步工具必须能观察到回合取消；否则长耗时同步工具（子智能体本身）无法被 /stop 掐断"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "取消后不得再发起下一次 LLM 调用"
+        );
 
         drop(msg_tx);
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;

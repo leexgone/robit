@@ -1,6 +1,7 @@
 //! Official JSON wire projection of [`AgentEvent`].
 
 use robit_agent::event::AgentEvent;
+use robit_agent::SubAgentPhase;
 use serde::Serialize;
 
 /// A browser-facing projection of an `AgentEvent`, plus the bridge-generated
@@ -53,6 +54,24 @@ pub enum WebEvent {
     /// types can safely ignore it; the turn streams via the usual frames.
     ScheduledTaskFired { task_id: String, title: String },
 
+    /// A subagent milestone (subagent RFC §6.5) — the *only* child-side
+    /// signal that reaches a parent's event stream. Additive frame: clients
+    /// that only recognize known types can safely ignore it.
+    ///
+    /// `parent_tool_call_id` is the ownership key: hang the update under that
+    /// `tool_call` card, since the child's own `text_delta` / `turn_complete`
+    /// never appear on this stream (they would corrupt the parent's body and
+    /// idle state). `phase` is the stable snake_case label of
+    /// `SubAgentPhase` (`started` / `activity` / `completed` / `failed` /
+    /// `cancelled` / `timeout`); `summary` is one display-ready line.
+    SubagentUpdate {
+        parent_tool_call_id: String,
+        subagent_id: String,
+        label: String,
+        phase: String,
+        summary: String,
+    },
+
     /// `/context` 只读自省报告。Additive frame：不认识该 `type` 的客户端直接
     /// 忽略即可。`report` 是 `ContextReport` 的原样 JSON（agent 侧
     /// `#[non_exhaustive]`，加字段不改本 schema 声明），`mode` 为
@@ -64,10 +83,21 @@ pub enum WebEvent {
 
     /// A tool call needs user confirmation. The agent task is suspended until
     /// the host calls `WebBridge::resolve_confirm` with this `tool_call_id`.
+    ///
+    /// `origin` labels **who** is asking (subagent RFC §7): `None` for the
+    /// agent's own call, `Some("subagent a1b2")` when a subagent bubbles its
+    /// confirmation up to the same human. It is skipped when absent, so the
+    /// frame stays byte-identical for clients written before that field — an
+    /// additive change, like `thinking_delta` above.
+    ///
+    /// Clients must key their pending UI on `tool_call_id`: several requests
+    /// can be outstanding in one session at the same time (RFC §2 C7).
     ConfirmRequest {
         tool_call_id: String,
         name: String,
         arguments: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
     },
 
     /// Current turn is complete.
@@ -114,6 +144,19 @@ impl WebEvent {
                 task_id: task_id.clone(),
                 title: title.clone(),
             },
+            AgentEvent::SubagentUpdate {
+                parent_tool_call_id,
+                subagent_id,
+                label,
+                phase,
+                summary,
+            } => WebEvent::SubagentUpdate {
+                parent_tool_call_id: parent_tool_call_id.clone(),
+                subagent_id: subagent_id.clone(),
+                label: label.clone(),
+                phase: subagent_phase_label(*phase).to_string(),
+                summary: summary.clone(),
+            },
             AgentEvent::ContextInfo { report, mode } => WebEvent::ContextInfo {
                 mode: mode.as_str().to_string(),
                 report: serde_json::to_value(&**report).unwrap_or(serde_json::Value::Null),
@@ -130,6 +173,26 @@ impl WebEvent {
         serde_json::to_string(self).unwrap_or_else(|e| {
             format!(r#"{{"type":"error","message":"WebEvent serialization failed: {e}"}}"#)
         })
+    }
+}
+
+/// `SubAgentPhase` → wire label.
+///
+/// Mapped here instead of calling an agent-side `as_str` (which
+/// `SubAgentStatus` has but this enum does not) because adding one would
+/// mean editing `robit-agent` — out of this crate's scope. Keeping the table
+/// next to the schema it feeds is also the point: the wire labels are *this*
+/// crate's contract, so a Rust-side variant rename must not be able to change
+/// them implicitly (which is what `format!("{phase:?}").to_lowercase()`
+/// would do).
+fn subagent_phase_label(phase: SubAgentPhase) -> &'static str {
+    match phase {
+        SubAgentPhase::Started => "started",
+        SubAgentPhase::Activity => "activity",
+        SubAgentPhase::Completed => "completed",
+        SubAgentPhase::Failed => "failed",
+        SubAgentPhase::Cancelled => "cancelled",
+        SubAgentPhase::Timeout => "timeout",
     }
 }
 
@@ -156,6 +219,56 @@ mod tests {
             serde_json::to_value(&e).unwrap(),
             json!({"type": "thinking_delta", "text": "思考甲"})
         );
+    }
+
+    #[test]
+    fn confirm_request_wire_shape() {
+        // Golden value for the wire schema (docs/protocol.md). The frame is
+        // bridge-generated, not an `AgentEvent` projection, so it is built
+        // here rather than in `every_agent_event_variant_projects`.
+        //
+        // `origin` absent = the agent's own confirmation: the JSON must not
+        // grow an `origin` key, otherwise every existing client's snapshot of
+        // this frame changes for a field it never sends.
+        let own = WebEvent::ConfirmRequest {
+            tool_call_id: "tc1".into(),
+            name: "write".into(),
+            arguments: "{}".into(),
+            origin: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&own).unwrap(),
+            json!({"type": "confirm_request", "tool_call_id": "tc1", "name": "write", "arguments": "{}"})
+        );
+
+        let bubbling = WebEvent::ConfirmRequest {
+            tool_call_id: "tc2".into(),
+            name: "bash".into(),
+            arguments: "{\"command\":\"ls\"}".into(),
+            origin: Some("subagent a1b2".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&bubbling).unwrap(),
+            json!({"type": "confirm_request", "tool_call_id": "tc2", "name": "bash", "arguments": "{\"command\":\"ls\"}", "origin": "subagent a1b2"})
+        );
+    }
+
+    #[test]
+    fn subagent_phase_labels_are_stable() {
+        // The wire labels are this crate's contract (docs/protocol.md), so all
+        // six phases are pinned — a new agent-side variant has to be decided
+        // here explicitly, not picked up from `Debug`.
+        let cases = [
+            (SubAgentPhase::Started, "started"),
+            (SubAgentPhase::Activity, "activity"),
+            (SubAgentPhase::Completed, "completed"),
+            (SubAgentPhase::Failed, "failed"),
+            (SubAgentPhase::Cancelled, "cancelled"),
+            (SubAgentPhase::Timeout, "timeout"),
+        ];
+        for (phase, label) in cases {
+            assert_eq!(subagent_phase_label(phase), label);
+        }
     }
 
     #[test]
@@ -201,6 +314,16 @@ mod tests {
                     title: "每日日报".into(),
                 },
                 json!({"type": "scheduled_task_fired", "task_id": "st1", "title": "每日日报"}),
+            ),
+            (
+                AgentEvent::SubagentUpdate {
+                    parent_tool_call_id: "tc-parent".into(),
+                    subagent_id: "a1b2".into(),
+                    label: "调研登录链路".into(),
+                    phase: SubAgentPhase::Activity,
+                    summary: "已读 12 个文件".into(),
+                },
+                json!({"type": "subagent_update", "parent_tool_call_id": "tc-parent", "subagent_id": "a1b2", "label": "调研登录链路", "phase": "activity", "summary": "已读 12 个文件"}),
             ),
             (
                 AgentEvent::TurnComplete,

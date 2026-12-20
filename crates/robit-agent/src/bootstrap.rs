@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use robit_ai::config::{
-    resolve_image_provider, resolve_memory_mode, resolve_profile, resolve_vision_model,
-    MemoryMode, RobitConfig,
+    resolve_image_provider, resolve_memory_mode, resolve_profile, resolve_subagent_enabled,
+    resolve_vision_model, MemoryMode, RobitConfig,
 };
 use robit_ai::LlmClient;
 
@@ -30,6 +30,9 @@ use crate::tool::schedule::{
 };
 use crate::tool::search_history::SearchHistoryTool;
 use crate::tool::write::WriteTool;
+use crate::tool::subagent::{
+    SubAgentKillTool, SubAgentStatusTool, SubAgentTool, SubAgentWaitTool,
+};
 use crate::tool::{Tool, ToolRegistry};
 use crate::SkillLoadError;
 
@@ -373,6 +376,24 @@ pub fn create_tools_from_config_with(
         tools.register(ScheduleViewTool::new());
     }
 
+    // Subagent tools (子智能体 RFC). System tools like the above: registered
+    // independent of the `enabled_tools` whitelist. **The switch defaults to ON**
+    // (decision D4) via `resolve_subagent_enabled`, unlike `[app.schedule]` which
+    // defaults off — the two are deliberately inverted, so always go through the
+    // resolver rather than hand-copying `unwrap_or(false)`.
+    //
+    // The tools themselves are stateless singletons in this shared registry; the
+    // per-session state (subagent list, concurrency permit pool, parent frontend)
+    // travels in `ToolContext.subagent`, attached by hosts via
+    // `Agent::with_subagent`. Without that attachment the tools answer with an
+    // explicit "not enabled in this session" error.
+    if resolve_subagent_enabled(config) {
+        tools.register(SubAgentTool);
+        tools.register(SubAgentStatusTool);
+        tools.register(SubAgentWaitTool);
+        tools.register(SubAgentKillTool);
+    }
+
     // Try to build the image generation client. Returns None when no image
     // providers are configured (the tool is simply not registered in that case).
     let mut image_client = build_image_client(config);
@@ -597,10 +618,29 @@ pub fn log_skill_errors(errors: &[SkillLoadError]) {
 mod tests {
     use super::*;
     use crate::tool::ToolResult;
-    use robit_ai::config::{AppConfig, MemoryMode, ModelConfig, ProviderConfig, RobitConfig};
+    use robit_ai::config::{
+        AppConfig, MemoryMode, ModelConfig, ProviderConfig, RobitConfig, SubAgentConfig,
+    };
     use std::collections::HashMap;
 
     const MEMORY_TOOL_NAMES: [&str; 4] = ["memorize", "recall", "forget", "list_memories"];
+
+    const SUBAGENT_TOOL_NAMES: [&str; 4] = [
+        "subagent",
+        "subagent_status",
+        "subagent_wait",
+        "subagent_kill",
+    ];
+
+    /// 造一个带 `[app.subagent] enabled = <flag>` 的配置。注意**缺省方向**：整段缺省
+    /// 等于开启（决策 D4），与 `[app.schedule]` 的缺省关闭**相反**——所以想表达"关掉"
+    /// 必须显式 `Some(false)`，不能指望 `..Default::default()`。
+    fn config_with_subagent(flag: Option<bool>) -> RobitConfig {
+        let mut config = config_with_memory_mode(None);
+        config.app.as_mut().unwrap().subagent =
+            Some(SubAgentConfig { enabled: flag, max_parallel: None });
+        config
+    }
 
     fn config_with_memory_mode(mode: Option<MemoryMode>) -> RobitConfig {
         RobitConfig {
@@ -677,12 +717,62 @@ mod tests {
     fn whitelist_gates_general_tools_but_not_system_tools() {
         // Whitelist ["read", "load_skill"]: system tools stay registered,
         // general-purpose tools (bash etc.) are all excluded.
+        //
+        // 子智能体四件也归系统工具（且缺省开启，决策 D4），所以同样**不受白名单影响**
+        // ——这正是 RFC §5 的注册纪律。唯一能关掉它们的开关见下一条用例。
         let config = config_with_memory_mode(None);
         let registry =
             registry_for_with(&config, Some(&whitelist(&["read", "load_skill"])));
         let mut names = registry.tool_names();
         names.sort_unstable();
-        assert_eq!(names, vec!["load_skill", "query_task", "read", "search_history"]);
+        assert_eq!(
+            names,
+            vec![
+                "load_skill",
+                "query_task",
+                "read",
+                "search_history",
+                "subagent",
+                "subagent_kill",
+                "subagent_status",
+                "subagent_wait",
+            ]
+        );
+    }
+
+    /// D4 的回退闸门：`enabled = false` 必须让四件**全消失**（而不是留着调用即失败），
+    /// 且不牵连其它任何注册。这是"默认开启"这个破例唯一的安全网，所以正反两向都钉住。
+    #[test]
+    fn subagent_tools_absent_when_disabled_despite_default_being_on() {
+        let off = registry_for(&config_with_subagent(Some(false)));
+        let names = off.tool_names();
+        for tool in SUBAGENT_TOOL_NAMES {
+            assert!(
+                !names.contains(&tool),
+                "enabled = false 时 {} 不该注册",
+                tool
+            );
+        }
+        assert!(
+            off.contains("read") && off.contains("query_task"),
+            "关掉子智能体不该牵连其它系统工具"
+        );
+
+        // 整段缺省 = 开启。
+        let defaulted = registry_for(&config_with_memory_mode(None));
+        for tool in SUBAGENT_TOOL_NAMES {
+            assert!(
+                defaulted.tool_names().contains(&tool),
+                "缺省应开启子智能体（D4），{} 未注册",
+                tool
+            );
+        }
+
+        // 显式 true 与缺省同果。
+        let on = registry_for(&config_with_subagent(Some(true)));
+        for tool in SUBAGENT_TOOL_NAMES {
+            assert!(on.tool_names().contains(&tool), "enabled = true 时 {} 应注册", tool);
+        }
     }
 
     #[test]

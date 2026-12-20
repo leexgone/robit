@@ -8,6 +8,41 @@ import { useStore } from "@/lib/store";
 import { listSessions, getConfig, getMessages, getContext } from "@/lib/commands";
 import type { UiEvent, MessageData, ToolCallInfo } from "@/lib/types";
 
+/**
+ * 某次工具调用的卡片是否已收口为 `rejected`（后端放弃了这次确认）。
+ *
+ * 两个数据源都要查：`pendingConfirms` 是 `MessageItem` 渲染时的首选
+ * （`components/MessageList.tsx:97-103`），而 WebView 重载后它是空的、卡片只来自
+ * 数据库回填的 `messages`。
+ */
+function isRejectedCard(sid: string, toolCallId: string): boolean {
+  const st = useStore.getState();
+  if (st.pendingConfirms[toolCallId]?.status === "rejected") return true;
+  return (st.messages[sid] || []).some(
+    (m) => m.tool_call_id === toolCallId && m.tool_info?.status === "rejected"
+  );
+}
+
+/**
+ * 把卡片置为终态 `rejected`。双写口径与既有 `ToolCallResult` 分支一致
+ * （`pendingConfirms` + `messages` 各写一次），这样按钮条立刻消失，且切走再切回来
+ * 也不会从数据库把可点的按钮复活。
+ */
+function rejectToolCard(sid: string, toolCallId: string, message: string) {
+  const status: ToolCallInfo["status"] = "rejected";
+  const { updateToolCard, setMessages } = useStore.getState();
+  updateToolCard(sid, toolCallId, { status, output: message });
+  const msgs = useStore.getState().messages[sid] || [];
+  setMessages(
+    sid,
+    msgs.map((msg) =>
+      msg.tool_call_id === toolCallId && msg.tool_info
+        ? { ...msg, tool_info: { ...msg.tool_info, status, output: message } }
+        : msg
+    )
+  );
+}
+
 function App() {
   const setSessions = useStore((s) => s.setSessions);
   const setConfig = useStore((s) => s.setConfig);
@@ -105,6 +140,12 @@ function App() {
           break;
 
         case "ToolCallResult":
+          // 已经因确认超时/失效收口过的卡片**不再改写**：此时这条结果必然是
+          // Agent 对"未获批准"的合成回复（`robit-agent/src/agent.rs:1488`
+          // `User rejected this tool call`），不是工具真的跑失败；盖成 error 会把
+          // "为什么没执行"的原因（见下面的 ConfirmationExpired）抹掉。
+          if (isRejectedCard(sid, payload.tool_call_id)) break;
+
           updateToolCard(sid, payload.tool_call_id, {
             status: payload.is_error ? "error" : "success",
             output: payload.content,
@@ -126,6 +167,14 @@ function App() {
             return msg;
           });
           setMessages(sid, updatedMsgs);
+          break;
+
+        case "ConfirmationExpired":
+          // Rust 侧已经放弃等这次确认（超时 / responder 失效），等待方按拒绝返回。
+          // 卡片必须同步收口：`confirm_tool` 里的 key 已被摘走（`src/commands.rs`
+          // 的 confirm_tool：`map.remove(&key)`），此时再点 Allow/Deny 只是静默 no-op，
+          // 留着按钮条等于骗用户还能点。
+          rejectToolCard(sid, payload.tool_call_id, payload.message);
           break;
 
         case "TurnComplete":

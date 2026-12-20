@@ -136,11 +136,15 @@ fn main() -> Result<()> {
         confirm_tx,
     });
 
-    let agent = Agent::new(
-        client,
+    // 子智能体接线要用的三份克隆：`Agent::new` 会把 originals move 进去。
+    let sub_working_dir = working_dir.clone();
+    let sub_memory_dir = memory.dir.clone();
+
+    let mut agent = Agent::new(
+        Arc::clone(&client),
         Arc::clone(&tools),
         Arc::clone(&skill_registry),
-        frontend,
+        Arc::clone(&frontend) as Arc<dyn robit_agent::Frontend>,
         context_config,
         context_window,
         working_dir,
@@ -155,6 +159,33 @@ fn main() -> Result<()> {
     // 单回合 step 上限来自 [app] max_steps（未配置时默认 20）。此前这个配置项
     // 被解析但从未接线，改它无效——见 CHANGELOG。
     .with_max_steps(config.app.as_ref().and_then(|a| a.max_steps));
+
+    // 子智能体接线（子智能体 RFC §9 M1；TUI 是首个接线前端，K 拍板）。
+    //
+    // 顺序有讲究：必须在 `with_max_steps` **之后**。`Agent::with_subagent` 用父此刻的
+    // `max_loop_iterations` 当作子的回合步数上限（D5：子不另设旋钮），写反了子就会
+    // 沿用构造期默认 20 而不是 `[app] max_steps` 的值。
+    //
+    // `resolve_subagent_enabled` 缺省为**真**（D4，故与 `[app.schedule]` 的缺省假相反，
+    // 一律走这个 resolver、不要手抄 `unwrap_or(false)`）。四个工具的注册在 bootstrap
+    // 里完成，这里只补运行期句柄；关掉时两边都不动。
+    if robit_ai::config::resolve_subagent_enabled(&config) {
+        let sub_ctx = robit_agent::SubAgentContext::new(
+            Arc::clone(&client),
+            Arc::clone(&tools),
+            Arc::clone(&skill_registry),
+            Arc::clone(&frontend) as Arc<dyn robit_agent::Frontend>,
+            sub_working_dir,
+            sub_memory_dir,
+            context_config.cloned(),
+            context_window,
+            auto_approve,
+            // 并发上限来自 `[app.subagent] max_parallel`；缺省与钳位在
+            // `SubAgentGroup::with_capacity` 里做，宿主只转原值。
+            robit_ai::config::resolve_subagent_max_parallel(&config),
+        );
+        agent = agent.with_subagent(sub_ctx);
+    }
 
     // 上下文自省快照句柄必须在 agent 被 move 进 spawn 之前取走。
     // Agent 每步写入，App 侧只读（见 robit-rfc-context-command.md §5.4）。

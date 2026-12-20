@@ -46,6 +46,10 @@ export function ToolCard({ info }: ToolCardProps) {
         return <X className="h-4 w-4 text-red-500" />;
       case "awaiting_confirmation":
         return <Wrench className="h-4 w-4 text-yellow-500" />;
+      // 确认被后端放弃（超时 / responder 失效）：终态，且不显示按钮条
+      // ——见下面 `status === "awaiting_confirmation"` 的条件。
+      case "rejected":
+        return <X className="h-4 w-4 text-orange-500" />;
     }
   };
 
@@ -59,6 +63,8 @@ export function ToolCard({ info }: ToolCardProps) {
         return "Error";
       case "awaiting_confirmation":
         return "Waiting for confirmation";
+      case "rejected":
+        return "Confirmation expired";
     }
   };
 

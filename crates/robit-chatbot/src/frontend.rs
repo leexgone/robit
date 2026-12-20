@@ -870,6 +870,29 @@ impl Frontend for ChatbotFrontend {
                     title
                 );
             }
+            AgentEvent::SubagentUpdate {
+                ref parent_tool_call_id,
+                ref subagent_id,
+                ref label,
+                phase,
+                ref summary,
+            } => {
+                // M1: traced only. IM has no cheap place to put a nested progress
+                // stream — every extra message costs outbound quota and edits are
+                // rate-limited, so child progress stays invisible until M3 decides
+                // how it folds into the existing progress line. Same "safe to
+                // ignore" discipline the event doc promises
+                // (`robit-agent/src/event.rs`, SubagentUpdate).
+                tracing::trace!(
+                    "[chatbot] SubagentUpdate: chat_id='{}', parent_tool_call_id='{}', subagent_id='{}', label='{}', phase={:?}, summary='{}'",
+                    self.chat_id,
+                    parent_tool_call_id,
+                    subagent_id,
+                    label,
+                    phase,
+                    summary
+                );
+            }
         }
         Ok(())
     }
@@ -2280,6 +2303,7 @@ mod tests {
             id: "tc1".into(),
             name: "bash".into(),
             arguments: "{}".into(),
+            origin: None,
         };
         assert!(fe.request_tool_confirmation(&info).await.unwrap());
         // Immediate decision: no cancel/re-light flicker.
@@ -2299,6 +2323,7 @@ mod tests {
             id: "tc1".into(),
             name: "bash".into(),
             arguments: "{}".into(),
+            origin: None,
         };
         let fe2 = Arc::clone(&fe);
         let handle = tokio::spawn(async move { fe2.request_tool_confirmation(&info).await });

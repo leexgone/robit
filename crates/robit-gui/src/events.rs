@@ -58,6 +58,47 @@ pub enum UiEvent {
         content: String,
         is_error: bool,
     },
+    /// 一次工具确认**不是**由用户点按钮结束的：等待超时，或 responder 被摘走
+    /// （判据与时长见 `frontend.rs` 的 `CONFIRM_TIMEOUT`）。
+    ///
+    /// 为什么需要独立一帧而不是复用 `ToolCallResult`：Allow/Deny 按钮条的显示条件
+    /// 是 `status === "awaiting_confirmation"`（`ui/src/components/ToolCard.tsx:172`），
+    /// 而无人应答时 Rust 侧已经放弃等待了，前端却还挂着一组点了只会静默失败的按钮
+    /// ——`confirm_tool` 找不到 key 就直接返回（`commands.rs:270-275`）。React 收到
+    /// 本帧即把卡片收口为 `rejected` 并显示原因，并且不再让随后那条合成的
+    /// `ToolCallResult` 把它盖回 `error`（见 `ui/src/App.tsx` 的 `isRejectedCard`）。
+    ///
+    /// 事件桥侧走 `state.rs` 的 `_` 兜底臂转发，**不写数据库**：`update_tool_message`
+    /// 会把同一 `tool_call_id` 的 assistant 行与 tool 行一起覆盖（两行共用该键，见
+    /// `state.rs` 的 ToolCallRequested 落库段），为一条瞬时状态去动它风险更大；紧随
+    /// 其后的 `ToolCallResult` 会把终态写进去，所以档案不会停在可点按钮的形状。
+    ConfirmationExpired {
+        session_id: String,
+        tool_call_id: String,
+        message: String,
+    },
+    /// 子智能体里程碑（子智能体 RFC §6.5 的转译事件）。
+    ///
+    /// `session_id` 是**必带**的：`AgentEvent` 本身不带会话归属（RFC C1），
+    /// `GuiFrontend` 每个分支都在补它（`frontend.rs` 的各 `session_id: self.session_id`），
+    /// 它是事件层唯一能区分会话的字段——少了它，多会话并行时前端无法把这帧路由回
+    /// 正确的会话。`parent_tool_call_id` 是父子归属键：React（M2）据此把子的活动挂到
+    /// 对应那次 `subagent` 调用的卡片下。
+    ///
+    /// `phase` 是上游 `SubAgentPhase` 的小写名（`started` / `activity` / `completed` /
+    /// `failed` / `cancelled` / `timeout`）。GUI 侧刻意不再镜像一个枚举：那会造出
+    /// 第二份真相，与子智能体 RFC §5.1「唯一状态源」的纪律相反。
+    ///
+    /// **M1 只发不渲染**：`ui/src/App.tsx` 的 switch 里没有对应分支，本帧到前端即被
+    /// 丢弃（无副作用）。渲染 + 卡片内折叠过程区属于 M2（RFC §9 M2 的 GUI 项）。
+    SubagentUpdate {
+        session_id: String,
+        parent_tool_call_id: String,
+        subagent_id: String,
+        label: String,
+        phase: String,
+        summary: String,
+    },
     /// Current turn is complete.
     TurnComplete { session_id: String },
     /// An error occurred.
