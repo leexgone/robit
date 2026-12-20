@@ -435,7 +435,7 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 
   **仍未覆盖，别当成已完成**（按风险排序）：
   - §10-11 **确认冒泡**：`auto_approve=false` 时子的 `write` 是否真发出**一条**带 `origin`、且 `name` 未被改写的确认请求——只有 GUI 侧的 registry 同源测试间接碰到，子路径本身没测。
-  - §10-14 **源码形状钉子**（`turn_cancel()` 必须早于 `run` 吃 self）：现在只在注释里写了后果，没有测试。这条一旦被人重排顺序，编译照样通过、子的取消静默失效。
+  - §10-14 **已用更好的办法解决，不是"没测"**。原计划的"源码形状 grep 钉子"针对的是错的问题：`turn_cancel()` 写在 `child.run(..)` 之后是 use-of-moved-value，编译器直接拦。真正会静默失效的是 `with_subagent` 一次性烘焙 `max_steps` 造成的 builder 顺序要求——已改为**在使用点现取**（`Agent::subagent_context_for_call`），不变式被消灭，并由 `subagent_child_step_cap_is_independent_of_builder_order` 双向断言（见 §13-17）。
   - §10-2 记忆隔离：靠 `build_child` 硬编码 `MemoryMode::Off` + 排除集断言保证，**没有**直接断言"子的 system prompt 里没有 `memory.md` 内容"。
   - §10-8 / -10 / -13：`wait` 被 `/stop` 掐断、超时路径、事件限流——超时不可测（900s 常量不可注入），是"配额做成编译期常量"（D5）直接换来的代价，记在这里以免被遗忘。
   （**已部分推翻**：`timeout_secs` 配置化之后 §10-10 超时路径已可测并已覆盖，见 §13-16。剩下 -8 与 -13 仍未覆盖。）
@@ -490,7 +490,7 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 11. **确认冒泡（§7）**：子调 `write` 且父 `auto_approve = false` → 断言父前端收到**一条** `request_tool_confirmation`、`ToolCallInfo.origin` 非空、`name` 仍是 `"write"`（**不能被改名**：GUI 的 registry 查询与卡片按钮依赖它，C8/§6.5）；**且确认之前已有一条子的 `ToolCallRequested` 到达父前端**（GUI 靠它渲染可点的卡）；父 `auto_approve = true` → 确认一条都不发、子的 `ToolCallRequested` 也不外发。
 12. **报告自截**：超 `MAX_REPORT_BYTES` 的报告在进父截断**之前**已自截，且尾部结构没被削掉。
 13. **事件限流**：子跑 50 步 → `SubagentUpdate` 条数 ≤ `MAX_ACTIVITY_EVENTS`；`activity_tx` 满时 `try_send` 丢弃且不阻塞子。
-14. **源码形状钉子**（对齐仓库既有的 `*_reaches_config_*` / `global_storage_flag_reaches_config_before_manager` 断法）：断言 `turn_cancel()` 的取用位于 `child.run(..)` 被 move **之前**——C2 要求如此，写反了编译能过但子的取消永久失效。
+14. ~~源码形状钉子：断言 `turn_cancel()` 早于 `child.run(..)` 被 move。~~ **草案写错了，实现时纠正**——那个顺序违反是 use-of-moved-value，编译器本来就拦得住，不需要测试。真正会静默失效的是 `with_subagent` 与 `with_max_steps` 的先后（写反了不报错、不警告，子的步数悄悄退回 20，且 `subagent` 字段私有、外部无从断言）。落地做法不是加 grep，而是把取值推迟到使用点，让顺序彻底无含义，再用行为测试双向钉住（§13-17）。
 15. **默认开启（D4）**：`[app]` 完全缺省的 config ⇒ 四个工具**在** registry 里；`enabled = false` ⇒ 四个都**不在**且提示词无 subagent 段。
 
 ## 11. 待拍板
@@ -546,6 +546,13 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
     - **`0` 的语义与 `max_parallel` 相反**（这里 0 = 不限时，那里 0 = 未配置）。这是刻意选择而非疏漏：仓库里所有限制类键（`max_output_bytes` / `max_media_bytes` / `typing_hold_secs`）都是 0 = 不限，若这里把 0 当未配置，用户写 `timeout_secs = 0` 会以为自己关掉了上限、实际拿到 900 秒——**最坏的静默误解**。`resolve_timeout_maps_unset_zero_and_explicit` 专门钉住这个相反方向，防止日后有人"统一"掉。
     - **它把一条原本无法测试的路径变成了可测的**。§10-10（子卡住 → 超时收手 → 状态 `timeout` → 报告点名超时）在超时是 900 秒常量时进不了单测，只能记进"仍未覆盖"。现在 `timeout_terminates_the_child_and_reports_it` 用 1 秒超时配 30 秒 `set_delay` 的 mock 覆盖，并做了变异验证（定时分支改成永不就绪 → 以"应在 1 秒超时附近收手，实际用了 30.03s"变红）。§10-8 / -13 两条仍未覆盖。
     - 实现落点：`SubAgentContext.timeout: Option<Duration>`（`None` = 不限）；`run_child` 的定时分支走 `sleep_until_deadline(Option<Instant>)`，`None` 时 `pending()` 永不就绪，其它 select 分支照常工作。`subagent_wait` 的上限也随之挂钩子的超时（等一个不限时的子到天荒地老没有意义），配 `timeout_secs = 0` 时回落到 `WAIT_DEFAULT_SECS`。
+17. **§10-14 的原方案是错的，已换掉**——这条值得留着，因为它示范了"给静默不变式加测试"和"消灭不变式"的差别。
+    - **草案说的风险不存在**：`child.turn_cancel()` 写在 `child` 被 move 之后 → E0382，编译器拦。为它写源码 grep 钉子是给不存在的问题开药。
+    - **真正的静默不变式**在 `Agent::with_subagent` 里：`ctx.max_steps = self.max_loop_iterations` 于是一次次调用时读父的值，于是宿主必须"先 `with_max_steps` 后 `with_subagent`"。三处宿主当时都靠注释警告——注释挡不住重构，写反了无警告无报错，子的步数悄悄退回 20，而 `subagent` 字段私有、外部没有断言入口。
+    - **做法**：把继承从 builder 移到使用点。`Agent::subagent_context_for_call()` 在每次构造 `ToolContext`（全仓唯一构造点）时现取父当前的 `max_loop_iterations`，`with_subagent` 不再赋值。于是**不变式被消灭，而不是被守住**，宿主怎么写都对；成本是每次构造 ToolContext 多一个字段赋值（本来就要 clone，可忽略）。
+    - **测试不需要新增公开 API**：`agent.rs` 的 `mod tests` 就在同一文件，可直接读私有的 `agent.subagent`。`subagent_child_step_cap_is_independent_of_builder_order` 断言正序 / 反序 / 未覆盖 `max_steps` 三种排法都得到同一个值。**变异验证**：把使用点的继承去掉，该用例在第一条断言就红（"子的步数应继承父的 [app] max_steps"）。
+    - 顺带订正三处宿主注释与两处 `SubAgentContext` 文档——它们原本写着"顺序是硬要求"，改动后就变成假的。**过时的注释比没有注释更坏**，所以这一步不是可选的收尾。
+    - 仍然没测的一处（也决定不测）：若有人给 `group.register()` 传一个新建的 `TurnCancel::new()` 而不是子的那份，编译能过。追了后果：`kill` 令牌仍在 `run_child` 的 select 里被观察，所以 `subagent_kill` 依然能停住子；退化的是"优雅停止"变成"硬 drop"（跳过子 `run()` 的 drain 与回合检查点，少几行归档文本）。功能没坏，只是变粗糙，为它写测试收益不划算。
 
 ## 14. 落地时发现的相邻缺陷（已核实，未在本次修）
 

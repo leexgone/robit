@@ -1326,9 +1326,11 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
 
         // 子智能体接线（子智能体 RFC §7 / §9 M0–M1；TUI 先接，这里是 Bot 侧）。
         //
-        // 顺序是硬要求：**必须晚于 `with_max_steps`**。`Agent::with_subagent` 把父此刻的
-        // `max_loop_iterations` 烘焙成子的回合步数上限（D5：子不另设旋钮），写反了子就
-        // 沿用构造期默认 20 而不是 `[app] max_steps`（agent.rs:371-373）。
+        // 与 `with_max_steps` 的先后**无关**：子的回合步数在每次把句柄交给工具时现取父
+        // 当前的 `max_loop_iterations`（`Agent::subagent_context_for_call`）。早先那条
+        // "必须晚于 with_max_steps"是硬要求，但它是一条静默不变式——写反了不报错、不
+        // 警告，子的步数悄悄退回构造期默认 20，而 `subagent` 字段私有、外部无从断言。
+        // 现在改成使用点继承，不变式被消灭而不是被注释守住。
         //
         // 判定只走 `resolve_subagent_enabled`：它的缺省方向是**真**（D4），与
         // `[app.schedule]` 的缺省假相反，手抄 `unwrap_or(..)` 迟早和 robit-ai 漂移。

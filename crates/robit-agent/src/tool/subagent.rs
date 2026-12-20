@@ -620,8 +620,9 @@ pub struct SubAgentContext {
     pub context_window: Option<u64>,
     /// RFC §7：子的确认姿态**继承父的 `auto_approve`**，不新增配置。
     pub auto_approve: bool,
-    /// 子回合步数上限，由 `Agent::with_subagent` 从父的 `max_loop_iterations` 烘焙进来
-    /// （D5：不另设旋钮）。
+    /// 子回合步数上限。**由 `Agent::subagent_context_for_call` 在每次把句柄交给工具时
+    /// 现取**父的 `max_loop_iterations`（D5：不另设旋钮），因此宿主怎么排 builder 顺序
+    /// 都对。本字段在 `SubAgentContext::new` 里只是占位。
     pub max_steps: usize,
     pub group: Arc<SubAgentGroup>,
     /// 生效的墙钟超时（`None` = 不限），由 [`resolve_timeout`] 从配置解析而来。
@@ -632,8 +633,9 @@ impl SubAgentContext {
     /// 宿主接线入口：在 `Agent::new` / `Agent::with_history` 之后、`run()` 之前调
     /// `agent.with_subagent(ctx)` 附上即可（与 `with_schedule` 同形）。
     ///
-    /// `max_steps` 在这里只是占位——真正的继承发生在 `Agent::with_subagent`，它读的是父
-    /// Agent 当时的 `max_loop_iterations`（D5：子不另设步数旋钮）。
+    /// `max_steps` 在这里只是占位——真正的继承发生在**使用点**
+    /// （`Agent::subagent_context_for_call` 每次现取父当前的 `max_loop_iterations`），
+    /// 所以宿主侧 builder 顺序无含义。
     ///
     /// `max_parallel` 直接传 `robit_ai::config::resolve_subagent_max_parallel(&config)`
     /// 即可：缺省、`0` 视为未配置、上限钳位都在 [`SubAgentGroup::with_capacity`] 收口，
@@ -666,7 +668,8 @@ impl SubAgentContext {
             context_config,
             context_window,
             auto_approve,
-            // 占位值，随后由 Agent::with_subagent 用父的实际步数上限覆盖。
+            // 占位值：派发时由 Agent::subagent_context_for_call 现取覆盖。留着只是因为
+            // 结构体不能有未初始化字段——别在这里赋真值，那会制造第二个真相。
             max_steps: crate::agent::DEFAULT_MAX_LOOP_ITERATIONS,
             group: Arc::new(SubAgentGroup::with_capacity(max_parallel)),
             timeout: resolve_timeout(timeout_secs),

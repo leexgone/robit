@@ -337,9 +337,9 @@ impl AppState {
         // 只注册不附 ⇒ 模型看得见四个工具、每次调用都回 "not enabled in this session"
         // （即"看得见但必失败"那个最坏形态）。
         //
-        // **顺序是硬要求**：必须排在 `with_max_steps` 之后。`Agent::with_subagent` 读父
-        // 此刻的 `max_loop_iterations` 作为子的步数上限（D5：子不另设旋钮），写在它之前
-        // 子就会沿用构造期默认 20 而不是 `[app] max_steps` 的配置值。
+        // 与 `with_max_steps` 的先后**无关**：子的步数在每次交给工具时现取父当前的
+        // `max_loop_iterations`（`Agent::subagent_context_for_call`）。原先要求"必须排在
+        // 之后"，那是一条写反了就静默退回 20、又无从断言的不变式，已在使用点继承消灭。
         //
         // 开关一律走 `resolve_subagent_enabled`：它的缺省方向是**真**（D4），与
         // `[app.schedule]` 那类缺省假相反，手抄 `unwrap_or(...)` 早晚抄反。

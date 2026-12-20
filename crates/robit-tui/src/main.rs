@@ -162,13 +162,13 @@ fn main() -> Result<()> {
 
     // 子智能体接线（子智能体 RFC §9 M1；TUI 是首个接线前端，K 拍板）。
     //
-    // 顺序有讲究：必须在 `with_max_steps` **之后**。`Agent::with_subagent` 用父此刻的
-    // `max_loop_iterations` 当作子的回合步数上限（D5：子不另设旋钮），写反了子就会
-    // 沿用构造期默认 20 而不是 `[app] max_steps` 的值。
-    //
     // `resolve_subagent_enabled` 缺省为**真**（D4，故与 `[app.schedule]` 的缺省假相反，
     // 一律走这个 resolver、不要手抄 `unwrap_or(false)`）。四个工具的注册在 bootstrap
     // 里完成，这里只补运行期句柄；关掉时两边都不动。
+    //
+    // 与 `with_max_steps` 的先后**无关**：子的步数在每次交给工具时现取父的
+    // `max_loop_iterations`（`Agent::subagent_context_for_call`），所以这里怎么排都对。
+    // 早先要求"必须在 with_max_steps 之后"，那是一条会静默失效的不变式，已消灭。
     if robit_ai::config::resolve_subagent_enabled(&config) {
         let sub_ctx = robit_agent::SubAgentContext::new(
             Arc::clone(&client),

@@ -368,11 +368,12 @@ impl Agent {
     /// 附上子智能体句柄（builder 风格，与 [`Agent::with_schedule`] 同形），并幂等追加
     /// 委派纪律段到系统提示词。
     ///
-    /// 子的回合步数**在这里**继承父的 `max_loop_iterations`（D5：不另设旋钮），所以宿主
-    /// 若要用 `[app] max_steps` 覆盖默认值，应当**先** `with_max_steps`、**再**
-    /// `with_subagent`。顺序写反不会出错，只是子会沿用构造期的 20。
-    pub fn with_subagent(mut self, mut ctx: crate::tool::subagent::SubAgentContext) -> Self {
-        ctx.max_steps = self.max_loop_iterations;
+    /// **与 `with_max_steps` 的调用顺序无关**：子的回合步数不在这里抄，而是在每次把句柄
+    /// 交给工具时现取（见 [`Agent::subagent_context_for_call`]）。早先的版本在此一次性
+    /// 烘焙，于是"宿主必须先 `with_max_steps` 再 `with_subagent`"成了一条**静默不变式**：
+    /// 写反了编译通过、没有警告、子的步数悄悄退回 20，而 `subagent` 字段是私有的、外部
+    /// 连断言入口都没有。把取值推迟到使用点，这条不变式就不存在了（顺序怎么写都对）。
+    pub fn with_subagent(mut self, ctx: crate::tool::subagent::SubAgentContext) -> Self {
         self.subagent = Some(ctx);
         const MARKER: &str = "## Subagents (子智能体)";
         for session in self.sessions.values_mut() {
@@ -387,6 +388,20 @@ impl Agent {
             }
         }
         self
+    }
+
+    /// 把子智能体句柄交给一次工具调用之用：**在这里**继承父当前的回合步数上限
+    /// （D5：子不另设旋钮）。
+    ///
+    /// 放在使用点而不是 `with_subagent` 里，是为了让宿主侧的 builder 调用顺序不再有意义
+    /// （见 [`Agent::with_subagent`] 的说明）。成本是每次构造 `ToolContext` 多一个字段
+    /// 赋值——`SubAgentContext` 的 clone 本来就在这行发生，增量可忽略。
+    fn subagent_context_for_call(&self) -> Option<crate::tool::subagent::SubAgentContext> {
+        self.subagent.as_ref().map(|sc| {
+            let mut stamped = sc.clone();
+            stamped.max_steps = self.max_loop_iterations;
+            stamped
+        })
     }
 
     /// Create Agent with pre-loaded history (for resuming sessions)
@@ -1486,7 +1501,7 @@ impl Agent {
                     turn_token: self.turn_token.clone(),
                     task_registry: self.task_registry.clone(),
                     schedule: self.schedule.clone(),
-                    subagent: self.subagent.clone(),
+                    subagent: self.subagent_context_for_call(),
                 };
 
                 let result = self.tools.execute(&tc.function.name, args, &ctx).await;
@@ -2623,6 +2638,66 @@ mod tests {
             agent_with_frontend(client, Arc::new(ChannelFrontend { tx })),
             rx,
         )
+    }
+
+    /// 子的回合步数在**使用点**继承父，因此宿主侧 builder 顺序不再有含义。
+    ///
+    /// 这条替代了 RFC 原本计划的"源码形状 grep 钉子"：那个方案要防的是
+    /// `turn_cancel()` 写在 `child.run()` 之后——但那是 move 之后再用，编译器直接
+    /// 拒绝（E0382），根本不需要测试。真正会静默失效的是 `with_subagent` 早先一次性
+    /// 烘焙 `max_steps`：宿主把 `with_max_steps` 写在它后面，子的步数就悄悄退回 20，
+    /// 无警告、无编译错误、也没有任何公开入口能断言。现在改成派发时现取，两种顺序
+    /// 都必须给出同一个值——**不变式被消灭，而不是被测试守住**。
+    #[test]
+    fn subagent_child_step_cap_is_independent_of_builder_order() {
+        let client = text_llm_client();
+        let fe: Arc<dyn Frontend> = Arc::new(NoopFrontend);
+        let mk_ctx = || {
+            crate::tool::subagent::SubAgentContext::new(
+                Arc::clone(&client),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(SkillRegistry::new(vec![], &[])),
+                Arc::clone(&fe),
+                PathBuf::from("."),
+                PathBuf::from("."),
+                None,
+                Some(65536),
+                true,
+                None,
+                None,
+            )
+        };
+
+        // 正序：先配 max_steps，再附子句柄。
+        let ordered = agent_with_frontend(Arc::clone(&client), Arc::clone(&fe))
+            .with_max_steps(Some(3))
+            .with_subagent(mk_ctx());
+        assert_eq!(
+            ordered.subagent_context_for_call().map(|sc| sc.max_steps),
+            Some(3),
+            "子的步数应继承父的 [app] max_steps"
+        );
+
+        // **反序**：曾经会静默拿到 DEFAULT（20）。
+        let reversed = agent_with_frontend(Arc::clone(&client), Arc::clone(&fe))
+            .with_subagent(mk_ctx())
+            .with_max_steps(Some(3));
+        assert_eq!(
+            reversed.subagent_context_for_call().map(|sc| sc.max_steps),
+            Some(3),
+            "builder 顺序不该影响子的步数"
+        );
+
+        // 未覆盖 max_steps 时继承缺省值，而不是 ctx 里的占位值。
+        let untouched = agent_with_frontend(Arc::clone(&client), Arc::clone(&fe))
+            .with_subagent(mk_ctx());
+        assert_eq!(
+            untouched.subagent_context_for_call().map(|sc| sc.max_steps),
+            Some(DEFAULT_MAX_LOOP_ITERATIONS)
+        );
+
+        // 没附句柄 → 依然是 None（bootstrap 不注册工具的那一侧行为不变）。
+        assert!(agent_with(client).subagent_context_for_call().is_none());
     }
 
     /// `/context` 走的是 run() 里的拦截分支，**从不触达 LLM**——所以配一个
