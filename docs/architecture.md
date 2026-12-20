@@ -660,6 +660,18 @@ cwd/.robit/skills/        ← 项目技能（高优先级，同名覆盖全局�
 - **存在**：读取用户自定义 AGENTS.md，自动追加系统内置提示词
 - **不存在**：使用内置默认提示词（`crates/robit-agent/prompts/default.md`）+ 系统内置提示词
 
+**内置提示词清单**（`crates/robit-agent/prompts/`，一律 `include_str!` 编译期内嵌，随 crate 发布，**不经文件系统读取**，因此工作目录缺这些文件不影响运行）：
+
+| 文件 | 用途 | 可否被用户覆盖 |
+| --- | --- | --- |
+| `default.md` | 无 `AGENTS.md` 时的默认真人格 | 是（`AGENTS.md` / `system_prompt` / `system_prompt_file` 三级覆盖） |
+| `system.md` | 系统内置段（技能清单等），始终追加 | **否** |
+| `memory.md` | 文件记忆的机制说明模板（占位符 `{memory_dir}` / `{date}`） | **否** |
+| `subagent.md` | **子智能体自己的 system prompt**（身份 + 能力边界） | **否**（D5：子的人格面固化，且绕过 `AGENTS.md` 与宿主人格） |
+| `subagent-delegation.md` | 追加到**主智能体**系统提示词的 Subagents 纪律段 | **否** |
+
+> 后两个文件的内容**逐字节**进入提示词，所以里面不许写注释或说明文字。`subagent-delegation.md` 的首行（`## Subagents (子智能体)`）兼作 `Agent::with_subagent` 的去重锚点——锚点由常量首行推导，不另写副本；改标题不会失配，但把首行改成空行会。
+
 **命名迁移（兼容旧版）**：该文件原名 `agent.md`，现改名为 `AGENTS.md`。查找按**目录作用域**逐个尝试两个名字——
 项目本地目录先于全局目录，同一目录内 `AGENTS.md` 先于 `agent.md`。因此只有旧名的安装行为完全不变，
 且旧名不会因为新名出现在全局目录而被悄悄覆盖；读到旧名时记一条 `INFO` 日志提示改名。

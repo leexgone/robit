@@ -161,24 +161,15 @@ const MAX_TRACE_LINES: usize = 15;
 
 /// 子的 system prompt（D5：不可配置，唯一与父不同的人格面）。
 ///
+/// 正文在 `prompts/subagent.md`，与 `default.md` / `system.md` / `memory.md` 同目录同
+/// 惯例：`include_str!` 编译期内嵌，**不是**运行时读取，因此用户无法覆盖（D5 的"固化"），
+/// 也不依赖工作目录里是否存在该文件。文件内容逐字节进提示词——**里面不许写任何注释或说明**，
+/// 那会原样发给模型；改动记录的落点是本注释与 `docs/robit-rfc-subagent.md`。
+///
 /// 走 `Agent::new` 的 `custom_prompt` ⇒ `PromptBuilder::with_custom_prompt`
 /// （`prompt.rs`:47），**绕过 `AGENTS.md` 与宿主人格**——那些是写给"和用户对话的那个
 /// 助手"的，而子没有用户可对话。
-const SUBAGENT_SYSTEM_PROMPT: &str = "\
-你是被主智能体派来**独立完成一项任务**的子智能体：目标由上级给定，过程由你自主推进，\
-产出是一份报告。
-
-- 你没有对话历史，看不到用户，**用户也不会回答你**；你也没有任何直达用户的出口——\
-发文件、发消息给真人不归你做。需要授权的操作被拒绝时不要重试，把它写进报告的\
-\"需授权清单\"，交给上级决定。
-- 你的**最后一条消息就是交付物**，写给一个只能看见你这段输出的同事：结论、依据\
-（精确到 `文件:行` 或命令输出）、你没做完的部分、以及需要上级授权的操作。
-- 你的工具面是主智能体的子集。保留：读文件、搜索、执行命令、改文件（与上级同权限\
-同审批姿态）、加载技能。没有：**派子智能体**（不存在孙智能体）、长期记忆工具、\
-查历史会话、建或改计划任务、**向用户发文件或消息**、**生成图片**、查异步任务进度\
-（你手上根本没有会产生异步结果的工具）。判断\"这事以后该定期复查\"，把它写进报告的\
-\"建议后续\"，由主智能体决定并登记。
-- 要什么给不了，就在报告里说明缺什么。不要为了显得完成而编造检查过的文件。";
+const SUBAGENT_SYSTEM_PROMPT: &str = include_str!("../../prompts/subagent.md");
 
 // ============================================================================
 // 状态与事件阶段
@@ -2071,6 +2062,38 @@ mod tests {
                 "子侧提示词缺了能力边界的一项：{needle}"
             );
         }
+
+        // ── 两段正文已从代码字面量搬到 prompts/*.md（include_str!）——以下三条只可能
+        // 被"文件本身出问题"触发，是搬移之后新增的失败面 ──
+
+        // 1. 文件里不该有 Rust 时代的转义残留：把 `"...\\"..."` 字面量原样贴进 .md，
+        //    模型就会看见反斜杠。
+        for (name, text) in [
+            ("subagent.md", SUBAGENT_SYSTEM_PROMPT),
+            ("subagent-delegation.md", parent),
+        ] {
+            assert!(
+                !text.contains('\\'),
+                "{name} 里有反斜杠残留——多半是把 Rust 字面量原样贴进了 md：{}",
+                text.chars().take(80).collect::<String>()
+            );
+        }
+
+        // 2. 首行是节标题：`with_subagent` 的去重锚点由它推导（不再另写常量），标题若
+        //    变成空行或正文，追加判定会拿一个无意义的串去 contains——静默失效。
+        let first = parent.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("## ") && first.contains("Subagents"),
+            "subagent-delegation.md 的首行必须仍是节标题，实际是 {first:?}"
+        );
+
+        // 3. 空文件会让 include_str! 静默返回 ""，提示词整段消失而编译照过。
+        assert!(
+            SUBAGENT_SYSTEM_PROMPT.len() > 200 && parent.len() > 1000,
+            "提示词文件疑似为空或被截断：子 {} 字节 / 父 {} 字节",
+            SUBAGENT_SYSTEM_PROMPT.len(),
+            parent.len()
+        );
     }
 
     #[test]

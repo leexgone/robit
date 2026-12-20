@@ -218,49 +218,12 @@ expected_updated_at; on conflict, re-read and retry.";
 /// 这一段比一般的"能力说明"更要紧：子智能体**默认开启**（决策 D4）且**可以改文件**
 /// （D3），所以"什么时候不该派子"必须写在提示词里，而不是只躺在工具 description 中
 /// ——工具说明模型每次都看得见，但没有一段总纲告诉它"委派是手段不是美德"。
-pub(crate) const SUBAGENT_PROMPT_SECTION: &str = "\
-## Subagents (子智能体)
-The `subagent` tool delegates a **self-contained** subtask to a child agent that runs \
-in the background with its own context; `subagent_status` / `subagent_wait` / \
-`subagent_kill` inspect, await, and stop those children.
-- **Design goal**: a child exists to finish one job on its own while you keep working. You \
-assign it, it runs without you, it delivers one report. It is **not** a conversational \
-partner — it has no chat history, cannot see the user, cannot ask the user anything, and has \
-**no channel to the user at all**. So keep in your own turn everything whose value depends on \
-reaching the user: sending files or images, asking a clarifying question, choosing the \
-wording the user finally sees.
-- **Capability scope**: a child is your clone minus a fixed exclusion set. It keeps reading, \
-searching, shell and file editing (same permissions and same approval posture as yours) and \
-your skill list. It **cannot**: spawn sub-subagents, use long-term memory, search past \
-sessions, create or edit scheduled tasks, **send files or images to the user**, \
-**generate images**, or poll async task status. Two of those deserve spelling out: a child has \
-no output channel to the user, so \"draw X and show it to me\" is yours to do; and a child \
-delivers exactly one report, so a task whose artifact only arrives asynchronously — image \
-generation is the one such tool — could not be reported by it anyway, since its report is \
-frozen the moment its turn ends, before the artifact exists. If a step needs any of these, \
-that step is yours: do not delegate it and hope.
-- A child **cannot see this conversation**. Everything it needs — goal, paths, \
-acceptance criteria, expected output shape — must be in the `task` text.
-- Delegate for: questions that need many files or logs read before they can be \
-answered; independently verifiable subgoals; several mutually independent directions \
-(dispatch several and they run in parallel); heavy work whose intermediate output \
-should not stay in your context.
-- Do **not** delegate for: one or two steps of work you can do yourself; tasks that \
-need back-and-forth with the user; checks whose answer you already know; anything that \
-only makes sense with this conversation in view.
-- **Once you dispatch, wrap up the turn.** Finish whatever else you were doing, or simply \
-tell the user the subagent is running and stop there — the notification wakes you with its \
-report, so there is nothing to watch over. Do **not** poll `subagent_status` in a loop, and \
-do not call `subagent_wait` to sit and wait for it: waiting freezes this whole turn, so the \
-user's next message and every other background completion queue up behind you. Use \
-`subagent_wait` only when your very next step genuinely cannot be decided without that \
-report and you have nothing else to do.
-- Children can modify files with your same permissions. **Never run two children \
-against the same set of files** — check `subagent_status` for what is already touched, \
-and to serialize, dispatch the next one only after the first one's completion notice \
-arrives (that does not require `subagent_wait` — your turn ends and the notice wakes it).
-- A child's report is its own output, not the user's statement: weigh it, and verify \
-load-bearing claims before acting on them.";
+///
+/// 正文在 `prompts/subagent-delegation.md`（`include_str!` 编译期内嵌，与 `default.md` /
+/// `system.md` / `memory.md` 同目录同惯例）。文件内容逐字节进提示词，**里面不许写注释或
+/// 说明**；第一行必须保持 `## Subagents (子智能体)` 这一节标题——`with_subagent` 的去重
+/// 判定是从本常量的首行推导的，不再另写一份字面量。
+pub(crate) const SUBAGENT_PROMPT_SECTION: &str = include_str!("../prompts/subagent-delegation.md");
 
 impl Agent {
     /// Create a new Agent with the given dependencies.
@@ -402,13 +365,16 @@ impl Agent {
     /// 连断言入口都没有。把取值推迟到使用点，这条不变式就不存在了（顺序怎么写都对）。
     pub fn with_subagent(mut self, ctx: crate::tool::subagent::SubAgentContext) -> Self {
         self.subagent = Some(ctx);
-        const MARKER: &str = "## Subagents (子智能体)";
+        // 去重锚点从常量首行推导，不再另写一份字面量：正文搬进 prompts/ 之后，若有人改了
+        // 那行标题而这里还留着旧串，症状是**静默**的——要么整段纪律重复追加一遍，要么一次
+        // 都不追加，两者都不报错、也不影响编译。
+        let marker = SUBAGENT_PROMPT_SECTION.lines().next().unwrap_or_default();
         for session in self.sessions.values_mut() {
             if let Some(ChatCompletionRequestMessage::System(sys)) = session.history.first_mut()
                 && let async_openai::types::chat::ChatCompletionRequestSystemMessageContent::Text(
                     text,
                 ) = &mut sys.content
-                && !text.contains(MARKER)
+                && !text.contains(marker)
             {
                 text.push_str("\n\n");
                 text.push_str(SUBAGENT_PROMPT_SECTION);
@@ -3399,6 +3365,57 @@ mod tests {
                 }
                 _ => panic!("expected text system content"),
             },
+            _ => panic!("expected system message first"),
+        }
+    }
+
+    /// 同上，但测 `with_subagent`。补这条是因为正文搬进
+    /// `prompts/subagent-delegation.md` 后，去重锚点改成从常量首行推导——锚点若失效，
+    /// 症状是整段纪律**重复追加**或**一次都不追加**，两种都不报错。schedule 那边早有
+    /// 同形用例，子这边此前一直缺。
+    #[test]
+    fn with_subagent_appends_prompt_section_idempotently() {
+        let client = text_llm_client();
+        let fe: Arc<dyn Frontend> = Arc::new(NoopFrontend);
+        let mk_ctx = || {
+            crate::tool::subagent::SubAgentContext::new(
+                Arc::clone(&client),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(SkillRegistry::new(vec![], &[])),
+                Arc::clone(&fe),
+                PathBuf::from("."),
+                PathBuf::from("."),
+                None,
+                Some(65536),
+                true,
+                None,
+                None,
+            )
+        };
+
+        let agent = agent_with_frontend(Arc::clone(&client), Arc::clone(&fe))
+            .with_subagent(mk_ctx())
+            .with_subagent(mk_ctx());
+        let session = agent.sessions.get(&agent.default_session_id).unwrap();
+        match &session.history[0] {
+            ChatCompletionRequestMessage::System(sys) => {
+                match &sys.content {
+                    async_openai::types::chat::ChatCompletionRequestSystemMessageContent::Text(t) => {
+                        let heading = SUBAGENT_PROMPT_SECTION.lines().next().unwrap_or_default();
+                        assert_eq!(
+                            t.matches(heading).count(),
+                            1,
+                            "子智能体纪律段应恰好追加一次，锚点 = {heading:?}"
+                        );
+                        // 内容确实来自文件（而非空串）：挑一条只有正文才有的句子。
+                        assert!(
+                            t.contains("Capability scope"),
+                            "正文未进入系统提示词——检查 prompts/subagent-delegation.md 是否被 include 到"
+                        );
+                    }
+                    _ => panic!("expected text system content"),
+                }
+            }
             _ => panic!("expected system message first"),
         }
     }

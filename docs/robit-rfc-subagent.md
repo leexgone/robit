@@ -252,13 +252,20 @@ pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
 
 > 仍**保留** `Arc<SkillRegistry>`（D5 同技能面）：技能是提示词模板，不是会话状态，不构成记忆泄漏。但 `build_system_prompt`（`prompt.rs`:118-149）会把技能清单追加进子 prompt，而清单是按**父**的工具面校验的——子可能"看见一个自己调不动的技能"。M1 的处置：在子模板里显式声明其被裁剪的工具面（§5.5），并留 §11 待拍。
 
-### 5.5 子的 system prompt（内置常量，不可配）
+### 5.5 子的 system prompt（`prompts/subagent.md`，不可配）
 
-`SUBAGENT_SYSTEM_PROMPT`，与 D2/D3 的三条纪律：
+正文在 **`crates/robit-agent/prompts/subagent.md`**，经 `include_str!` 编译期内嵌为
+`SUBAGENT_SYSTEM_PROMPT`。**本节故意不再抄原文**——抄一份就有第二个信源，改文件时这里必定过期
+（本节此前正是如此：它列的是三条纪律，实际已是四条，D7 的出站/生图/异步边界全缺）。要读现文看文件。
 
-- 「你是被主智能体派来独立完成一项任务的**子智能体**。你没有对话历史，看不到用户，**用户不会回答你**——需要授权的操作被拒绝时，不要重试，把它写进报告的"需授权清单"。」
-- 「你的**最后一条消息就是交付物**，写给一个只能看见你这段输出的同事：结论、依据（精确到 `文件:行` 或命令输出）、你没做完的部分、以及需要上级授权的操作。」
-- 「你的工具面是主智能体的子集：**不能派子智能体**、没有长期记忆工具、不能查历史、**不能建或改计划任务**（调度归主智能体独占，D6）。要什么给不了，就在报告里说明缺什么；判断"这事以后该定期复查"，把它写进报告的"建议后续"，由主智能体决定。」
+承载的四条，按 D2/D3/D6/D7 对齐：
+
+- **身份与目标**：被主智能体派来独立完成一项任务，目标由上级给定、过程自主、产出是一份报告。
+- **无用户面**（D7）：没有对话历史、看不到用户、用户不会回答；也**没有任何直达用户的出口**——被拒的授权操作写进"需授权清单"交上级决定。
+- **交付契约**：最后一条消息就是交付物，写给只能看见这段输出的同事——结论、依据（精确到 `文件:行`）、未完成部分、需授权项。
+- **能力边界**（D2/D6/D7）：保留读/搜/shell/改文件/技能；没有孙智能体、长期记忆、历史查询、计划任务、向用户发文件、**生图**、**查异步任务进度**。判断"该定期复查"就写进"建议后续"，由主智能体登记。
+
+同一份边界在**父侧**由 `prompts/subagent-delegation.md` 的 Capability scope 一节承载，两处加上排除表由 `both_prompts_state_the_child_capability_boundary` 钉成一次断言（见 §13-23、§13-24）。
 
 ### 5.6 配额：常量为主，`max_parallel` 唯一可配（D5 + 2026-12-20 追加）
 
@@ -436,8 +443,8 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 
 ### M1：核心 + TUI（可独立发版）
 
-- [x] `robit-agent::tool::subagent`：`SubAgentContext` / `SubAgentGroup` / `SubAgentState` / `SubAgentStatus` + `SubAgentPhase`（拆成两个，见 §13-5）/ `SubAgentFrontend` / 四个工具 / `SUBAGENT_EXCLUDED_TOOLS` / `SUBAGENT_SYSTEM_PROMPT` / 常量表。
-- [x] `ToolContext.subagent` + `Agent::with_subagent`（幂等追加 `SUBAGENT_PROMPT_SECTION`，并在这里烘焙父的 `max_loop_iterations`）。**接线范围比原计划大**：TUI / GUI / Bot 三处宿主全接了，理由见 §13-9。
+- [x] `robit-agent::tool::subagent`：`SubAgentContext` / `SubAgentGroup` / `SubAgentState` / `SubAgentStatus` + `SubAgentPhase`（拆成两个，见 §13-5）/ `SubAgentFrontend` / 四个工具 / `SUBAGENT_EXCLUDED_TOOLS` / 常量表。两段提示词正文已从 Rust 字面量搬进 `crates/robit-agent/prompts/subagent.md` 与 `subagent-delegation.md`，代码侧只剩 `include_str!`（见 §13-24）。
+- [x] `ToolContext.subagent` + `Agent::with_subagent`（**幂等**追加 `SUBAGENT_PROMPT_SECTION`；去重锚点从常量首行推导）。子的步数继承**不在这里**发生——原设计在此烘焙父的 `max_loop_iterations` 会造出一条静默的 builder 顺序不变式，已改到使用点现取（见 §13-17）。**接线范围比原计划大**：TUI / GUI / Bot 三处宿主全接了，理由见 §13-9。
 - [x] **排除集生效（D2 + D6 + D7）**：`mirror_excluding(SUBAGENT_EXCLUDED_TOOLS)` 剔除 16 件，且子 `Agent` 一律不接 `with_schedule`（第二层兜底）。测试 `excluded_set_is_exactly_the_documented_sixteen` 把"16 件、六组、`write`/`edit`/`bash` 不得在内、`load_skill` 不得在内"钉成断言——有人往表里手滑加/删一项就会红。
 - [x] 四个工具：派发走 `async_runner.submit`（返回 pending）；`status` / `wait` / `kill` 走 `SubAgentGroup`。`wait` 等的是自己的 `watch`，**不是** `done_rx`（C4 的时序决定了只能如此）。
 - [ ] **未做**：`handle_async_done` 对 `tool_name == "subagent"` 的通知措辞（§6.1 的"一处两臂"）。现状是父收到 `[后台任务完成通知] task_id=… (工具: subagent)` + 子报告全文（报告首行已自带 `[子智能体 <id> · …]` 头，语义够用）。收益是纯可读性，推迟到 M2——**记在这里是为了别让它悄悄消失**。
@@ -445,7 +452,7 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 - [x] TUI：里程碑渲染成缩进的 `SystemNotice` 行（**不是**草案说的"往 `ToolStatus` 追加预览行"——`ToolStatus::Running` 没有 payload 字段，塞进去要动枚举；而事件天然晚于卡片入列，视觉上就挂在卡下。差异见 §13-12，递归渲染仍留 M2）。
 - [x] 配置 `enabled` 缺省 `true`（`robit_ai::config::SubAgentConfig` + **唯一的**读取入口 `resolve_subagent_enabled`，禁手抄 `unwrap_or`）+ `docs/protocol.md`（`SubagentUpdate` 事件行、`subagent_update` 帧、`confirm_request.origin`）+ `docs/architecture.md`（并发待批一节，并订正了过时的"oneshot 单槽"表述）+ `CLAUDE.md`（工具表两行 + `[app.subagent]` 段 + `enabled_tools` 注释）+ CHANGELOG（Added/Changed/Fixed 三段，明写默认开启与回退方法）。
 - [x] TUI 确认槽由单格改为 FIFO 队列（`App::pending_confirms` + `enqueue_confirmation` / `close_current_confirmation`），状态行显示 `[Y/N·还有 N 条待确认]`。**修掉的是本特性引入的一个静默缺陷**，见 §13-18。
-- [~] 测试（§10）：**15 条里落了 13 条**。`robit-agent` 新增 34 条（`tool::subagent` 29、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 1、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 5 条**（3 条确认队列 + 2 条退出词，见 §13-22）；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1047 passed / 0 failed / 3 ignored**（基线 983，净 +64）。
+- [~] 测试（§10）：**15 条里落了 13 条**。`robit-agent` 新增 36 条（`tool::subagent` 30、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 + 提示词幂等各 1 共 2、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 5 条**（3 条确认队列 + 2 条退出词，见 §13-22）；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1048 passed / 0 failed / 3 ignored**（基线 983，净 +65）。
 
   **已覆盖**：§10-1 镜像正确性、-3 无孙、-4 收口不串台（**已做变异验证**：把子的 `TextDelta` 改成转发给父前端，用例立刻以 `子事件泄漏进父通道：["TextDelta"]` 变红）、-5 去重降级、-6 kill 真能杀、-7 **经 `async_runner` 的取消**（补测过程发现并修掉一个真实缺陷，见 §13-14）、-9 配额不排队、-12 报告自截、-15 默认开启/关闭双向；另加一条**全链路 e2e**（真实父 Agent 携 `with_subagent` 跑完"派发 → pending 占位 → 子后台完成 → `handle_async_done` 回灌 → 父被唤醒答第二次"，四断言齐备）。
 
@@ -626,6 +633,15 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
     - **镜像测试补的是落地断言而非名字断言**：`mirror_keeps_domain_and_write_tools_and_drops_the_excluded` 现在把 `send_file`/`query_task`/`generate_image` 塞进父 registry，断言镜像后三者全无、且名字集合精确等于 `["bash","get_quote","read","write"]`——名字表对了不代表 registry 真的没漏。
     - **归纳出一条可复用的判据**（写进 §5.3 末尾）：宿主以后再加工具，问两句——**它能不能把东西直接推到用户眼前**、**它的结果要不要跨回合才拿得到**。任一为是就不给子。这条比"手抄一张名字表"更耐改，但闸门仍然必须是排除表：判据靠人执行，表由测试守。
     - **遗留（记 roadmap，本次未做）**：若将来要让子会用异步工具，前置条件是改终局判定——子有在途任务时 `TurnComplete` 不算终局，等它自己的 done 回灌再跑一轮才冻结报告（与父语义一致）。用户当场否掉了这条更大的改动（选 A 方案），所以现在是"生图不进子"而非"子能等生图"。
+
+24. **两段提示词从 Rust 字面量搬进 `crates/robit-agent/prompts/`（用户要求），并顺带补上搬移带来的三个新失败面**。
+    - **落点**：`prompts/subagent.md`（子的 system prompt）与 `prompts/subagent-delegation.md`（父侧纪律段），代码侧只剩 `include_str!`，与 `default.md` / `system.md` / `memory.md` 同目录同惯例（编译期内嵌、随 crate 发布、不读文件系统、用户不可覆盖）。crate 无 `[package] include`，整目录天然发布。
+    - **搬移必须行为中性，所以不手抄**：先按 Rust 的字面量规则（`\<LF>` 吃掉换行与其后前导空白、`\"` 还原为 `"`）**程序化求值**出运行时的真实文本，再写文件；手打的那份也与之做了逐字节 `-ceq` 比对（相同）。唯一差异是文件末尾多一个换行——`with_subagent` 在段前加 `"\n\n"`，多出的 `\n` 落在段尾不影响分节。
+    - **搬移引入的三个新失败面，各配一条断言**（`both_prompts_state_the_child_capability_boundary` 内）：① 有人把 Rust 字面量**原样**贴进 .md，模型会看见 `\n` 与 `\"` → 断言两段正文里不含反斜杠；② `subagent-delegation.md` 首行被改动 → 去重锚点失配，断言首行仍以 `## ` 开头且含 `Subagents`；③ 文件被清空时 `include_str!` 静默返回 `""`，整段纪律消失而编译照过 → 断言长度下限（子 >200 字节、父 >1000 字节）。
+    - **锚点不再另写副本**：`with_subagent` 原先硬编码 `const MARKER: &str = "## Subagents (子智能体)"`，与正文是两份字面量；正文搬去别的文件后，改标题忘改这里会**静默**失效（重复追加或一次都不追加）。现改为从常量首行推导。顺带说明边界：首行若被改成空行，`text.contains("")` 恒真 ⇒ 该段**永远不再追加**——这条由上面第 ② 项挡住。`with_schedule` 那边仍是硬编码锚点，但它的正文还在同文件字面量里，不构成跨文件漂移，本次未动。
+    - **补了一条此前就缺的用例**：`with_schedule_appends_prompt_section_idempotently` 早就存在，`with_subagent` 却没有同形测试——也就是说改锚点前，幂等性**没有任何测试覆盖**。补上后做了变异验证：把去重条件短路掉，该用例以 `left: 2 / right: 1` 变红。
+    - **顺带纠正两处文档陈旧**（都是"第二份副本过期"的实例，正是本次搬移要根治的毛病）：§5.5 原本把子提示词**又抄了一遍**，且抄的是三条、实际已是四条（D7 的边界全缺）→ 改为指向文件 + 只写摘要；M1 清单里写着 `with_subagent`"在这里烘焙父的 `max_loop_iterations`"，那是 `341975e` 就废掉的说法 → 改为指向 §13-17。
+    - **未决，交给用户**：`prompts/` 现有文件一律**英文**（memory 重构方案明文要求"模板与注入系统提示词的运行时文本一律用英文"），而 `subagent.md` 是中文（它此前活在 Rust 字面量里，没撞上这条惯例）。翻译成英文是模型可见文本的实质变更、需要重跑真机，本次搬移刻意保持行为中性，没有顺手做。
 
 ## 14. 落地时发现的相邻缺陷（已核实，未在本次修）
 
