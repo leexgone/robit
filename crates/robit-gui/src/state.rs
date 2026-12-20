@@ -361,6 +361,8 @@ impl AppState {
                 auto_approve,
                 // 原值交给 SubAgentGroup 收口（缺省/钳位在实现侧，见 RFC §5.6）。
                 robit_ai::config::resolve_subagent_max_parallel(&self.config),
+                // 同上：缺省 900s 与 `0 = 不限` 都在 `resolve_timeout` 里解释。
+                robit_ai::config::resolve_subagent_timeout_secs(&self.config),
             ))
         } else {
             agent

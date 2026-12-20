@@ -265,6 +265,15 @@ pub struct SubAgentConfig {
     /// producer, and the Agent's exit drain only waits 5s before results are
     /// logged as permanently lost. See `robit_agent::tool::subagent`.
     pub max_parallel: Option<usize>,
+    /// Wall-clock limit for one subagent, seconds. Default 900.
+    ///
+    /// **`0` = no timeout** (not "unset"), matching the convention of the other
+    /// limit-style keys in this file (`max_output_bytes`, `typing_hold_secs`,
+    /// `max_media_bytes`). An unlimited subagent is still bounded by two things:
+    /// the parent's `/stop` and the parent Agent being dropped (bot session
+    /// expiry), which cascades into the child. What `0` gives up is the guarantee
+    /// that a wedged child stops burning tokens on its own.
+    pub timeout_secs: Option<u64>,
 }
 
 /// Resolve the subagent switch with the D4 default applied.
@@ -294,6 +303,19 @@ pub fn resolve_subagent_max_parallel(config: &RobitConfig) -> Option<usize> {
         .as_ref()
         .and_then(|a| a.subagent.as_ref())
         .and_then(|s| s.max_parallel)
+}
+
+/// Raw `[app.subagent] timeout_secs`, **without defaulting**.
+///
+/// Same split as [`resolve_subagent_max_parallel`]: the default (900s) and the
+/// "`0` = unlimited" interpretation live with the implementation
+/// (`robit_agent::tool::subagent`), which owns the timer and can WARN there.
+pub fn resolve_subagent_timeout_secs(config: &RobitConfig) -> Option<u64> {
+    config
+        .app
+        .as_ref()
+        .and_then(|a| a.subagent.as_ref())
+        .and_then(|s| s.timeout_secs)
 }
 
 /// Selector for the `[app] memory_mode` long-term memory mechanism.

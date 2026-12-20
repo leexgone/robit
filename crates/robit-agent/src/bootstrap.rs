@@ -638,7 +638,7 @@ mod tests {
     fn config_with_subagent(flag: Option<bool>) -> RobitConfig {
         let mut config = config_with_memory_mode(None);
         config.app.as_mut().unwrap().subagent =
-            Some(SubAgentConfig { enabled: flag, max_parallel: None });
+            Some(SubAgentConfig { enabled: flag, max_parallel: None, timeout_secs: None });
         config
     }
 

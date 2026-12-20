@@ -98,8 +98,33 @@ pub const MAX_PARALLEL_SUBAGENTS: usize = 4;
 /// 静默丢结果的配置，不如钳住并说清楚。
 pub const MAX_PARALLEL_CEILING: usize = 16;
 
-/// 单个子任务的墙钟上限。
+/// 单个子任务的墙钟上限**缺省值**（`[app.subagent] timeout_secs` 未配置时用它）。
 pub const SUBAGENT_TIMEOUT_SECS: u64 = 900;
+
+/// 解析生效的超时。`None` 表示**不限时**。
+///
+/// `0` 解释成"不限"而不是"未配置"——与 `max_parallel` 的 `0` 相反，是刻意的：这里
+/// 跟随仓库其它**限制类**键的既有口径（`max_output_bytes` / `max_media_bytes` /
+/// `typing_hold_secs` 都是 0 = 不限）。一个"配了 0 就等于没配"的超时键会让人以为
+/// 自己关掉了上限，其实拿到的是 900 秒。
+///
+/// 不限时**不等于**永不停：父的 `/stop`、以及父 Agent 被 drop（Bot 会话过期）仍会级联
+/// 到子。放弃的只是"卡住的子自己会停"这条保证。
+pub fn resolve_timeout(configured: Option<u64>) -> Option<Duration> {
+    match configured {
+        None => Some(Duration::from_secs(SUBAGENT_TIMEOUT_SECS)),
+        Some(0) => None,
+        Some(secs) => Some(Duration::from_secs(secs)),
+    }
+}
+
+/// 定时分支：`None` 即永不就绪（`select!` 的其它支照常工作）。
+async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
+    }
+}
 
 /// 子报告进父上下文前的自截上限。**先于** `[app.context].max_output_bytes` 生效：
 /// 子报告是结论，被通用截断从中间削掉是最坏结局（RFC §4.8）。
@@ -599,6 +624,8 @@ pub struct SubAgentContext {
     /// （D5：不另设旋钮）。
     pub max_steps: usize,
     pub group: Arc<SubAgentGroup>,
+    /// 生效的墙钟超时（`None` = 不限），由 [`resolve_timeout`] 从配置解析而来。
+    pub timeout: Option<Duration>,
 }
 
 impl SubAgentContext {
@@ -611,6 +638,10 @@ impl SubAgentContext {
     /// `max_parallel` 直接传 `robit_ai::config::resolve_subagent_max_parallel(&config)`
     /// 即可：缺省、`0` 视为未配置、上限钳位都在 [`SubAgentGroup::with_capacity`] 收口，
     /// 宿主不参与策略（也就不存在两处真相互相漂移）。
+    ///
+    /// `timeout_secs` 同理：原样传 `resolve_subagent_timeout_secs(&config)`，缺省 900 秒
+    /// 与 `0 = 不限` 的解释都在 [`resolve_timeout`] 收口（注意这个 `0` 的语义与
+    /// `max_parallel` 的 `0` **相反**，是跟随仓库其它限制类键的既有口径）。
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         parent_llm: Arc<LlmClient>,
@@ -623,6 +654,7 @@ impl SubAgentContext {
         context_window: Option<u64>,
         auto_approve: bool,
         max_parallel: Option<usize>,
+        timeout_secs: Option<u64>,
     ) -> Self {
         Self {
             parent_llm,
@@ -637,6 +669,7 @@ impl SubAgentContext {
             // 占位值，随后由 Agent::with_subagent 用父的实际步数上限覆盖。
             max_steps: crate::agent::DEFAULT_MAX_LOOP_ITERATIONS,
             group: Arc::new(SubAgentGroup::with_capacity(max_parallel)),
+            timeout: resolve_timeout(timeout_secs),
         }
     }
 }
@@ -1140,6 +1173,7 @@ impl Tool for SubAgentTool {
             task.clone(),
             permit,
             FinalizeOnDrop::new(&sc.group, &id),
+            sc.timeout,
         );
 
         // 交给既有的异步执行机制：pending 结果 + `pending_tasks` 登记 + 回合边界回灌
@@ -1227,6 +1261,7 @@ async fn run_child(
     task: String,
     _permit: OwnedSemaphorePermit,
     _finalize: FinalizeOnDrop,
+    timeout: Option<Duration>,
 ) -> ToolResult {
     let (msg_tx, msg_rx) = mpsc::channel::<FrontendMessage>(8);
     let run_fut = child.run(msg_rx);
@@ -1243,8 +1278,10 @@ async fn run_child(
     {
         SubAgentStatus::Failed
     } else {
-        // 绝对时限：每轮循环都用 `sleep_until`，不会因为事件流不断而变相续期。
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(SUBAGENT_TIMEOUT_SECS);
+        // 绝对时限：每轮循环都对同一个 `deadline` 做 `sleep_until`，不会因为事件不断
+        // 而变相续期。`timeout = None`（配 `timeout_secs = 0`）时该支永不就绪，
+        // 子只受 `/stop`、`subagent_kill` 与父 Agent drop 约束。
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
         loop {
             let current = rx.borrow().status;
             if current.is_terminal() {
@@ -1267,7 +1304,7 @@ async fn run_child(
                     // 没落定就结束了 = 子没能产出 TurnComplete（例如被 drop）。
                     break SubAgentStatus::Failed;
                 }
-                _ = tokio::time::sleep_until(deadline) => {
+                _ = sleep_until_deadline(deadline) => {
                     turn_cancel.cancel();
                     group.finish(&id, SubAgentStatus::Timeout, None);
                     break SubAgentStatus::Timeout;
@@ -1346,9 +1383,12 @@ async fn run_child(
 // ============================================================================
 
 /// 三个查询类工具共用的"没有句柄就报错"取出手。
-fn need_group(ctx: &ToolContext) -> std::result::Result<Arc<SubAgentGroup>, ToolResult> {
+///
+/// 返回整个 `SubAgentContext` 而不只是 group：`subagent_wait` 还要读 `timeout`
+/// 来推算自己的上限（等一个不限时的子没有意义，但也不能超过为子设的超时）。
+fn need_ctx(ctx: &ToolContext) -> std::result::Result<SubAgentContext, ToolResult> {
     match ctx.subagent.as_ref() {
-        Some(sc) => Ok(Arc::clone(&sc.group)),
+        Some(sc) => Ok(sc.clone()),
         None => Err(ToolResult::error(
             "Subagents are not enabled in this session ([app.subagent] enabled = false).",
         )),
@@ -1420,10 +1460,11 @@ impl Tool for SubAgentStatusTool {
         false
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolResult> {
-        let group = match need_group(ctx) {
-            Ok(g) => g,
+        let sc = match need_ctx(ctx) {
+            Ok(sc) => sc,
             Err(e) => return Ok(e),
         };
+        let group = Arc::clone(&sc.group);
         if let Some(id) = args.get("subagent_id").and_then(Value::as_str) {
             return Ok(match (group.state(id), group.elapsed(id)) {
                 (Some(s), Some(d)) => ToolResult::success(render_status(&s, d)),
@@ -1491,10 +1532,11 @@ impl Tool for SubAgentWaitTool {
         false
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolResult> {
-        let group = match need_group(ctx) {
-            Ok(g) => g,
+        let sc = match need_ctx(ctx) {
+            Ok(sc) => sc,
             Err(e) => return Ok(e),
         };
+        let group = Arc::clone(&sc.group);
         let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
         let ids: Vec<String> = if all {
             group.running_ids()
@@ -1507,12 +1549,16 @@ impl Tool for SubAgentWaitTool {
         if ids.is_empty() {
             return Ok(ToolResult::success("没有在途子智能体，无需等待。"));
         }
+        // `wait` 自己的上限与子的墙钟上限挂钩：等一个不限时的子等到天荒地老没有意义，
+        // 但也不能超过用户为子设的超时（那才是"最坏多久有结果"）。子不限时（配 0）时
+        // 回落到 `WAIT_DEFAULT_SECS`，即"最多等这么久，然后如实报还在途"。
+        let cap = sc.timeout.map(|d| d.as_secs()).unwrap_or(WAIT_DEFAULT_SECS);
         let secs = args
             .get("timeout_secs")
             .and_then(Value::as_u64)
             .filter(|s| *s > 0)
-            .unwrap_or(WAIT_DEFAULT_SECS)
-            .min(SUBAGENT_TIMEOUT_SECS);
+            .unwrap_or(WAIT_DEFAULT_SECS.min(cap.max(1)))
+            .min(cap.max(1));
 
         // **先占后等**（消竞态，见 SubAgentGroup::claim）。
         for id in &ids {
@@ -1623,10 +1669,11 @@ impl Tool for SubAgentKillTool {
         false
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolResult> {
-        let group = match need_group(ctx) {
-            Ok(g) => g,
+        let sc = match need_ctx(ctx) {
+            Ok(sc) => sc,
             Err(e) => return Ok(e),
         };
+        let group = Arc::clone(&sc.group);
         let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
         let targets: Vec<String> = if all {
             group.running_ids()
@@ -1808,6 +1855,7 @@ mod tests {
             Some(65536),
             auto_approve,
             Some(capacity),
+            None, // → 缺省 900s；需要短超时的用例直接改 sc.timeout
         )
     }
 
@@ -1840,6 +1888,7 @@ mod tests {
             "调研并给出结论".to_string(),
             permit,
             FinalizeOnDrop::new(&sc.group, &id),
+            sc.timeout,
         )
         .await;
         (id, result)
@@ -2136,6 +2185,7 @@ mod tests {
             Some(65536),
             true,
             Some(MAX_PARALLEL_SUBAGENTS),
+            None,
         );
         sc.group = Arc::clone(&group);
 
@@ -2255,6 +2305,7 @@ mod tests {
             "任务".into(),
             permit,
             FinalizeOnDrop::new(&sc.group, &id),
+            sc.timeout,
         )
         .await;
 
@@ -2339,6 +2390,7 @@ mod tests {
                 "跑一个不会结束的任务".into(),
                 permit,
                 guard,
+                sc.timeout,
             )
             .await
         });
@@ -2439,6 +2491,7 @@ mod tests {
             Some(65536),
             true,
             Some(MAX_PARALLEL_SUBAGENTS),
+            None,
         );
 
         let (msg_tx, msg_rx) = mpsc::channel::<FrontendMessage>(8);
@@ -2721,6 +2774,108 @@ mod tests {
             status.content
         );
         ctx.cancel_token.cancel();
+    }
+
+    /// `resolve_timeout` 的三条规则。**`0` 的语义与 `max_parallel` 的 `0` 相反**
+    /// （这里 0 = 不限，那里 0 = 未配置），是跟随仓库其它限制类键的既有口径，
+    /// 所以必须有用例钉住，否则迟早有人"顺手统一"掉。
+    #[test]
+    fn resolve_timeout_maps_unset_zero_and_explicit() {
+        assert_eq!(
+            resolve_timeout(None),
+            Some(Duration::from_secs(SUBAGENT_TIMEOUT_SECS)),
+            "未配置 → 缺省 900s"
+        );
+        assert_eq!(resolve_timeout(Some(0)), None, "0 = 不限时，不是未配置");
+        assert_eq!(resolve_timeout(Some(3)), Some(Duration::from_secs(3)));
+    }
+
+    /// RFC §10-10：**超时路径**。这条在 `SUBAGENT_TIMEOUT` 还是编译期常量时**无法测**
+    /// （900 秒的等待没法进单测），当时被记在"仍未覆盖"清单里；把超时做成配置项顺带
+    /// 把这条缺口补上了——这正是那次配置化的额外收益，不只是多一个旋钮。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn timeout_terminates_the_child_and_reports_it() {
+        // 子卡在首字节上 30 秒，远超我们配的 1 秒超时。
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let client = Arc::new(LlmClient::from_resolved(ResolvedModel {
+            profile_name: "test".into(),
+            model_id: "test-model".into(),
+            base_url: server.uri(),
+            api_key: "sk-test".into(),
+            max_tokens: None,
+            temperature: None,
+            context_window: Some(65536),
+            supports_images: false,
+            supports_tools: true,
+            thinking: robit_ai::ThinkingMode::Auto,
+        }));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let recorder = Arc::new(Recorder { tx });
+        let mut sc = subagent_context(
+            client,
+            parent_registry(&[("read", false)]),
+            recorder as Arc<dyn Frontend>,
+            true,
+            MAX_PARALLEL_SUBAGENTS,
+        );
+        // 配置化之后超时可注入：1 秒。
+        sc.timeout = Some(Duration::from_secs(1));
+
+        let id = SubAgentGroup::new_id();
+        let frontend = SubAgentFrontend::new(&sc, "tc_parent".into(), id.clone(), "慢子".into());
+        let child = build_child(
+            &sc,
+            sc.parent_tools.mirror_excluding(SUBAGENT_EXCLUDED_TOOLS),
+            Arc::clone(&frontend),
+        );
+        let turn_cancel = child.turn_cancel();
+        let (claimed, rx, kill) = sc
+            .group
+            .register(id.clone(), "慢子".into(), turn_cancel.clone());
+        let permit = sc.group.try_reserve().expect("permit");
+        let started = tokio::time::Instant::now();
+        let result = run_child(
+            child,
+            turn_cancel,
+            frontend,
+            Arc::clone(&sc.group),
+            id.clone(),
+            claimed,
+            rx,
+            kill,
+            "跑不完的任务".into(),
+            permit,
+            FinalizeOnDrop::new(&sc.group, &id),
+            sc.timeout,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "应在 1 秒超时附近收手，实际用了 {:?}",
+            elapsed
+        );
+        assert!(result.is_error, "超时应报成 error，让父知道没跑完");
+        assert!(
+            result.content.contains("超时"),
+            "报告要点名超时：{}",
+            result.content
+        );
+        assert_eq!(
+            sc.group.state(&id).map(|s| s.status),
+            Some(SubAgentStatus::Timeout)
+        );
     }
 
     #[tokio::test]

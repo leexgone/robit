@@ -183,6 +183,9 @@ fn main() -> Result<()> {
             // 并发上限来自 `[app.subagent] max_parallel`；缺省与钳位在
             // `SubAgentGroup::with_capacity` 里做，宿主只转原值。
             robit_ai::config::resolve_subagent_max_parallel(&config),
+            // 同上：`[app.subagent] timeout_secs` 原值，缺省与 `0 = 不限` 由
+            // `resolve_timeout` 收口。
+            robit_ai::config::resolve_subagent_timeout_secs(&config),
         );
         agent = agent.with_subagent(sub_ctx);
     }

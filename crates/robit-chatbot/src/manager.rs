@@ -1362,6 +1362,8 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
                 // `[app.subagent] max_parallel` 原值；缺省/钳位在 SubAgentGroup 里收口。
                 // 注意语义是**每 chat** 一份配额（下面注释解释过为何不跨会话共享）。
                 robit_ai::config::resolve_subagent_max_parallel(&self.config),
+                // `[app.subagent] timeout_secs` 原值；缺省 900s 与 `0 = 不限` 在实现侧解释。
+                robit_ai::config::resolve_subagent_timeout_secs(&self.config),
             );
             agent.with_subagent(sub_ctx)
         } else {

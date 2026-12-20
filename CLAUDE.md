@@ -243,10 +243,15 @@ max_parallel = 4                       # 在途子智能体上限，缺省 4；0
                                        # 不是全局额度（N 个活跃会话的进程内上界是 N × max_parallel）。
                                        # 封顶的理由：done_tx 容量 32 且 send().await 会阻塞生产方，
                                        # 而 Agent 退出时的 drain 只有 5s 窗口，超配会静默丢结果。
-                                       # 除 enabled / max_parallel 外无可配项：超时、报告上限、里程碑条数
-                                       # 仍是编译期常量；无角色、无模型覆盖、无 mode 旋钮（决策 D5，
-                                       # 见 docs/robit-rfc-subagent.md §5.6）。宿主侧另需
+                                       # 除 enabled / max_parallel / timeout_secs 外无可配项：报告上限、
+                                       # 里程碑条数仍是编译期常量；无角色、无模型覆盖、无 mode 旋钮
+                                       # （决策 D5，见 docs/robit-rfc-subagent.md §5.6）。宿主侧另需
                                        # Agent::with_subagent 附上运行期句柄，否则工具可见但必失败
+timeout_secs = 900                    # 单个子智能体的墙钟上限，缺省 900。**0 = 不限时**（不是"未配置"）——
+                                       # 与上面 max_parallel 的 0 相反，是刻意跟随仓库对限制类键的既有口径
+                                       # （max_output_bytes / max_media_bytes / typing_hold_secs 皆 0 = 不限）。
+                                       # 不限时仍受两道约束：父的 /stop 与父 Agent 被 drop 的级联；放弃的是
+                                       # "卡住的子自己会停"这条保证
 
 # 通信渠道配置（可选，QQ/飞书等 Bot 平台接入）
 [channels.qq_bot]                      # QQ 官方 Bot 渠道

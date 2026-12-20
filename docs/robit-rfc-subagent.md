@@ -252,7 +252,7 @@ pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
 | 项 | 值 | 依据 |
 | --- | --- | --- |
 | `max_parallel`（**可配**） | 缺省 4，硬上限 16 | 与 `done_tx` 容量 32（`agent.rs`:242）相关：每个子终局发一条，留出余量给别的异步工具与多轮派发。真堆满了生产方 `send().await` 会**阻塞**（`async_runner.rs`:126），drain 只有 5 秒窗口（`agent.rs`:714-715），后果是结果按"永久丢失"记 error（:131-136）。**封顶而非照办**正是因为"配一个会静默丢结果的数"不如钳住并 WARN。`0` 视为未配置（0 = 注册了四个工具却一个都不能用，几乎肯定是笔误；要停用请用 `enabled = false`）。语义是**每 Agent 实例**（每会话/每 chat），进程内上界 = 活跃会话数 × 该值 |
-| `SUBAGENT_TIMEOUT` | 900s（常量） | 单子墙钟上限；到点 kill 并产超时报告 |
+| `timeout_secs`（**可配**） | 缺省 900s，`0` = 不限时 | 单子墙钟上限；到点取消子并产超时报告。⚠ **`0` 的语义与 `max_parallel` 的 `0` 相反**（那里 0 = 未配置，这里 0 = 不限），刻意跟随仓库对限制类键的既有口径（`max_output_bytes` / `max_media_bytes` / `typing_hold_secs` 皆 0 = 不限）——把 0 当未配置会让用户以为自己关掉了上限、实际拿到 900s。不限时仍受两道约束：父的 `/stop`（走 `turn_token`）与父 Agent 被 drop 的级联取消；放弃的只是"卡住的子自己会停"。解释收在 `resolve_timeout`，robit-ai 只回原值 |
 | `MAX_REPORT_BYTES` | 16 KiB（常量） | 报告自截上限，**先于**父的 `max_output_bytes`（默认 50 KiB，`bootstrap.rs`:311-313）生效——子报告是结论，被通用截断从中间削掉是最坏结局 |
 | `MAX_ACTIVITY_EVENTS` | 20（常量） | 每子里程碑条数上限，超出静默丢，末条写"…还有 N 步" |
 | `MAX_STEPS` | 继承父 `[app] max_steps` | 不另设：分身语义优先 |
@@ -438,6 +438,7 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
   - §10-14 **源码形状钉子**（`turn_cancel()` 必须早于 `run` 吃 self）：现在只在注释里写了后果，没有测试。这条一旦被人重排顺序，编译照样通过、子的取消静默失效。
   - §10-2 记忆隔离：靠 `build_child` 硬编码 `MemoryMode::Off` + 排除集断言保证，**没有**直接断言"子的 system prompt 里没有 `memory.md` 内容"。
   - §10-8 / -10 / -13：`wait` 被 `/stop` 掐断、超时路径、事件限流——超时不可测（900s 常量不可注入），是"配额做成编译期常量"（D5）直接换来的代价，记在这里以免被遗忘。
+  （**已部分推翻**：`timeout_secs` 配置化之后 §10-10 超时路径已可测并已覆盖，见 §13-16。剩下 -8 与 -13 仍未覆盖。）
 
 ### M2：GUI / Web 可见性 + 诊断
 
@@ -541,6 +542,10 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
     - **配置化把"文案读常量"变成了缺陷**：拒绝原因与 `subagent_status` 的"并发上限 N"原先直接插常量，现在必须读 `group.capacity()`。变异验证：改回读常量后，配成 2 的用例以"拒绝文案要报生效值 2，不是缺省 4"变红——这正是配置化最容易留下的那种静默谎言。
     - **键名要有用例钉**：`SubAgentConfig` 依惯例不加 `deny_unknown_fields`，写错的键会被静默忽略成死配置（`[channels.*.rate_limit]` 踩过）。新增 `test_parse_subagent_config_and_default_direction` 覆盖全字段 / 部分 / 缺省 / typo 四态，并显式断言"缺省 = 开启"的方向。
     - 配额语义仍是**每 Agent 实例**（每会话 / 每 chat），没改成全局——一个群跑满就饿死另一个群是更糟的失败模式。进程内总上界 = 活跃会话数 × `max_parallel`，已写进配置文档与 CHANGELOG。
+16. **`timeout_secs` 也改为配置项**（2026-12-20 用户批准），带来两点超出"多个旋钮"的东西：
+    - **`0` 的语义与 `max_parallel` 相反**（这里 0 = 不限时，那里 0 = 未配置）。这是刻意选择而非疏漏：仓库里所有限制类键（`max_output_bytes` / `max_media_bytes` / `typing_hold_secs`）都是 0 = 不限，若这里把 0 当未配置，用户写 `timeout_secs = 0` 会以为自己关掉了上限、实际拿到 900 秒——**最坏的静默误解**。`resolve_timeout_maps_unset_zero_and_explicit` 专门钉住这个相反方向，防止日后有人"统一"掉。
+    - **它把一条原本无法测试的路径变成了可测的**。§10-10（子卡住 → 超时收手 → 状态 `timeout` → 报告点名超时）在超时是 900 秒常量时进不了单测，只能记进"仍未覆盖"。现在 `timeout_terminates_the_child_and_reports_it` 用 1 秒超时配 30 秒 `set_delay` 的 mock 覆盖，并做了变异验证（定时分支改成永不就绪 → 以"应在 1 秒超时附近收手，实际用了 30.03s"变红）。§10-8 / -13 两条仍未覆盖。
+    - 实现落点：`SubAgentContext.timeout: Option<Duration>`（`None` = 不限）；`run_child` 的定时分支走 `sleep_until_deadline(Option<Instant>)`，`None` 时 `pending()` 永不就绪，其它 select 分支照常工作。`subagent_wait` 的上限也随之挂钩子的超时（等一个不限时的子到天荒地老没有意义），配 `timeout_secs = 0` 时回落到 `WAIT_DEFAULT_SECS`。
 
 ## 14. 落地时发现的相邻缺陷（已核实，未在本次修）
 
