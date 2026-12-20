@@ -60,7 +60,7 @@
   - **核心设计**：工具可返回"延迟结果"（pending），框架 `tokio::spawn` 后台 task 执行实际工作；主 Agent 拿到占位结果（如"图片生成中，task_id=xxx"）后可继续响应用户
   - 后台任务完成后通过 `AgentEvent` 异步通知前端 / 主 Agent，并支持查询任务状态与结果
   - 需扩展 `Tool` trait（或新增 `AsyncTool` trait）+ 后台任务调度 + 状态跟踪 + 结果回灌对话历史
-  - **演进价值**：此机制是未来子智能体（subagent）编排的基础。子智能体可复用异步执行独立运行，处理需要多步推理的复合任务（如"分析需求 -> 生图 -> 评估 -> 迭代"）。先用异步工具执行解决长耗时体验，再在其上构建子智能体
+- **演进价值**：此机制是未来子智能体（subagent）编排的基础。子智能体可复用异步执行独立运行，处理需要多步推理的复合任务（如"分析需求 -> 生图 -> 评估 -> 迭代"）。先用异步工具执行解决长耗时体验，再在其上构建子智能体。**已兑现**：子智能体（`docs/robit-rfc-subagent.md`）的 background 形态就是走 `async_runner.submit` + `ToolResult::pending` + 回合边界 `handle_async_done` 回灌，一行新机制都没加
   - **参考**：[`docs/wan.md`](wan.md)（万相 API）、[`crates/robit-agent/src/image_gen.rs`](../crates/robit-agent/src/image_gen.rs)（当前同步实现，含 sync/async 两种 DashScope 调用模式）
 
 ### 上下文管理增强
@@ -99,6 +99,8 @@
   - **验收**：技能回合执行中发 `/stop`，断言回显为「已停止」、服务商请求数不再增长、会话不留悬空 `tool_calls`。
 - [ ] 对话历史持久化（保存到 `~/.robit/sessions/`）
 - [ ] 多会话管理完善
+- [ ] **子智能体 M2/M3**：GUI 内嵌可折叠过程区 + `robit-web` 的 `subagent_update` 渲染（帧已发、类型已补，缺渲染分支）；`dump_transcripts`（子的完整历史落 JSONL）；Bot 侧里程碑合并进进度行；子会话落库（v9 迁移，需连带处理 `load_chat_messages` 不按 source 过滤的污染问题）。见 RFC §9
+- [ ] **`update_tool_message` 的 WHERE 少一个 `role` 条件，导致 GUI 回档历史被交叉污染**（2026-12-20 集成子智能体时核实，非本次引入）。`storage.rs:791` 是 `UPDATE messages SET content=?, tool_info=? WHERE session_id=? AND tool_call_id=?`，而 GUI 在 `state.rs:514-533` 给**同一个** `tool_call_id` 写了两行——`assistant` 行（content 空、tool_info 是 `{"tool_calls":[…]}`）与 `tool` 行（content 是参数、tool_info 是卡片状态）。于是 ToolCallResult 时两条一起被覆盖：assistant 行的 content 从空变成工具输出（回档历史里 assistant 带上工具文本），tool 行丢掉 `name`/`arguments`/`requires_confirm`（回档卡片把 output 显示在 Arguments 位置）。修它要么给 UPDATE 加 `AND role='tool'`、要么让调用方分两次写；因为要动 agent 侧函数签名或落库键，没有混进子智能体这次改动里。相邻后果：GUI 的 `ConfirmationExpired` 刻意**不写库**——唯一可用的写库函数会误伤两行，为一条瞬时状态去动它风险更大
 
 ### 多平台接入
 

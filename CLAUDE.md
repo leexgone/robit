@@ -80,6 +80,8 @@
 | `generate_image` | 文生图（异步执行），使用配置的 `default_image_model` 指定的模型（万相/OpenAI 兼容） | 否（需显式配置 `image_providers`） | 是 |
 | `query_task` | 查询异步后台任务状态（如生图进度/结果） | 是 | 否 |
 | `schedule_create` / `schedule_edit` / `schedule_list` / `schedule_view` | 计划任务：登记/管理定时或周期触发的提示词任务，到点注入所属会话（`robit-agent::schedule`，设计见 `docs/robit-rfc-scheduled-tasks.md`） | 否（需 `[app.schedule] enabled = true`） | create/edit 需确认 |
+| `subagent` | 派发自智能体：把一个**自包含**子任务交给独立运行的内层 Agent，后台执行、立即返回 id（`ToolResult::pending`）；完成后经既有异步机制以通知回灌。子继承父的模型/技能/工具面（镜像后裁剪），但**历史、记忆、人格、取消令牌全独立**。设计见 `docs/robit-rfc-subagent.md` | 是（`[app.subagent] enabled` **缺省为真**） | 否（派发不改任何东西，闸在子里的写操作确认） |
+| `subagent_status` / `subagent_wait` / `subagent_kill` | 查询子智能体状态（含**已触碰文件**，供判断并行写冲突）/ 等待并直接取回完整报告 / 终止在途子并回收并发额度 | 同上 | 否 |
 
 ## 技能系统
 
@@ -197,7 +199,7 @@ log_level = "DEBUG"
 log_file = true                        # 可选，是否写入日志文件（默认 false）。启用后写入 .robit/logs/robit-YYYY-MM-DD.log（按本地日期轮转，时间戳为本地时间）
 log_retention_days = 14                # 可选，历史日志保留天数（默认 14）。启动时与每次跨日轮转时删除超过 N 天的 robit-*.log；0 表示禁用清理（保留全部）
 max_steps = 20                         # 可选，单回合 LLM 调用步数上限（默认 20；0 视为未配置）。一步 = 一次调用 + 它那批工具。与 [app.context] max_tool_calls_per_turn（回合内工具调用总数，默认 30）是两套独立闸门：每步只调 1 个工具时先撞步数。触顶不是错误——回合以「回复继续」提示收尾并记 warn 日志，不再显示 ❌ Error: Agent internal error: Max iterations reached (20)
-enabled_tools = ["read", "bash", "edit", "write", "grep", "find", "ls"]  # 可选，工具白名单。不配置时启用所有工具；只控制通用工具（bash/write/edit/ls/find/grep/generate_image/read_image），系统工具（read/load_skill/search_history/query_task、记忆工具及 schedule_* 工具）始终注册，不受白名单影响；记忆工具另受 memory_mode 约束，schedule_* 另受 [app.schedule] enabled 约束
+enabled_tools = ["read", "bash", "edit", "write", "grep", "find", "ls"]  # 可选，工具白名单。不配置时启用所有工具；只控制通用工具（bash/write/edit/ls/find/grep/generate_image/read_image），系统工具（read/load_skill/search_history/query_task、记忆工具、schedule_* 及 subagent* 工具）始终注册，不受白名单影响；记忆工具另受 memory_mode 约束，schedule_* 另受 [app.schedule] enabled 约束，subagent* 另受 [app.subagent] enabled 约束（缺省为真）
 auto_approve = false                   # 可选，是否自动批准所有工具调用（默认 false）
 global_storage = false                 # 可选，是否使用全局会话存储 ~/.robit/memory/robit.db（默认 false，使用 cwd/.robit/memory/robit.db）
 memory_mode = "file"                   # 可选，记忆机制：tools（SQLite 记忆工具）/ file（文件记忆：memory.md + 每日文件，主记忆注入系统提示词）/ off，默认 file
@@ -231,6 +233,20 @@ missed_policy = "latest"               # 停机补触发：latest（只补最近
 min_interval_secs = 60                 # interval 下限与 cron 最小有效间隔（秒）
 max_active_tasks = 50                  # 每归属（每 chat/每会话）active+paused 任务上限
 delivery_retries = 3                   # 投递失败重试次数（退避 5s/30s/120s）
+
+[app.subagent]                         # 子智能体（**缺省方向与上面所有 section 相反**：不写这段 = 开启）
+enabled = true                         # 总开关；true 时注册 subagent / subagent_status / subagent_wait /
+                                       # subagent_kill 四个系统工具（不受 enabled_tools 白名单影响）。
+                                       # 关掉时四件全不注册、提示词段也不追加
+max_parallel = 4                       # 在途子智能体上限，缺省 4；0 视为未配置，超过 16 钳到 16 并 WARN。
+                                       # 语义是**每 Agent 实例**（每 TUI/GUI 会话、每 chat）一份，
+                                       # 不是全局额度（N 个活跃会话的进程内上界是 N × max_parallel）。
+                                       # 封顶的理由：done_tx 容量 32 且 send().await 会阻塞生产方，
+                                       # 而 Agent 退出时的 drain 只有 5s 窗口，超配会静默丢结果。
+                                       # 除 enabled / max_parallel 外无可配项：超时、报告上限、里程碑条数
+                                       # 仍是编译期常量；无角色、无模型覆盖、无 mode 旋钮（决策 D5，
+                                       # 见 docs/robit-rfc-subagent.md §5.6）。宿主侧另需
+                                       # Agent::with_subagent 附上运行期句柄，否则工具可见但必失败
 
 # 通信渠道配置（可选，QQ/飞书等 Bot 平台接入）
 [channels.qq_bot]                      # QQ 官方 Bot 渠道

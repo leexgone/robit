@@ -64,7 +64,9 @@ pub trait Frontend: Send + Sync {
 - 流式输出：TUI/GUI 逐字显示；Bot 平台采用智能分段 + 消息编辑实现近似流式体验；Web 宿主逐帧收 `text_delta`（缓冲策略归前端）
 - 思考增量（v0.1.28 起）：模型配置 `thinking = "on"/"off"` 时，robit-ai 走自建 SSE 旁路捕获 `delta.reasoning_content`（async-openai typed 结构装不下该厂商扩展字段，上游政策性拒收，见 `docs/robit-design-thinking-output.md`），以 `ThinkingDelta` / `thinking_delta` 帧送达前端。GUI 渲染为可折叠「思考过程」面板（唯一渲染启用面）；TUI/Bot 忽略。`thinking = "auto"`（默认）走 async-openai 传统路径，行为与旧版一致。思考文本展示性单向：不写回历史、不持久化
 - 会话模型：TUI 单进程单会话；GUI 多会话；Bot 平台天然多用户多会话；`robit-web` 单会话一桥，多会话由宿主按会话建桥
-- 工具确认：TUI/GUI 同步弹窗；Bot 平台异步内联消息 + 超时机制；Web 走推送/回填握手（`confirm_request` 事件挂起 oneshot 槽位，responder 被 drop 按拒绝）
+- 工具确认：TUI/GUI 同步弹窗；Bot 平台异步内联消息 + 超时机制；Web 走推送/回填握手（`confirm_request` 事件按 `tool_call_id` 登记 responder，responder 被 drop 按拒绝）
+  - **并发待批（v0.17 起）**：一个会话可以同时挂多条待批——主智能体自己的一批，加上它在后台跑的子智能体冒泡上来的。Web 侧因此从「单槽」改成按 `tool_call_id` 索引的 map（重复同 id 才顶替旧的）；Bot 侧确认文案带 `[N/M]` 序号与来源（`ToolCallInfo.origin`），裸「确认」保持答复最早一条的旧语义，`确认 2` / `确认 <id前缀>` 可精确寻址；GUI 侧确认加了 60s 超时（此前 responder 失效即永久挂起）。三处的判定都必须与 `ToolRegistry::requires_confirmation` 同源，不能各写一份工具名清单
+  - 子智能体的确认冒泡给同一个真人（用户只看到一条确认流），来源标注在 `origin` 上；**`name` 字段不得携带来源信息**——前端按 `name` 查 registry 决定要不要按钮，改名会让确认卡片失效
 
 **Bot 平台分层架构（`robit-chatbot` + `robit-qq` / `robit-wechat` / `robit-feishu`）：**
 

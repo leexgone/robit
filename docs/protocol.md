@@ -43,6 +43,7 @@ pub struct ToolCall {
 | `SkillTriggered { name, description }` | 技能被触发（前端可选展示） |
 | `AsyncToolCompleted { task_id, tool_call_id, result }` | 异步后台任务完成（成功/失败/取消）。结果已回灌对话历史并唤醒 LLM，前端可用于更新任务面板 |
 | `ScheduledTaskFired { task_id, title }` | 计划任务触发，包装后的提示词正作为用户回合投递；回合本身仍走常规 TextDelta/ToolCall 帧。不支持调度的前端可忽略 |
+| `SubagentUpdate { parent_tool_call_id, subagent_id, label, phase, summary }` | 子智能体进展（见 [`robit-rfc-subagent.md`](robit-rfc-subagent.md)）。`phase` ∈ `Started`/`Activity`/`Completed`/`Failed`/`Cancelled`/`Timeout`；`summary` 是一行文本（发送侧已截 200 字符），每个子最多 `MAX_ACTIVITY_EVENTS`(20) 条，超出静默丢弃。**`parent_tool_call_id` 是唯一归属键**——`AgentEvent` 本身不带会话字段，前端靠它把子的活动挂到对应 `subagent` 工具卡片下。子 Agent 自己的 `TextDelta`/`TurnComplete` **从不**出现在本流上（否则会被当成父正文拼接、并把父会话状态打成已空闲）；不渲染子过程的前端可安全忽略 |
 | `ContextInfo { report, mode }` | `/context` 只读自省报告（`Box<ContextReport>`）。**不是模型输出、不写回 history、不占 LLM 往返**，随后必跟一个 `TurnComplete`。不渲染上下文信息的前端可安全忽略 |
 
 **内建命令的处理范式**（详见 [`robit-rfc-context-command.md`](robit-rfc-context-command.md) §5.4）：斜杠命令分三类——**P1 宿主本地处理**（读 agent crate 交出的共享句柄，如 `/model` `/tools` `/skills` `/context`）、**P2 发信号即回**（`/stop` `/cancel`）、**P3 Agent 循环内兜底拦截**（`/exit` `/clear`，以及 `/context` 在宿主原样转发时的兜底）。`message_rx` 只在 `run()` 顶层 `select!` 读取、`run_turn().await` 期间完全不读，因此**不要设计成「发给 Agent 再等回执」**：`/context` 之所以能从 `ContextWatcher` 读，正是为了让它在 Agent 正忙时也即时响应。
@@ -69,12 +70,15 @@ pub struct ToolCall {
 | `skill_triggered` | `name` `description` | `AgentEvent::SkillTriggered` |
 | `async_tool_completed` | `task_id` `tool_call_id` `is_error` | `AgentEvent::AsyncToolCompleted` |
 | `scheduled_task_fired` | `task_id` `title` | `AgentEvent::ScheduledTaskFired`（additive：计划任务触发提示，回合本身走常规帧；见 [`robit-rfc-scheduled-tasks.md`](robit-rfc-scheduled-tasks.md)） |
+| `subagent_update` | `parent_tool_call_id` `subagent_id` `label` `phase` `summary` | `AgentEvent::SubagentUpdate`（additive：子智能体里程碑，不渲染子过程的客户端忽略即可）。`phase` ∈ `started`\|`activity`\|`completed`\|`failed`\|`cancelled`\|`timeout`——snake_case 标签由 `robit-web` 侧映射（`event.rs` 的 `subagent_phase_label`），不是 Rust `Debug` 名，故 agent 侧重命名不会改 wire。`parent_tool_call_id` 是**归属键**：子的活动挂在对应 `tool_call` 卡下，子自己的 `text_delta`/`turn_complete` 从不出现在本流上（见 [`robit-rfc-subagent.md`](robit-rfc-subagent.md) §6.5） |
 | `context_info` | `mode` `report` | `AgentEvent::ContextInfo`（additive：`/context` 只读自省报告。`mode` ∈ `summary`\|`detail`\|`json`；`report` 为 `ContextReport` 原样 JSON——`usage`（三分母 + 占比）、`conversation`（轮次/角色/图片计数）、`breakdown`（九桶，恒等 `usage.estimated_raw_tokens`）、`top_messages`、`compression`、`limits`、`calibration`、`warnings`。宿主也可直接吃 `report` 自绘仪表盘；见 [`robit-rfc-context-command.md`](robit-rfc-context-command.md)） |
-| `confirm_request` | `tool_call_id` `name` `arguments` | 桥内 `request_tool_confirmation` 被调用时推送（非 AgentEvent 投影） |
+| `confirm_request` | `tool_call_id` `name` `arguments` `origin`（可选） | 桥内 `request_tool_confirmation` 被调用时推送（非 AgentEvent 投影）。`origin` 标注**是谁**在要求确认（子智能体 RFC §7）：父 Agent 自己的调用不带该字段（`skip_serializing_if`，帧逐字节不变），子冒泡上来时是 `"subagent a1b2"` 一类标签，客户端据此区分"父在问"与"子在问"——**不得**把来源塞进 `name`（RFC C8）。同一会话可**同时挂多条** `confirm_request`（父批次未完、子的写操作已冒泡，RFC §2 C7），故 UI 与答复一律以 `tool_call_id` 为键 |
 | `turn_complete` | — | `AgentEvent::TurnComplete` |
 | `error` | `message` | `AgentEvent::Error`（Display 文案） |
 
-**确认握手**：客户端收到 `confirm_request` 后经宿主自己的 HTTP 端点把答复送回；宿主调用 `WebBridge::resolve_confirm(tool_call_id, approved)` 唤醒挂起的 `request_tool_confirmation`（Web 路径不使用 `FrontendMessage::ConfirmationResponse`）。responder 被 drop（新请求顶替、`reject_pending_confirms`、桥销毁）一律按**拒绝**处理。
+**确认握手**：客户端收到 `confirm_request` 后经宿主自己的 HTTP 端点把答复送回；宿主调用 `WebBridge::resolve_confirm(tool_call_id, approved)` 唤醒挂起的 `request_tool_confirmation`（Web 路径不使用 `FrontendMessage::ConfirmationResponse`）。responder 被 drop（同一 `tool_call_id` 的重复请求顶替、`reject_pending_confirms`、桥销毁）一律按**拒绝**处理。
+
+待批集合是**按 `tool_call_id` 索引的 map**，不是单槽（子智能体 RFC §2 C7 / §7.1，`bridge.rs` 的 `ConfirmSlot` 别名）。单槽的前提"一个会话 = 一条串行确认流"在子智能体冒泡确认时不成立：子的请求会顶掉父的 responder，把父那一整批工具静默拒绝。现在的语义——`resolve_confirm` 只命中并移除匹配 id 的那一条，id 不存在返回 `false` 且不影响其它等待者（同一 id 因此只能被答复一次）；`reject_pending_confirms` 一次 drain 全部待批并返回"此前是否有待批"。单槽的前提"一个会话 = 一条串行确认流"在子智能体冒泡确认时不成立：子的请求会顶掉父的 responder，把父那一整批工具静默拒绝。现在的语义——`resolve_confirm` 只命中并移除匹配 id 的那一条，id 不存在返回 `false` 且不影响其它等待者（同一 id 因此只能被答复一次）；`reject_pending_confirms` 一次 drain 全部待批并返回"此前是否有待批"。
 
 **消息注入**：用户输入由宿主经 `WebBridge::send_user_text` / `send_message` 注入（内部构造 `FrontendMessage`）；Agent 循环退出后注入返回 `FrontendGone`，宿主应据此降级（如 HTTP 503）。计划任务触发经 `WebBridge::send_scheduled_input`（或把 `WebBridge::schedule_delivery()` 交给宿主自持的 `robit_agent::schedule::Scheduler`）注入 `FrontendMessage::ScheduledInput`——包装后的提示词直达模型，绕过斜杠/技能解析；宿主负责档案落库时标记 `source="scheduler"`。
 

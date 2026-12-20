@@ -1,0 +1,559 @@
+# RFC：子智能体（Subagent）
+
+- 状态：**M0 + M1 已实现**（子智能体核心 + 四前端加臂 + TUI/GUI/Bot 三处宿主接线）；M2（GUI 内嵌渲染、`dump_transcripts`、Web 渲染分支）与 M3（Bot 进度行、`Bubble`、子会话落库 v9）未开工。差异与落地时发现的相邻缺陷见 §13 / §14
+- 日期：2026-12-20（v4：并入实施注记。v3 加 D6；v2 按用户拍板重写，废掉 v1 的 role 体系、`mode` 参数、只读默认、v9 落库方案）
+- 基线：`v0.16.0`（`6b209c8`）
+- 涉及 crate：`robit-agent`（核心）、`robit-ai`（配置位）、`robit-tui` / `robit-gui` / `robit-web` / `robit-chatbot`（接线）
+- 前置阅读：[`docs/roadmap.md`:63](roadmap.md#L63)（本能力的预告）、[`docs/robit-rfc-scheduled-tasks.md`](robit-rfc-scheduled-tasks.md)（共享句柄注入 `ToolContext` 的范式先例）
+
+## 1. 决策记录与目标
+
+### 1.0 用户拍板（2026-12-20，六条，本 RFC 全文以此为纲）
+
+| # | 决策 | 落地方式 |
+| --- | --- | --- |
+| D1 | **只有 background 一种形态，系统固化，不可配置**。主智能体启动子智能体后继续自己的工作；子完成后通知主智能体；主可查询状态；并提供"等待完成"和"终止执行"的工具 | 派发即 `ToolResult::pending` 返回（复用 `async_runner`），无 `mode` 参数、无 `default_mode` 配置。工具面四个：`subagent` / `subagent_status` / `subagent_wait` / `subagent_kill`（§6） |
+| D2 | **不继承主记忆，彻底隔离** | 子的 `MemorySettings.mode = MemoryMode::Off` → `build_memory_section` 返回空串（`memory.rs`:80 已验证），`memory.md` 一字不注入；记忆工具与 `search_history` 从子的工具面剔除（§5.4） |
+| D3 | **子智能体必须有写能力，不是只读** | 子的工具面 = 父工具面镜像 − 排除集（§5.3），`write`/`edit`/`bash` 全在子里可用 |
+| D4 | **能力默认开启** | `enabled` 缺省 `true`。⚠ 这是对仓库"不配置行为逐字节不变"惯例的**有意破例**，影响与补偿见 §1.0 注 + §8 |
+| D5 | **不要角色、不要配置，子就是主能力的一个分身** | 删除 v1 的 `[app.subagent.roles]` 全套。子复用父的 `Arc<LlmClient>`（同模型）、父的 `Arc<SkillRegistry>`（同技能）、父的工具面镜像（同能力）。唯一的差异是**人格提示词**换成子专用模板（§5.5）、**记忆归零**（D2）、**调度不可见**（D6） |
+| D6 | **子不能碰 `schedule_*`，调度任务仅主智能体可用**（2026-12-20 拍板，覆盖 v2 草案里"保留"的推荐） | 四个 `schedule_*` 进 `SUBAGENT_EXCLUDED_TOOLS`（§5.3），且**在 registry 层剔除**而非靠 `ctx.schedule = None`（否则子"看得见但必失败"，`schedule.rs`:30-34）。子想定期复查只能写进报告的建议后续，由主智能体自己登记 |
+
+> **D3 + D4 合起来的必然后果**（必须先对齐再开工）：在 `auto_approve = true` 的宿主（Bot 无人值守是常态）里，一个由提示词驱动的后台子智能体可以**不经任何人工确认直接改文件**——这与父 Agent 现有权限一致，但**并发**且**在用户看不见的时候**发生。v1 靠"只读默认"回避，D3 取消了这个回避。因此本 RFC 把两条措施提到 M1 硬要求：① 确认冒泡（§7，手动模式宿主的子确认要能问到人）；② 并行写的冲突面在工具 description 与 `subagent_status` 里显式暴露（§5.6），把"一个文件集只交给一个写手"作为编排纪律交给主智能体。**不做静默的写锁**（会引入跨 Agent 的文件系统协调，成本远超收益，且假安全）。
+>
+> D4 的另一项代价：所有现存部署的系统提示词都会多出四个工具 schema（约数百 token）与一个新的失败面。可接受，但要在 CHANGELOG 里明写。
+
+### 1.1 问题
+
+Agent 只有一个上下文窗口，而**理解任务**与**执行细节**在窗口里互斥。后者产生大量一次性废文本——读 20 个文件找一处调用点、跑三轮测试看一个失败原因、跨 crate 清点依赖。这些文本进了主上下文就出不去，只能等压缩摘要把它（连同它证明的结论一起）压掉。
+
+子智能体买的东西，按 D1-D5 之后的实际排序：
+
+1. **上下文隔离**：中间过程不进父窗口，父只收到最终报告。
+2. **不阻塞**：派发后父继续做别的事（D1），长耗时调研不再冻结对话。
+3. **并行**：一次派多个互不依赖的方向，父自己收敛。
+4. **分身执行**：把"能自包含验收的一坨活"整包交出去，含写操作（D3）。
+
+**不买**：人格多样性、多智能体对话、DAG 编排。
+
+### 1.2 非目标（本期不做）
+
+- **子→父的正文流式回灌**：子的中间 `TextDelta` 进父 LLM。时序上做不到（C4/C5），且 D1 已让父不等子，价值主要靠报告满足。
+- **角色 / 配置化**：D5 明确不要。除 `enabled` 与（2026-12-20 追加的）`max_parallel` 外，配额仍是编译期常量（§5.6），不是配置项。
+- **子会话落库与 GUI 回放**：需 v9 迁移（C9），推到后续。本期审计只到日志 + 可选 JSONL。
+- **孙智能体**：子的工具面不含 `subagent*`，**结构上** depth 固定为 1，无旋钮（§5.3）。
+- **子智能体互相通信 / 结果共享**：无黑板、无管道。
+- **把 `FrontendMessage::ConfirmationResponse` 死变体启用为主路径**（`agent.rs`:683 注明 reserved）：确认走 Frontend trait（§7），不复活它。
+
+## 2. 硬约束（代码事实，逐条可复核）
+
+设计地基。`v0.16.0` 行号。
+
+| # | 事实 | 锚点 | 推论 |
+| --- | --- | --- | --- |
+| C1 | `AgentEvent` 十个变体**没有一个携带 session / depth / parent 归属字段**，唯一跨事件关联键是 `tool_call_id` | `event.rs`:83-155 | 子的 `TextDelta` 混进父事件流，GUI 会当父正文拼接；**子的 `TurnComplete` 更会把父会话状态打成 ready**（`gui/ui/src/App.tsx`:131 → store 收口）。⇒ 子必须挂独立 `Frontend`，父侧只见**自带归属键的转译事件** |
+| C2 | `Agent::run(mut self, message_rx)` **按值吃 self**、返回 `()`；`run_turn` / `run_agent_loop` / `run_one_step` 全私有，`lib.rs`:25 只导出 `Agent` | `agent.rs`:509 / :747 / :770 / :889 | 没有"驱动一轮"的公开 API。⇒ 子 = 在工具内构造 `Agent::new`（11 参数，:210-222）后把 `run()` **当作一个 future 来 await**，投一条 `UserInput` 开回合；`turn_cancel()`（:454）必须在 `run` 吃掉 self **之前**取走 |
+| C3 | `ToolContext` 构造点全仓库唯一，且不含 `Arc<LlmClient>` / `Arc<RobitConfig>` / `context_config` / `MemorySettings` / `auto_approve` / `turn_cancel` | `agent.rs`:1414-1426；字段表 `tool/mod.rs`:182-222 | 工具手上凑不齐 `Agent::new` 的参数。⇒ 新增运行期共享句柄字段，走 `ToolContext::schedule`（:221，注释已写明"绑定随 context 走、工具保持无状态单例"）确立的范式 |
+| C4 | 一批 tool_calls **串行执行**；父回合执行期间 `run()` 顶层 `select!` **完全不读** `message_rx` / `done_rx` | `agent.rs`:1330 / :1428 / :607-694 | D1 的 background 形态正是为绕开这条而选：派发是**秒返回**的 pending，父不冻结。但 `subagent_wait` 会把父重新按在原地（等待期间用户消息与别的完成通知一律排队）——这是既有缺陷（`docs/roadmap.md`:84 同源），文档必须如实标注 |
+| C5 | `AsyncTaskWork = BoxFuture<'static, ToolResult>`；`done_tx` 容量 **32** 且 `send().await` 会**阻塞生产方**；完成结果只在回合边界经 `handle_async_done` 以 **user 角色**追加通知并唤醒循环 | `async_runner.rs`:32 / :126 / :97-99，`agent.rs`:242 / :1875-1885 / :1897 | 派发路径几乎白送：`ToolResult::pending`（`tool/mod.rs`:135）+ `pending_tasks` 登记 + `query_task` + 回合边界唤醒，**零 Agent 语义改动**。⚠ 子的产出的最终归宿只能是一个 `ToolResult`（文本 + 可选图），别的都要另想办法 |
+| C6 | 每次调用新建的 `cancel_token` 只对**已登记进 `pending_tasks`** 的任务有效（`handle_cancel_all` / `handle_cancel_task` 只 drain 那张表）；同步工具的 token **无人触发**，`tool/*.rs` 里**零处轮询** | `agent.rs`:1412 / :1442-1456 / :1902-1929，`docs/roadmap.md`:90 | background 派发走 pending 路径 ⇒ 子在 `pending_tasks` 里，**这条取消路是通的**。`subagent_kill` 不需要它（工具自己持有句柄，§6.4），但 `subagent_wait` 需要**回合级**令牌才能被 `/stop` 掐断 ⇒ C6 升级为 M1 前置项（§9 M0） |
+| C7 | 确认通道**隐含"一个会话 = 一个 Agent = 一条串行确认流"**：Web 是**单槽**（新请求顶掉旧 responder ⇒ 旧等待者判为拒绝）；Bot 的回复寻址是"该 chat 第一个前缀匹配"，且关键词命中即 `return`（消息根本进不了 Agent）；GUI 等待**无超时** | `bridge.rs`:28 / :210-213，`confirmer.rs`:191-194，`manager.rs`:438-444，`gui/frontend.rs`:127 | **D3 + D1 让这条从"可延后"变成 M1 阻塞**：子可写 ⇒ 子会触发确认；子与父并发 ⇒ 同一会话可能同时挂 2 条以上待批。三处都撞：Web 顶掉父的、Bot 答错对象、GUI 无限等。⇒ §7 三处必修 |
+| C8 | GUI 的 `requires_confirm` 是**硬编码工具名白名单** `matches!(name, "bash"\|"write"\|"edit")`，与 `ToolRegistry` 不同源 | `gui/frontend.rs`:51-54 | 子转发 `bash`/`write`/`edit` 时**恰好命中**该名单，按钮能渲染 ⇒ C8 **不再阻塞**子智能体 M1（v1 里它阻塞，因为 `subagent` 自身要确认）。但它仍是既有 bug：`generate_image`（`generate_image.rs`:167）、`forget`（`memory.rs`:370）、`schedule_create` / `schedule_edit`（`schedule.rs`:120 / :282）都返 `true` 而不在名单里 ⇒ GUI 死等。列为"顺带修"（§9 M0） |
+| C9 | `sessions` 表无 parent 列，`CURRENT_SCHEMA_VERSION = 8`，活跃唯一索引 `(chat_id, source, namespace)`；`load_chat_messages` 按 session 全量取回、**不按 source 过滤** | `storage.rs`:85 / :272-282 / :301-303 / :1001 | 子轨迹一旦写进父 `session_id` 就会永久重放进父上下文并污染 `/context` 计量与 FTS。⇒ 本期**不落库**，日志 + 可选 JSONL 代审计 |
+| C10 | `ToolRegistry` 存的是 `HashMap<String, Box<dyn Tool>>`，只有 `register` / `register_boxed` / `tool_names` / `contains` / `execute` / `requires_confirmation`，**没有移除或子集方法**；`Box<dyn Tool>` 不可 Clone | `tool/mod.rs`:241-243 / :253-273 | D5 要"镜像父能力再减几项"，`create_tools_from_config_with` 重建那条路**会丢宿主自己追加的领域工具**（`BootstrapOptions.extra_tools` 在宿主手里，重建方无从得知）。⇒ 唯一干净解：`Box<dyn Tool>` 改 `Arc<dyn Tool>`（对 API 无破坏：`register_boxed(Box)` 内部 `Arc::from`），再加 `mirror_excluding(&self, &[&str])`。这就是 §5.2 |
+| C11 | `Arc<dyn Frontend>` 隐式 `+ 'static`；`Tool: Send + Sync`；`Arc<ToolRegistry>` **跨会话共享**，工具实例是全局单例 | `agent.rs`:124 / :212，`gui/state.rs`:284（`Arc::clone(&self.tool_registry)` 喂每个会话），`chatbot/manager.rs`:1268 | 子的一次性状态（累积正文、步数、收口通道）**绝不能存在工具 `&self` 上**，必须全在 `execute` 内构造的局部结构 + 共享注册表里。标识用 `ctx.tool_call_id`（每调用唯一） |
+
+## 3. 总体架构
+
+一句话：**子智能体 = 一个被当作 async 工具任务来跑的完整 `Agent` 实例**，它是父能力的分身（同模型、同技能、同工具面 − 排除集），但历史、记忆、人格、取消令牌全独立。
+
+```txt
+用户 ─▶ 父 Agent.run()  ◀─ select!{ message_rx | done_rx }   ← 回合边界才轮询（C4）
+          │ 第 k 步：LLM 调 subagent(task="…", label="…")
+          ▼
+   execute_tool_calls（agent.rs:1330 串行）
+          │ ToolContext{ subagent: Some(SubAgentContext), turn_token: <回合令牌> }   ← C3 新增
+          ▼
+ ┌──────────────────── SubAgentTool.execute（必须 <50ms 返回）────────────────────┐
+ │ 1 闸：Semaphore::try_acquire_owned(max_parallel=4)  失败→ 立即错误回 LLM        │
+ │ 2 建子：Agent::new(                                                             │
+ │     llm_client = Arc::clone(父)          ← D5 同模型                            │
+ │     tools      = 父 registry.mirror_excluding(EXCLUDED)  ← D3+D5+C10            │
+ │     skills     = Arc::clone(父)          ← D5 同技能                            │
+ │     frontend   = Arc<SubAgentFrontend>   ← C1/C7 独立出口                       │
+ │     auto_approve = 父的 auto_approve     ← §7 确认策略即继承                     │
+ │     memory     = MemorySettings{ mode: Off }   ← D2 彻底隔离                    │
+ │     custom_prompt = SUBAGENT_PROMPT      ← D5 唯一差异                          │
+ │   )                                                                             │
+ │ 3 取 child.turn_cancel()（C2：必须在 run 吃 self 前）                           │
+ │ 4 async_runner.submit(work = 驱动子的整段 future, cancel = ctx.cancel_token)    │
+ │   → ToolResult::pending("已启动 subagent <id>…")  ← D1 派发即返回               │
+ └─────────────────────────────────────────────────────────────────────────────────┘
+          │                                       ┌──── 同一个 work future 内 ────┐
+          ▼                                       │ run_fut = child.run(rx)  ← 不  │
+   父 LLM 继续输出 / 派更多子 / 结束回合            │   spawn：丢弃 run_fut 即触发    │
+          │                                       │   Agent::Drop 的级联取消        │
+          ▼                                       │ select!{ 完成 | kill | 超时 }   │
+   ┌── SubAgentFrontend（子的唯一出口）──┐          └───────────────────────────────┘
+   │ TextDelta    → 累积，不外发（C1）    │                 ▲ 子的终局 ToolResult
+   │ ToolCall*    → 里程碑转译            │                 │
+   │ TurnComplete → 定稿报告 + 通知 waiter │                 ▼
+   │ 确认         → 冒泡父前端（§7）      │   handle_async_done：以 user 角色追加
+   └─────────────────────────────────────┘   "[后台任务完成通知]" + 唤醒父 LLM
+             │ 转译后：                        （subagent 家族的结果在此**改写措辞**
+             ▼   父前端渲染                       为子智能体口径，见 §6.1 注）
+   AgentEvent::SubagentUpdate{ parent_tool_call_id, subagent_id, … }
+```
+
+## 4. 方案选择的根据（为什么是这个形状）
+
+**子智能体是一个 `Agent`，不是一个会话类型，也不是一个新的前端。** D5 说"分身"——分身在代码上只能是"再开一个同样配置的 Agent 实例"。而 C2 把"另写一份回合循环"和"借用父 Agent 驱动一轮"两条路都堵死了：`run()` 吃 self 且不返回、`run_turn` 私有。
+
+剩下的做法里，**把 `child.run(rx)` 当作 select 的一个分支来 await** 是最优的：
+
+- 复用整条主循环 ⇒ 子的压缩、重试、`max_steps`、取消检查点、`Drop for Agent` 级联**全部自动生效**，一行不用重写。
+- 不 `tokio::spawn` ⇒ **取消即 drop**，没有孤儿任务。这点很关键：`async_runner.submit` 的 `biased; select!`（`async_runner.rs`:97-99）在取消时是**直接 drop 掉 work future** 的，若我们把子 spawn 出去了，drop 只发生在外层，子的任务会在后台继续跑并且没人再读它的 `message_rx`。留在同一个 future 里，drop 就落到 `Agent` 身上，`Drop for Agent`（`agent.rs`:1932）会自己收拾。
+- 不制造第三份回合循环。反面教材就在同一个文件里：`run_skill_turn`（`agent.rs`:1716）自己另写了一份 `for` 循环，于是**绕过了** `run_agent_loop` 的 `turn_cancel.begin()/end()` 配对（:771/:775），导致技能回合既停不下、回显还骗人——`docs/roadmap.md`:95-99 已为此记过账。
+
+被否决的两条：
+
+| 路线 | 内容 | 为什么否 |
+| --- | --- | --- |
+| B 宿主会话树 | 宿主 spawn 一个兄弟会话，`subagent` 工具只投任务、宿主把结果当新回合注回 | 与"chat ↔ Agent 一对一"正面冲突（Bot 的确认、typing、限流、落库全绑 `chat_id`），要改的是各前端的会话身份层而不是加个工具；结果回收退化成回合注入，`subagent_wait` 拿不到返回值。**成本 ≫ 收益** |
+| C 重建子的 ToolRegistry | 用 `create_tools_from_config_with(config, …)` 现造子的面 | 会**丢掉宿主经 `BootstrapOptions.extra_tools` 追加的领域工具**（那份清单在宿主手里，重建方无从得知），"分身"就不完整。C10 的 `Arc` 化 + `mirror_excluding` 才是真镜像 |
+
+## 5. 详细设计
+
+### 5.1 `SubAgentContext`：运行期共享句柄
+
+```rust
+/// 由 Agent 在构造 `ToolContext` 时注入（`agent.rs`:1414 加一行）。
+/// 字段全为廉价 clone（内部 Arc / 原子量），一次构造随父 Agent 存活。
+#[derive(Clone)]
+pub struct SubAgentContext {
+    /// 子的 LLM：D5 分身 = 与父同一个 Arc<LlmClient>。
+    pub parent_llm: Arc<LlmClient>,
+    /// 父的工具注册表句柄，用于 mirror_excluding（C10）。
+    pub parent_tools: Arc<ToolRegistry>,
+    pub skills: Arc<SkillRegistry>,               // D5：同一份技能面
+    pub frontend: Arc<dyn Frontend>,              // 只用于转译进展 + 冒泡确认（§7）
+    pub working_dir: PathBuf,
+    pub memory_dir: PathBuf,
+    pub context_config: Option<ContextConfig>,    // 父的 [app.context] 原样透传
+    pub context_window: Option<u64>,
+    pub supports_images: bool,
+    /// **确认与自动批准的总闸**：直接继承父 Agent 的 auto_approve（§7）。
+    pub auto_approve: bool,
+    pub group: Arc<SubAgentGroup>,                // 配额 + 注册表 + 深度常量
+    // 注意：**没有** schedule 字段——子的 Agent 一律不接 with_schedule（D6 的第二层兜底，§5.3）。
+}
+```
+
+`ToolContext` 新增两字段（构造点 `agent.rs`:1414 各加一行）：
+
+```rust
+pub subagent: Option<SubAgentContext>,   // None = 宿主未启用，四个工具不注册
+pub turn_token: CancellationToken,       // 本回合取消令牌（C6，解 subagent_wait 的停不住）
+```
+
+`Agent` 侧只需一个 `pub fn with_subagent(mut self, ctx: SubAgentContext) -> Self`（与 `Agent::with_schedule`（`agent.rs`:320）同形），并幂等追加系统提示词 subagent 段（复用 `SCHEDULE_PROMPT_SECTION`（:194-206）的写法）。
+
+> **构造入口有两处**：`Agent::new`（`agent.rs`:210，TUI `main.rs`:139 / GUI `state.rs` 走这条）与 `Agent::with_history`（:338，Bot `manager.rs`:1266 走这条）——两处各自建 `done_rx` 与 `TaskRegistry`（:242 / :414）。把子句柄做成**链式 builder**（而非再加一个构造参数）正是为了不在这两处各写一遍：`docs/roadmap.md`:98 已经为"两份实现各自漂移"付过学费（`max_steps` 裸字面量在第二份里独立存在了很久）。
+
+> 不用现成的 `extensions: HashMap<String, Arc<dyn Any>>`（C3 的另一条既有路子）：那要求每个宿主各写一份注入（GUI/TUI 传的是空 map），消费端还要 `downcast`；而 `schedule_*` 已确立"专用字段 + `Option` 门控"的先例。同一件事在仓库里有两种做法时按先例走。
+
+`SubAgentGroup` 是 `status` / `wait` / `kill` 三个工具与派发路径**共用的唯一状态源**（否则三者会各看一份真相，正是本仓库反复踩过的"两份实现各自漂移"）：
+
+```rust
+/// 与 TaskRegistry 同构（task_registry.rs:10-13 的纪律：std::sync::Mutex，
+/// 只做纯 HashMap 读写，**持锁绝不跨 .await**）。随父 Agent 存活，跨会话无关。
+pub struct SubAgentGroup {
+    children: Mutex<HashMap<String, RunningChild>>,
+    slots: Semaphore,                       // MAX_PARALLEL_SUBAGENTS（§5.6）
+}
+struct RunningChild {
+    label: String,
+    turn_cancel: TurnCancel,                // C2 在 run 吃 self 前取的——kill 就靠它（§6.4）
+    state: watch::Receiver<SubAgentState>,  // wait 订阅它（§6.3）
+    claimed: Arc<AtomicBool>,               // 与 handle_async_done 的去重 CAS
+}
+/// watch 里流转的状态：running(步数/当前工具/touched_paths) | completed(report)
+/// | failed | cancelled | timeout。已完成记录保留到父 Agent 结束（上限 20 条，
+/// 满了淘汰最旧的已完成项，**在途项永不淘汰**——口径同 feishu 的 prune_by_age）。
+pub struct SubAgentState { … }
+```
+
+### 5.2 `ToolRegistry`：`Arc` 化 + 镜像子集（C10）
+
+```rust
+/// Box<dyn Tool> → Arc<dyn Tool>：对调用方零破坏——`register` / `register_boxed`
+/// 签名不变（内部 `Arc::from(box)`），`BootstrapOptions.extra_tools: Vec<Box<dyn Tool>>`
+/// 也不变。换类型的唯一目的就是让"镜像父的工具面"这件事可行（C10）。
+pub struct ToolRegistry {
+    tools: HashMap<String, Arc<dyn Tool>>,
+}
+
+impl ToolRegistry {
+    /// 浅拷贝除 `excluding` 外的全部工具句柄。**共享同一批工具实例**——
+    /// 工具本就无状态（C11），共享是对的，省掉整套克隆协议。
+    pub fn mirror_excluding(&self, excluding: &[&str]) -> ToolRegistry
+    pub fn requires_confirmation(&self, name: &str) -> bool   // 既有方法，不改
+}
+```
+
+配套回归测试：`mirror_excluding` 后 `tool_schemas()` 的名字集合 = 父集合 − 排除集，且**宿主 extra_tools 在里面**（这是 C10 否掉路线 C 的直接证据）。
+
+### 5.3 排除集：子拿不到什么（D2/D5/D6 + 防递归）
+
+```rust
+/// 子的工具面 = 父 registry 镜像 − 本表。13 件，分四组：
+pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
+    // ① 分身边界：结构上无孙（§1.2）
+    "subagent", "subagent_status", "subagent_wait", "subagent_kill",
+    // ② D2 记忆隔离：不许读写长期记忆
+    "memorize", "recall", "forget", "list_memories",
+    // ③ 跨会话泄漏：读的是共享 SQLite
+    "search_history",
+    // ④ D6 调度专属主智能体：持久副作用不得由一次性分身埋下
+    "schedule_create", "schedule_edit", "schedule_list", "schedule_view",
+];
+```
+
+- **深度是结构性的，不是提示词**：子里没有 `subagent`，所以"别再派子"这条纪律压根不需要写——LLM 撞不到墙。这是唯一可靠的防失控闸（提示词约束挡不住一个想解决问题的模型）。
+- `write` / `edit` / `bash` **保留**（D3）。`generate_image` / `read_image` 保留（是能力，不是隔离面）。`query_task` 保留——但要写清：子的 `TaskRegistry` 是子 `Agent::new` 里新建的（`agent.rs`:244），所以子只能看见**自己**的后台任务，看不见父的，也看不见兄弟的。这条不是泄漏，是隔离，但会被误读成 bug，文档要提前说。
+- **`schedule_*` 全部剔除（D6）**：调度任务只有主智能体能建、能改、能看。这不是"分身不配"，而是**语义与归属两处错位**：
+  - **语义**：`schedule_create` 登记的是一个会**活过本次子任务**的定时器，而子是一次性的、且其 prompt 在触发时没有任何对话上下文可依赖（计划任务 RFC §7.1 明确要求"自包含"，正是为常驻会话设计的约束，套到一个随时可被 kill 的分身上不成立）。
+  - **归属**：`ScheduleBinding` 的文档写得很直白——它在创建时"**fills … the `this_session` delivery target**"并"scopes every CRUD query"（`schedule/mod.rs`:109-111，字段见 :113-122）。也就是说子若拿到父的绑定，建出来的任务**会投递进父会话**：一个调研子能在用户毫不知情的情况下，往那条对话里预定未来的输入。这是 D1 的"完成后通知"之外的一条**回注通道**，必须堵掉。
+  - 读侧（`list` / `view`）一并剔除：子没有理由知道本会话有哪些定时器，而"顺手看一眼再决定"正是模型会做的事。
+  - ⚠ **必须在 registry 层剔除，不能靠不注入句柄**（这条最容易实现错）：子的 `Agent` 若不调 `with_schedule`，`ctx.schedule` 自然是 `None`——但工具实例仍在镜像来的 registry 里，schema 照旧发给模型，调用时才被 `sched_ctx()` 挡下并返回 `"Scheduled tasks are not available in this session…"`（`schedule.rs`:30-34）。那是**看得见、必失败**的最坏形态：白占 schema token、模型以为配错而重试、错误文案还会误导它去"换个会话"。所以真正的闸门是 `mirror_excluding`；不注入 `with_schedule` 只是**第二层兜底**（万一日后有人往排除表里手滑删了条目，子仍然动不了父的定时器）。两层都在，但职责不同，实现时别只做后者。
+  - 由此得一条通用纪律：**凡不该让子拥有的能力，进 `SUBAGENT_EXCLUDED_TOOLS`；不要指望"少注一个句柄"等于禁用**。§5.4 的记忆工具隔离同理。
+  - 连带影响：子若判断"这事该定期复查"，只能写进报告的**建议后续**，由主智能体决定并自己登记（§5.5）。
+
+### 5.4 记忆隔离的具体口径（D2）
+
+三处同时归零，缺一处都不算"彻底隔离"：
+
+1. **注入面**：`MemorySettings { mode: MemoryMode::Off, dir: 子的私有目录 }` → `build_memory_section` 对 `Off` 返回 `String::new()`（`memory.rs`:80 已验证），`memory.md` 与日期文件**一个字都不进**子的 system prompt。
+2. **写工具面**：`SUBAGENT_EXCLUDED_TOOLS` 含四件记忆工具（§5.3）——注意这是**必须**的：D4 之后 `memory_mode = "tools"` 的部署里，父有这四个工具，镜像会原样带过去。
+3. **人格面**：`custom_prompt` 用子模板 ⇒ `PromptBuilder::with_custom_prompt`（`prompt.rs`:47）**绕过 `AGENTS.md` 查找**，父的项目约定不再进子（这是刻意的：那些约定是写给"和用户对话的那个助手"的）。连带后果是**子也拿不到宿主经 `system_prompt` / `system_prompt_file` 注入的人格**（H6），对纯工具型分身是对的，若某天要"分身的分身仍带人格"，那是新需求，另拍。
+
+> 仍**保留** `Arc<SkillRegistry>`（D5 同技能面）：技能是提示词模板，不是会话状态，不构成记忆泄漏。但 `build_system_prompt`（`prompt.rs`:118-149）会把技能清单追加进子 prompt，而清单是按**父**的工具面校验的——子可能"看见一个自己调不动的技能"。M1 的处置：在子模板里显式声明其被裁剪的工具面（§5.5），并留 §11 待拍。
+
+### 5.5 子的 system prompt（内置常量，不可配）
+
+`SUBAGENT_SYSTEM_PROMPT`，与 D2/D3 的三条纪律：
+
+- 「你是被主智能体派来独立完成一项任务的**子智能体**。你没有对话历史，看不到用户，**用户不会回答你**——需要授权的操作被拒绝时，不要重试，把它写进报告的"需授权清单"。」
+- 「你的**最后一条消息就是交付物**，写给一个只能看见你这段输出的同事：结论、依据（精确到 `文件:行` 或命令输出）、你没做完的部分、以及需要上级授权的操作。」
+- 「你的工具面是主智能体的子集：**不能派子智能体**、没有长期记忆工具、不能查历史、**不能建或改计划任务**（调度归主智能体独占，D6）。要什么给不了，就在报告里说明缺什么；判断"这事以后该定期复查"，把它写进报告的"建议后续"，由主智能体决定。」
+
+### 5.6 配额：常量为主，`max_parallel` 唯一可配（D5 + 2026-12-20 追加）
+
+| 项 | 值 | 依据 |
+| --- | --- | --- |
+| `max_parallel`（**可配**） | 缺省 4，硬上限 16 | 与 `done_tx` 容量 32（`agent.rs`:242）相关：每个子终局发一条，留出余量给别的异步工具与多轮派发。真堆满了生产方 `send().await` 会**阻塞**（`async_runner.rs`:126），drain 只有 5 秒窗口（`agent.rs`:714-715），后果是结果按"永久丢失"记 error（:131-136）。**封顶而非照办**正是因为"配一个会静默丢结果的数"不如钳住并 WARN。`0` 视为未配置（0 = 注册了四个工具却一个都不能用，几乎肯定是笔误；要停用请用 `enabled = false`）。语义是**每 Agent 实例**（每会话/每 chat），进程内上界 = 活跃会话数 × 该值 |
+| `SUBAGENT_TIMEOUT` | 900s（常量） | 单子墙钟上限；到点 kill 并产超时报告 |
+| `MAX_REPORT_BYTES` | 16 KiB（常量） | 报告自截上限，**先于**父的 `max_output_bytes`（默认 50 KiB，`bootstrap.rs`:311-313）生效——子报告是结论，被通用截断从中间削掉是最坏结局 |
+| `MAX_ACTIVITY_EVENTS` | 20（常量） | 每子里程碑条数上限，超出静默丢，末条写"…还有 N 步" |
+| `MAX_STEPS` | 继承父 `[app] max_steps` | 不另设：分身语义优先 |
+
+> **配套硬规则**：所有面向模型的文案（配额拒绝原因、`subagent_status` 的"并发上限 N"）必须读 `SubAgentGroup::capacity()`（生效值），**不许**读常量。理由很直白：把额度配成 2 之后还告诉模型"已达上限（4）"，等于用一个假数字指导它的下一步决策。这条有变异验证兜着（§13-15）。
+
+> **不引入并行写文件锁**。D3 的多子并写同一文件是真实风险，但真解需要跨 Agent 的文件级协调（且会给"假安全"）。M1 的做法是把冲突面**暴露**出来：子的 `write`/`edit` 目标路径记进子状态（§6.2），`subagent_status` 显示每个在途子"已触碰：a.rs, b.rs"，工具 description 明写「同一批文件只交给一个子智能体；需要串就等」。把编排责任交回主智能体，而不是 harness 里藏一个会死锁的锁。
+
+## 6. 工具契约（四个，全部免确认，全部系统工具）
+
+注册纪律：`[app.subagent] enabled` 为真（**缺省真**，D4）时注册四个工具，**不受 `enabled_tools` 白名单影响**（`bootstrap.rs`:334-372 的既有系统工具口径）。`enabled = false` 时四个都不注册，LLM 完全看不见。
+
+### 6.1 `subagent`（派发）
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `task` | string | 是 | **自包含**任务描述。子看不见当前对话，一切背景、涉及路径、判定标准、期望返回形式都要写进来 |
+| `label` | string | 否 | 一句话说明，用于事件、状态表与日志；缺省取 `task` 首行（截 60 字符） |
+
+- 无 `mode`（D1 固化 background）、无 `role`、无 `model`（D5）。
+- `requires_confirmation()` = **`false`**：派发本身不改任何东西，真正的闸是子里那些需要确认的写操作（§7）。给派发再叠一层弹窗，与 D4「默认开启」的意图相反。
+- `supports_async()` = `true`（`tool/mod.rs`:66 的 UI 提示位）。
+- 返回 `ToolResult::pending("已启动子智能体 <id>（label）。完成后我会收到通知。", task_id)`。
+- **终局通知的措辞**：子的结果沿 `handle_async_done` 回灌，那里的通知模板是 `"[后台任务完成通知] task_id=… (工具: …)"`（`agent.rs`:1875-1878）。M1 要让它对 LLM 更好读：在该模板前加一臂——`tool_name == "subagent"` 时改渲染 `"[子智能体 <id> 完成]"` + 报告，**这是 `handle_async_done` 唯一的改动**，一处、两个 match 臂，不动其它语义（仍 user 角色、仍唤醒循环）。不做也不会错，做了主智能体的可读性明显更好。
+- 配额耗尽：返回**错误**（不是排队），文案直接给下一步指令：「4 个子智能体在途，上限 4。先 `subagent_wait` 等其一完成，或 `subagent_status` 看进度。」——排队会让父误以为派发成功了。
+
+### 6.2 `subagent_status`（查询，D1 明要）
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `subagent_id` | string? | 省略 = 列出本会话全部子（在途优先，已完成按完成时序，最多 20 条） |
+
+输出每行：`id · label · 状态(running/completed/failed/cancelled/timeout) · 已用时 · 步数/工具数 · 当前工具 · 已触碰文件(前 5 个) · 报告摘要或错误首行`。
+
+数据来自 §5.1 的 `SubAgentGroup`（唯一状态源）。`subagent_status` 比现成的 `query_task` 多给的是：label、当前工具、步数进度、**已触碰文件**。父 LLM 靠"已触碰文件"判断两个子会不会撞车（§5.6 末注）。
+
+### 6.3 `subagent_wait`（等待完成，D1 明要）
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `subagent_id` | string? | 等一个 |
+| `all` | bool | 等全部在途子（与 id 互斥；都给 = 参数错误） |
+| `timeout_secs` | int? | 缺省 `SUBAGENT_TIMEOUT` 剩余量，上限同 |
+
+- 返回：完成子智能体的**完整报告**（等价于它回灌进历史的那份），多 id 时逐份拼接。
+- **实现要点（C4）**：`wait` 必须自己 await `SubAgentGroup` 里的 per-task `watch::Receiver<SubAgentState>`，**不能**等 `done_rx`——`done_rx` 只在父 `run()` 顶层 select 被读，而此刻父正卡在工具里，永远不会读。等 `watch` 才是对的。
+- **重复交付的去向**（必须定死，否则同一份报告进历史两次）：`RunningChild.claimed: Arc<AtomicBool>`。`subagent_wait` 取到报告时 `swap(true)`；work future 结束时若 `claimed` 已为真，就返回 `ToolResult::success("结果已经 subagent_wait 交付，勿重复")` 这样的**短占位**而不再是整份报告。反向也成立：`wait` 超时/被取消而没 `claim`，通知照常回灌，一次不多一次不少。CAS 保证**恰好一条路径**携带全文。
+- **代价要写进 description**：等待期间父回合停住，用户的新消息、`/stop` 之外的交互、其他后台任务的完成通知全部排队（C4）。`/stop` 本身能生效，靠的是 `turn_token`（C6→M0）。
+
+### 6.4 `subagent_kill`（终止，D1 明要）
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `subagent_id` | string | 单个 |
+| `all` | bool | 终止全部在途子 |
+
+- **不走 `FrontendMessage::CancelTask`**——那条路只在 `run()` 顶层 select 被读（`agent.rs`:671），而 `subagent_kill` 正是在 select 分支**内部**执行，消息只会排队到回合结束，杀不动。正确做法：`SubAgentGroup` 里存着每个在途子的 `TurnCancel` 句柄（C2 取的），工具**直接** `.cancel()` 它。
+- 子的主循环在检查点（`agent.rs`:792 step 边界 / :1055 逐 chunk）退出 ⇒ **不会留悬空 `tool_calls`**（既有归档纪律：已流出正文保留、未执行 tool_calls 丢弃，`docs/roadmap.md`:87）。
+- 终局：work future 产出 `ToolResult::error("子智能体 <id> 已被终止")` + 已获得的部分文本；状态置 `cancelled`；`subagent_wait` 若正在等它，立刻返回该终局。
+- 配额位（`Semaphore` permit）随 work future 结束释放，`kill` 不泄漏额度。
+
+### 6.5 事件：`AgentEvent::SubagentUpdate`
+
+```rust
+/// 子智能体进展。**唯一**合法的父子可见性通道——`AgentEvent` 不带会话归属（C1），
+/// 故本变体自带 `parent_tool_call_id` + `subagent_id` 作关联键，前端据此把子的
+/// 活动挂到对应的 `subagent` 工具卡片下。不渲染子过程的端可安全忽略本事件
+/// （与 `ScheduledTaskFired` 同纪律，`event.rs`:133-137）。
+SubagentUpdate {
+    parent_tool_call_id: String,
+    subagent_id: String,
+    label: String,
+    phase: SubagentPhase,   // Started | Activity | Completed | Failed | Cancelled | Timeout
+    summary: String,        // 一行，可直接显示；构造期截 200 字符
+},
+```
+
+```rust
+/// 子的唯一出口。**每个子任务一个实例**（在 execute 内现造，C11：工具实例是跨会话
+/// 全局单例，任何 per-run 状态都不能挂在工具 `&self` 上）。
+struct SubAgentFrontend {
+    parent_frontend: Arc<dyn Frontend>,
+    parent_tool_call_id: String,   // 归属键（C1）：父那次 subagent 调用的 id
+    subagent_id: String,
+    label: String,
+    auto_approve: bool,            // §7 冒泡策略 + §6.5 是否转发 ToolCallRequested
+    text: Mutex<String>,           // 子的 TextDelta 累积 → 报告正文
+    thinking: Mutex<String>,       // 仅 dump_transcripts 用
+    steps: AtomicUsize,
+    tool_calls: AtomicUsize,
+    touched_paths: Mutex<Vec<String>>,  // §6.2 冲突可见性
+    activity_tx: mpsc::Sender<String>,  // 里程碑，try_send 满即丢
+    state_tx: watch::Sender<SubAgentState>,  // §6.3 wait / §6.4 kill / §6.2 status 都读它
+    claimed: Arc<AtomicBool>,            // §6.3 与 handle_async_done 的去重 CAS
+}
+```
+
+`SubAgentFrontend::on_event` 的逐臂处置（把"子会发什么"钉成定义，不留未定义行为）：
+
+| 子事件 | 处置 |
+| --- | --- |
+| `TextDelta` | 累积进 `text`；**不转发父**（C1） |
+| `ThinkingDelta` | 累积进 `thinking`，默认丢弃，仅 `dump_transcripts` 落盘；它本身 display-only（`event.rs`:87-94），无结束标记，靠 `TurnComplete` 收口 |
+| `ToolCallRequested` | 步数计数 + 里程碑一条（工具名 + 参数首行摘要）+ 记 `touched_paths`（`write`/`edit`/`bash` 的路径参数）→ 供 §6.2 冲突可见。**手动模式额外原样转发**，见下条 |
+| `ToolCallResult` | 里程碑一条（带 `is_error`）；`result.images` **不跨层搬运**（只记数量与标签）——子的工具图混进父的多模态消息是未定义语义 |
+| `TurnComplete` | **收口**：定稿报告 → `watch::send(Completed)` → 若未 `claim` 则由 `handle_async_done` 交付；**绝不转发父**（C1，否则 GUI 把父会话打成 ready） |
+| `Error` | `watch::send(Failed)`；错误文本进报告 |
+| `SkillTriggered` / `AsyncToolCompleted` / `ScheduledTaskFired` / `ContextInfo` | 里程碑一行，不转发 |
+
+**确认卡片的前置（一处不得想当然）**：`GuiFrontend::request_tool_confirmation`（`gui/frontend.rs`:113-137）只往 map 里塞一个 `oneshot`，**自己不发任何事件**——React 的 Allow/Deny 按钮条靠的是先到的 `ToolCallRequested` 卡片（`App.tsx`:86-88 按 `requires_confirm` 把卡片置为 `awaiting_confirmation`，`ToolCard.tsx`:172 才渲染按钮）。所以子的 `ToolCallRequested` 若一律不外发，手动模式下子的写操作会**弹不出可点的卡**。规则：**`auto_approve = false` 时原样转发子的 `ToolCallRequested`**（`tool_call_id` 是 UUID，与父的不撞；GUI 的卡片键是 `session_id:tool_call_id`，天然分桶）；`auto_approve = true` 时只转里程碑，不给会话列表灌噪声。代价：手动模式下父的消息流里会出现属于子的工具卡片——**这是有意的**，用户要能看见"谁在要求改我的文件"，紧邻的 `SubagentUpdate{label}` 提供归属。TUI 的 Y/N 提示不依赖卡片存在（`tui/main.rs`:301-304 直接设 `input_mode`），转发只为观感一致。
+
+**转译纪律**：只转里程碑不转正文；每子 ≤ `MAX_ACTIVITY_EVENTS` 条；`activity_tx` 用 `try_send` **满即丢**——UI 落后绝不得反压子（子可能跑十几分钟，父的 event channel 满时会挂住整条链，见 `tui_frontend.rs`:23 的 `send(event).await` 与 `tui/main.rs`:130 的容量 64）。
+
+新变体要加臂的 exhaustive match（编译会逐个报，这是好事）：`tui/app.rs`:159、`gui/frontend.rs`:36、`chatbot/frontend.rs`:738、`robit-web/event.rs`:82、`agent.rs` 测试桩。
+
+## 7. 确认：D3 让这节变成 M1 阻塞
+
+子可写 ⇒ 子会触发 `requires_confirmation`（`write`/`edit`/`bash` 全是）。D1 让父子并发 ⇒ 同一会话可同时挂多条待批。C7 的三处隐含假设全部撞上。
+
+**总策略（一个都不新增配置）**：子的确认姿态 = **继承父 Agent 的 `auto_approve`**（`SubAgentContext.auto_approve`，§5.1）。
+
+- 父 `auto_approve = true`（Bot 无人值守常态）⇒ 子也 `auto_approve = true`，`agent.rs`:1369 直接短路，不问、不卡。**与父同权限同风险**，这正是 D3「分身」的语义。
+- 父 `auto_approve = false` ⇒ 子的确认**冒泡给同一个真人**。技术上成立：Agent 是在 `agent.rs`:1375 直接 `await` `self.frontend.request_tool_confirmation()`，**不经过 `message_rx`**，而子的 `SubAgentFrontend` 转手调父前端，所以卡住的是子自己，父的循环不受影响（父此刻在 `run()` 顶层 select 里正常读消息，D1 的 background 正是这点救回来的）。
+- 冒泡时**必须带上来源**，否则用户看到一条"bash 需要确认"却不知道是谁在问。做法：`ToolCallInfo`（`tool/mod.rs`:230-234）加 `pub origin: Option<String>`（值如 `"subagent a1b2"`），**不要改 `name` 字段**——GUI 的 `matches!(name, …)`（C8）与工具卡片图标都依赖它。
+
+### 7.1 三处必修（M0，逐条对 C7）
+
+| 端 | 现状 | 必修 |
+| --- | --- | --- |
+| `robit-web` | `ConfirmSlot = Arc<Mutex<Option<PendingConfirm>>>`（`bridge.rs`:28），注释 :24-27 明写"单槽，替换即把旧 responder drop 掉 ⇒ 旧等待者判为 deny" | 改成 `HashMap<tool_call_id, PendingConfirm>`；`resolve_confirm(id, approved)`（:208-218）**已经按 id 匹配**，改动面很小。**不改的后果**：子的确认把父的顶掉，父那一批工具被静默拒绝 |
+| `robit-chatbot` | `check_confirmation_response` 取"该 chat **第一个**前缀匹配"（`confirmer.rs`:191-194），且 `handle_message` 关键词命中即 `return`（`manager.rs`:438-444） | 确认文案加短序号（`format_confirmation_prompt`，`confirmer.rs`:241-244 现只印"工具/参数/N 秒内有效"）：`⚠️ 需要确认 [3/4] · 子智能体 a1b2 · bash`；回复寻址扩为 `确认` = 最早一条（FIFO，兼容旧行为）、`确认 3` = 按序号、`确认 <id前缀>` = 按 id。**不改的后果**：父子同时待批时答错对象，且答"确认"的人以为在答父的 |
+| `robit-gui` | 等待**无超时**（`frontend.rs`:127 `rx.await.unwrap_or(false)`）；`requires_confirm` 硬编码名单（C8） | ① 加超时（对齐 Bot 的 `confirm_timeout_secs`，缺省 60s 判拒绝），否则一个断线的 WebView 能把子永久挂住；② C8 的名单改成读 `ToolRegistry::requires_confirmation`——子的 `bash`/`write`/`edit` 恰好在名单里所以**不阻塞 M1**，但 `generate_image`/`forget`/`schedule_*` 的既有死等要一并收掉 |
+| `robit-tui` | `request_tool_confirmation` 走 `confirm_tx` + `oneshot`（`tui_frontend.rs`:27-43），Agent 在**独立 tokio task**（`tui/main.rs`:200-202） | **无需改动**：TUI 事件循环与 Agent 并发跑，父子各拿一个 `InputMode::Confirmation` 槽（`app.rs`:49-57 带 `tool_call_id` + `responder`）。只需处理"两个待批同时挂"时后到者覆盖 `input_mode` 的观感——M1 接受（父在 idle 时子的确认是唯一常见情形） |
+
+## 8. 配置（只剩一个开关，D4/D5）
+
+```toml
+[app.subagent]
+enabled = true   # D4：缺省即开。显式 false 可整体关闭——四个工具不注册、提示词段不追加、
+                 # 已登记的在途子随宿主关停。这是唯一的行为开关，配额是常量（§5.6）
+```
+
+- **只有两个键**：`enabled` 与 `max_parallel`（缺省 4；`0` 视为未配置；超过 16 钳位并 WARN）。
+  `max_parallel` 是 2026-12-20 用户追加的一项——D5 原口径是"配额全不做配置"，唯一被放开的就是这个并发数，
+  因为它是真机上最可能需要按钱包与 `done_tx` 余量调的那个旋钮。其余（超时 900s、报告 16KiB、里程碑 20 条、
+  无角色、无模型覆盖、无 mode）仍是常量 / 不存在（§5.6）。
+  分工照仓库既有原则（`RateLimitSection` 的注释）：**robit-ai 只解析原值**（`resolve_subagent_max_parallel`
+  返回 `Option<usize>`，不兜缺省不钳位），**策略在实现侧**（`SubAgentGroup::with_capacity` 一次性收口并 WARN）。
+  两处各写一份数字就是"两个真相"的起点。
+- ⚠ **D4 是对仓库惯例的有意破例**。既有纪律是"新能力缺省 off，不配置行为逐字节不变"（`[app.schedule]` 即如此，其 RFC §8）。默认开启意味着：所有现存部署的系统提示词多四个工具 schema、多一段 subagent 纪律、多一个新失败面（模型可能过度派发）。补偿三条：① 一个 `enabled = false` 的干净回退；② CHANGELOG 在 `## [Unreleased]` 里明写"默认开启"并给出关闭方法；③ 工具 description 写清"不该用"清单（下面这段直接进 schema）。
+- **description 里必须写的"不该用"**：一两步就能做完的事；需要用户来回确认的交互式任务；你已经知道答案的核对；需要看这段对话才懂的活儿（改成你自己做）；**需要同时写同一批文件的多个子**。"该用"：要读大量文件/日志才能回答的问题；可独立验收的子目标；多个互不依赖的方向（并行派）；只需要结论、过程不该留在当前上下文的重活。
+
+## 9. 里程碑
+
+### M0：前置修复（已全部落地）
+
+D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况：
+
+- [x] **C7-Web**：`ConfirmSlot` 改成按 `tool_call_id` 索引的 `HashMap`。`resolve_confirm` / `reject_pending_confirms` **签名未变**，宿主无需改代码。原"替换即拒旧"用例改写成 `concurrent_confirms_do_not_interfere`，并补 `duplicate_id_denies_the_previous_waiter`（同 id 重复仍拒旧，不挂死）与 `reject_pending_confirms_drains_the_whole_map`。有效性实证：临时插回 `pending.clear()` 模拟旧单槽，两条新用例各自命中自己的断言变红。
+- [x] **C7-Bot**：待批加单调 `seq`，FIFO 只按 seq 排；文案带 `[N/M]` 与来源；答复支持裸关键词（=最早一条，逐字兼容）、`确认 N`、`确认 <id前缀>`（唯一匹配，歧义则不批准并提示）。**顺带修掉两个既有缺陷**：`chat_id` 含 `:` 时的跨会话串答复、以及极端情形下"删条目却返回 None"。实证：同形状 key 跑三次独立进程，`HashMap` 顺序各不相同、三次都没答最早那条 ⇒ 新用例在旧实现下约 1/8! 概率通过。
+- [x] **C7-GUI**：确认加 60s 超时（具名常量，对齐 Bot 缺省）+ 三条路径统一摘 key；`requires_confirm` 改读同一份 `Arc<ToolRegistry>`。**C8 那个硬编码名单是用户今天就能踩的死锁**（`generate_image`/`forget`/`schedule_create`/`schedule_edit` 都返 true 而不在名单里），独立价值，已一并记进 CHANGELOG 的 Fixed。新增 `UiEvent::ConfirmationExpired` 收口卡片，见 §13-10。
+- [x] **C6**：`ToolContext::turn_token` 接线（父回合令牌的快照）+ 端到端用例 `sync_tool_observes_turn_cancellation_mid_batch`。**变异验证**：把它改成 `CancellationToken::new()`（最自然的接错法）后该用例 4 秒变红——其余取消测试全都照绿，说明这条钉子买到了别处买不到的覆盖。`docs/roadmap.md`:89-94 的"进程级工具中断"由此只剩"轮询 + kill 进程树"两件事，本 RFC 未顺手改 bash。
+- [x] **C10**：`Box<dyn Tool>` → `Arc<dyn Tool>` + `mirror_excluding` + `get`；公开 API 零破坏。回归含 `mirror_shares_the_same_tool_instance`（`Arc::ptr_eq` 证共享）与"extra_tools 被镜像到"那条。
+- [x] **C1**：`ToolCallInfo.origin: Option<String>`，doc 里写明**不得把来源塞进 `name`**（C8 依赖 name 查 registry）。
+- [x] **记忆隔离**：`MemoryMode::Off` 下 `build_memory_section` 返空（`memory.rs`:80 已核）；子的 `SubAgentContext` 由 `build_child` 硬编码 `mode: Off`，`oversized_report...` 与 `subagent_tools_absent...` 两组用例覆盖不可见性。
+
+### M1：核心 + TUI（可独立发版）
+
+- [x] `robit-agent::tool::subagent`：`SubAgentContext` / `SubAgentGroup` / `SubAgentState` / `SubAgentStatus` + `SubAgentPhase`（拆成两个，见 §13-5）/ `SubAgentFrontend` / 四个工具 / `SUBAGENT_EXCLUDED_TOOLS` / `SUBAGENT_SYSTEM_PROMPT` / 常量表。
+- [x] `ToolContext.subagent` + `Agent::with_subagent`（幂等追加 `SUBAGENT_PROMPT_SECTION`，并在这里烘焙父的 `max_loop_iterations`）。**接线范围比原计划大**：TUI / GUI / Bot 三处宿主全接了，理由见 §13-9。
+- [x] **排除集生效（D2 + D6）**：`mirror_excluding(SUBAGENT_EXCLUDED_TOOLS)` 剔除 13 件，且子 `Agent` 一律不接 `with_schedule`（第二层兜底）。测试 `excluded_set_is_exactly_the_documented_thirteen` 把"13 件、四组、`write`/`edit`/`bash` 不得在内"钉成断言——有人往表里手滑加一项就会红。
+- [x] 四个工具：派发走 `async_runner.submit`（返回 pending）；`status` / `wait` / `kill` 走 `SubAgentGroup`。`wait` 等的是自己的 `watch`，**不是** `done_rx`（C4 的时序决定了只能如此）。
+- [ ] **未做**：`handle_async_done` 对 `tool_name == "subagent"` 的通知措辞（§6.1 的"一处两臂"）。现状是父收到 `[后台任务完成通知] task_id=… (工具: subagent)` + 子报告全文（报告首行已自带 `[子智能体 <id> · …]` 头，语义够用）。收益是纯可读性，推迟到 M2——**记在这里是为了别让它悄悄消失**。
+- [x] `AgentEvent::SubagentUpdate` + 五处 exhaustive match 加臂（`tui/app.rs`、`gui/frontend.rs`、`chatbot/frontend.rs`、`robit-web/event.rs`、agent 测试桩）。
+- [x] TUI：里程碑渲染成缩进的 `SystemNotice` 行（**不是**草案说的"往 `ToolStatus` 追加预览行"——`ToolStatus::Running` 没有 payload 字段，塞进去要动枚举；而事件天然晚于卡片入列，视觉上就挂在卡下。差异见 §13-12，递归渲染仍留 M2）。
+- [x] 配置 `enabled` 缺省 `true`（`robit_ai::config::SubAgentConfig` + **唯一的**读取入口 `resolve_subagent_enabled`，禁手抄 `unwrap_or`）+ `docs/protocol.md`（`SubagentUpdate` 事件行、`subagent_update` 帧、`confirm_request.origin`）+ `docs/architecture.md`（并发待批一节，并订正了过时的"oneshot 单槽"表述）+ `CLAUDE.md`（工具表两行 + `[app.subagent]` 段 + `enabled_tools` 注释）+ CHANGELOG（Added/Changed/Fixed 三段，明写默认开启与回退方法）。
+- [~] 测试（§10）：**15 条里落了 10 条**。`robit-agent` 新增 26 条（`tool::subagent` 21、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 1、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1032 passed / 0 failed / 3 ignored**（基线 983，净 +49）。
+
+  **已覆盖**：§10-1 镜像正确性、-3 无孙、-4 收口不串台（**已做变异验证**：把子的 `TextDelta` 改成转发给父前端，用例立刻以 `子事件泄漏进父通道：["TextDelta"]` 变红）、-5 去重降级、-6 kill 真能杀、-7 **经 `async_runner` 的取消**（补测过程发现并修掉一个真实缺陷，见 §13-14）、-9 配额不排队、-12 报告自截、-15 默认开启/关闭双向；另加一条**全链路 e2e**（真实父 Agent 携 `with_subagent` 跑完"派发 → pending 占位 → 子后台完成 → `handle_async_done` 回灌 → 父被唤醒答第二次"，四断言齐备）。
+
+  **仍未覆盖，别当成已完成**（按风险排序）：
+  - §10-11 **确认冒泡**：`auto_approve=false` 时子的 `write` 是否真发出**一条**带 `origin`、且 `name` 未被改写的确认请求——只有 GUI 侧的 registry 同源测试间接碰到，子路径本身没测。
+  - §10-14 **源码形状钉子**（`turn_cancel()` 必须早于 `run` 吃 self）：现在只在注释里写了后果，没有测试。这条一旦被人重排顺序，编译照样通过、子的取消静默失效。
+  - §10-2 记忆隔离：靠 `build_child` 硬编码 `MemoryMode::Off` + 排除集断言保证，**没有**直接断言"子的 system prompt 里没有 `memory.md` 内容"。
+  - §10-8 / -10 / -13：`wait` 被 `/stop` 掐断、超时路径、事件限流——超时不可测（900s 常量不可注入），是"配额做成编译期常量"（D5）直接换来的代价，记在这里以免被遗忘。
+
+### M2：GUI / Web 可见性 + 诊断
+
+- [ ] GUI：`UiEvent::SubagentUpdate` + `types.ts` 补 case（**顺带补 `AsyncToolCompleted` 的既有缺口**：Rust 在 `gui/frontend.rs`:84-93 会发，但 `ui/src/lib/types.ts`:50-91 的联合类型没有它，被静默丢弃）+ `ToolCard` 内嵌可折叠过程区（复用 `ThinkingPanel` 现成范式，`ThinkingPanel.tsx`:23-44）。
+- [ ] `robit-web`：`WebEvent::SubagentUpdate` + 协议文档补 `subagent_update` 帧（C1 的归属键写进协议说明；下游 zimu-server 需同批升级，与 §7.1 的 map 改造一起发）。
+- [ ] `dump_transcripts`：子的完整历史写 `.robit/subagents/<yyyymmdd>/<task_id>.jsonl`，保留策略复用 `[app.bot.media]` 那套 `prune_by_age` 思路（`robit-feishu` 已趟过同款收口）。
+
+### M3（按需，非承诺）
+
+- [ ] 子会话落库（v9 `parent_session_id` + 子会话 `chat_id = NULL`；连带 `load_chat_messages` 的 source 过滤，C9）。
+- [ ] GUI 子会话回看与并行时间线。
+- [ ] 批量派发糖（`tasks: [...]`）与结果结构化。
+
+### 连带文件清单（M0 + M1 一次看全）
+
+| 文件 | 改动 | 里程碑 |
+| --- | --- | --- |
+| `crates/robit-web/src/bridge.rs` | `ConfirmSlot` 单槽 → `HashMap<String, PendingConfirm>`（:28/:79-100/:208-218）；回归测试 `replaced_request_denies_the_old_waiter`（:315-333）改写为"并存互不影响" | M0 |
+| `crates/robit-chatbot/src/confirmer.rs` | 文案带序号与来源（:218-245）；回复按序号/id 寻址、裸"确认"仍 FIFO（:181-199） | M0 |
+| `crates/robit-chatbot/src/manager.rs` | 若文案需知在途条数，`handle_message`（:438-444）的拦截点随之调整 | M0 |
+| `crates/robit-gui/src/frontend.rs` | 确认加超时（:127）；`requires_confirm` 改读 registry（:51-54） | M0 |
+| `crates/robit-agent/src/agent.rs` | `ToolContext` 构造点（:1414）补 `subagent` + `turn_token` 两行；`Agent` 加 `subagent` 字段 + `with_subagent`；`handle_async_done` 通知措辞（:1875）；subagent 提示词段 | M0/M1 |
+| `crates/robit-agent/src/tool/mod.rs` | `ToolRegistry` 的 `Box`→`Arc` + `mirror_excluding`（:241-243/:253-273）；`ToolCallInfo.origin`（:230-234）；`pub mod subagent;` | M0/M1 |
+| `crates/robit-agent/src/tool/subagent.rs` | 新增：四个工具 + `SubAgentContext` / `SubAgentGroup` / `SubAgentState` / `SubAgentFrontend` + 常量表 | M1 |
+| `crates/robit-agent/src/event.rs` | `SubagentUpdate` + `SubagentPhase`（:83-155） | M1 |
+| `crates/robit-agent/src/bootstrap.rs` | `enabled`（缺省 true）门控注册四个工具（系统工具区 :334-372）；构造 `SubAgentContext` 的 helper | M1 |
+| `crates/robit-agent/src/lib.rs` | 导出 `subagent` 公开类型（:25-63 那一片） | M1 |
+| `crates/robit-ai/src/config.rs` | `AppConfig.subagent: Option<SubAgentConfig>`（:199-230，仅 `enabled`，缺省 true） | M1 |
+| `crates/robit-tui/src/{app.rs,ui.rs}` | `SubagentUpdate` 臂 + 卡片预览行（:159/:80） | M1 |
+| `crates/robit-gui/src/{frontend.rs,events.rs,state.rs}` + `ui/src/{App.tsx,lib/types.ts,components/ToolCard.tsx}` | M2 渲染新臂 + 折叠过程区 + 补 `AsyncToolCompleted` 既有缺口 | M2 |
+| `crates/robit-web/src/event.rs` + `docs/protocol.md`:59-71 的帧表 | `subagent_update` 帧（含归属键说明） | M2 |
+| `CLAUDE.md` / `docs/architecture.md` / `docs/roadmap.md`:63 / `CHANGELOG.md` | 工具表新增四件 + "默认开启"明写与回退方式；roadmap 那条待办改"已落地（M1）"；CHANGELOG `[Unreleased]` 条目 + 发版时的 compare link 纪律 | M1 |
+
+## 10. 测试计划
+
+纯函数 / 单元级，不引 mock 框架（仓库惯例）。
+
+1. **镜像正确性（C10/D3）**：父 registry 含 `extra_tools` 的领域工具 + `bash`/`write`；`mirror_excluding(SUBAGENT_EXCLUDED_TOOLS)` 后 `tool_names()` = 父集 − 排除集，**领域工具仍在**、`subagent*` 与四件记忆工具与 `search_history` 与**四个 `schedule_*`**（D6）全**不在**。拔掉 `Arc` 化就写不出这条——它是路线 C 被否的钉子。
+1b. **D6 的排除是注册层的、不是句柄层的（§5.3 的坑）**：构造子的 registry 时**不调** `with_schedule`，断言子的 `tool_schemas()` 里**根本没有** `schedule_create`（而不是"有但调用返回 not available"）。这条用例是防回归的关键——若日后有人把 `schedule_*` 从排除表里删掉而以为"子没句柄所以安全"，此测试立刻变红；同时也证明第二层兜底存在（真的调到了仍会失败）。
+2. **记忆彻底隔离（D2）**：`memory_mode = "tools"` 的 config 下，子的 system prompt 不含 `memory.md` 内容、不含记忆工具名；`build_system_prompt` 的 `{memory_section}` 处为空串。
+3. **无孙（结构性）**：子的 `tool_schemas()` 里没有 `subagent`——不是运行时报错，是 LLM 看不见。
+4. **收口不串台（C1）**：子跑完一整轮 → 父的 `event_rx` 里**绝不出现**子的 `TextDelta` 与子的 `TurnComplete`（这两条会污染父正文并把父会话打成 ready）。`auto_approve = true` 时子的事件**只有** `SubagentUpdate`；`auto_approve = false` 时**允许**子的 `ToolCallRequested` 原样出现（§6.5「确认卡片的前置」），断言其 `tool_call_id` 与父的不撞。这条最容易被"顺手全文转发一下"破坏，是核心回归钉子。
+5. **`wait` 不经 `done_rx`（C4）**：父卡在 `subagent_wait` 期间子完成 → `wait` 返回完整报告，**且**随后 `handle_async_done` 不重复注入全文（`claimed` 已置位，只更新 `TaskRegistry` 与发 `AsyncToolCompleted`）。反向用例：`wait` 超时 → 通知照常回灌一次。两条合起来证明"CAS 恰好一条携带全文"。
+6. **`kill` 真能杀（C7/C2）**：`subagent_kill` 后子的 tokio 任务在有限时间内消失（`run_fut` 被 drop ⇒ `Agent::Drop` 级联），断言父历史里**没有悬空 `tool_calls`**、终局是 `cancelled`、Semaphore permit 已还。
+7. **取消不泄漏（C2 的关键陷阱）**：把 `subagent` 提交成 pending 后触发 `ctx.cancel_token.cancel()` → `async_runner` 的 `biased select` 直接 **drop work future**（`async_runner.rs`:97-99）→ 断言子 Agent 也随 drop 结束、不出现"父已判取消而子仍在后台写文件"。这条最阴，必须钉。
+8. **`subagent_wait` 可被 `/stop` 掐断（C6）**：等待中触发 `turn_token.cancel()` → 工具即时返回、不拖到子自然结束。
+9. **配额**：第 5 个并发派发 → 返回可读错误（不是排队）+ `INFO` 日志。
+10. **超时**：`SUBAGENT_TIMEOUT` 触顶 → 报告含"超时于第 N 步"、子被收、状态 `timeout`。
+11. **确认冒泡（§7）**：子调 `write` 且父 `auto_approve = false` → 断言父前端收到**一条** `request_tool_confirmation`、`ToolCallInfo.origin` 非空、`name` 仍是 `"write"`（**不能被改名**：GUI 的 registry 查询与卡片按钮依赖它，C8/§6.5）；**且确认之前已有一条子的 `ToolCallRequested` 到达父前端**（GUI 靠它渲染可点的卡）；父 `auto_approve = true` → 确认一条都不发、子的 `ToolCallRequested` 也不外发。
+12. **报告自截**：超 `MAX_REPORT_BYTES` 的报告在进父截断**之前**已自截，且尾部结构没被削掉。
+13. **事件限流**：子跑 50 步 → `SubagentUpdate` 条数 ≤ `MAX_ACTIVITY_EVENTS`；`activity_tx` 满时 `try_send` 丢弃且不阻塞子。
+14. **源码形状钉子**（对齐仓库既有的 `*_reaches_config_*` / `global_storage_flag_reaches_config_before_manager` 断法）：断言 `turn_cancel()` 的取用位于 `child.run(..)` 被 move **之前**——C2 要求如此，写反了编译能过但子的取消永久失效。
+15. **默认开启（D4）**：`[app]` 完全缺省的 config ⇒ 四个工具**在** registry 里；`enabled = false` ⇒ 四个都**不在**且提示词无 subagent 段。
+
+## 11. 待拍板
+
+| # | 问题 | 推荐 | 备选 |
+| --- | --- | --- | --- |
+| A | ~~子能否碰 `schedule_*`~~ | **已拍板（2026-12-20，D6）：不能**，四个 `schedule_*` 全进排除集，仅主智能体可用。落地要点见 §5.3（必须 registry 层剔除，不能只靠 `ctx.schedule = None`） | v2 草案曾推荐"能"（分身语义 + 手动模式仍问得到人），被否：`ScheduleBinding` 会把新任务**投递进父会话**（`schedule/mod.rs`:109-111），等于给子开了一条 D1 之外的回注通道 |
+| B | 子的 `max_steps` | 继承父 `[app] max_steps`（20） | 单独设更小值（如 12）。倾向先继承、真机看到失控长流再收 |
+| C | 并行派发是否要求**显式** `subagent_wait` 才能读结果 | 不要求：`handle_async_done` 的回灌通知就是结果送达 | 要求（更可控，但违背 D1"完成后通知主智能体"） |
+| D | GUI 的确认超时缺省值 | 60s（对齐 Bot `confirm_timeout_secs`） | 120s；永不过期（否：一个断线 WebView 会把子永久挂住，正是 §7.1 要修的） |
+| E | 子的技能清单 | 沿用父的 `Arc<SkillRegistry>`（D5） | 按子的裁剪面重建一份 registry（更诚实，但"分身"面又少一层）。留 M2 看真机误用率再定 |
+
+## 12. 风险与已知不足（诚实边界）
+
+1. **多子并写同一文件**：D3 + D4 的直接后果，**不靠锁解决**。缓解 = `subagent_status` 暴露 `touched_paths` + description 明写纪律（§5.6 末注）。根治需要文件级协调，不在本期。
+2. **幻觉性完成**：子说"已检查 12 个文件无问题"，实际读了 3 个。报告里的执行痕迹与 `touched_paths` 是缓解，不是根治。
+3. **`subagent_wait` 期间父回合冻结**（C4）：用户消息、其他后台完成通知全排队。`/stop` 能生效（靠 C6 的 `turn_token`），其余不能。这是 D1 之外的既有缺陷，本 RFC 不修。
+4. **子随父死**：父 Agent 被 drop（Bot 空闲过期 `session_timeout_minutes`，`manager.rs`:212）⇒ `Drop for Agent` 取消在途子（`agent.rs`:1932），报告永久丢失，与现有异步工具同语义（`async_runner.rs`:131-136 记 error）。不做重放：重放要持久化子任务状态，正是 §9 M3 的东西。
+5. **成本翻倍是结构性的**：子的调用**不计入**父的 `max_steps` / `max_tool_calls_per_turn`（每 Agent 实例独立计数，`docs/roadmap.md` 已写明两套闸门的独立性）。一个用户回合的 LLM 调用上界从 20 变成 `20 × (1 + 4×20)` 量级，实际由 `MAX_PARALLEL_SUBAGENTS` + `SUBAGENT_TIMEOUT` 双重压住。真机按钱包调常量。
+6. **子过程不可回看**（M1/M2）：TUI/GUI 只有里程碑行，`dump_transcripts` 才有全量。诊断远程部署够用，追问细节不够。
+7. **确认冒泡的 UX**：M1 之后，Bot 群里可能出现"父的一条 + 子的一条"确认并排。§7.1 的序号寻址解决了正确性，没解决观感。若真机反馈吵，正解是给子**单独一条消息线**（不是合并进度行），属 M3。
+8. **`Frontend` 的隐含假设仍未被类型表达**：C7 后半那句——"一个会话 = 一个 Agent = 一条串行确认流"。本设计靠"子用独立 Frontend + 冒泡时带 origin + 前端按 id 建映射"绕开，但它是**约定**而非**类型约束**。下次谁再往嵌套方向走（比如子会话树），得先把 `origin` 显式化到 trait 层。
+
+## 13. M0 + M1 实施注记（与草案的差异）
+
+落地于 v0.17 批次的 M0 + M1（`cargo test --workspace` 1032 passed / 0 failed / 3 ignored，基线 983）。逐条记实现与本文不一致处，**并注明理由**——将来读代码的人需要知道哪个是刻意的。
+
+1. **`retain_names` 换成 `mirror_excluding`（§4.3 → 落地 §5.2）**。草案里 `retain_names` 是配合 v1 角色体系的"allow 列表最终仲裁"；D5 取消角色后，子的面变成"父的镜像 − 排除集"，语义是**减法**。`ToolRegistry` 内部因此从 `Box<dyn Tool>` 改为 `Arc<dyn Tool>`（`register` / `register_boxed` 签名不变，公开 API 零破坏），并加 `get(name) -> Option<Arc<dyn Tool>>`。回归测试 `mirror_keeps_domain_and_write_tools_and_drops_the_excluded` 就是这条改动的存在理由：**重建**注册表会丢掉宿主 `extra_tools` 的领域工具，镜像不会。
+2. **§5.1 的"只减不增"构造期校验取消了**。草案要求 `role.tools ⊆ parent_tool_names` 并 WARN 点名被剔除项——那是给"allow 列表由用户手写"设计的。改成镜像后，子的面在定义上就是父的子集，**不可能放大权限**，校验成了空话。少一份代码、少一个可能写歪的分支。
+3. **`resolve_model_ref`（§4.7）整项作废**。M0 原要在 `robit-ai` 开一个按 `provider/model` 精确解析的公开入口，那是给"角色可换弱模型"用的。D5 之后子直接复用父的 `Arc<LlmClient>`，没有第二个模型要解析。`C10` 约束仍在表里（它是事实），但不再有消费方。
+4. **`SubAgentContext` 去掉了 `config` / `supports_images` / `parent_tool_names` 三个字段**。`supports_images` 由 `Agent::new` 从自己的 `llm_client` 现取（`agent.rs`:1430）；另两个见上条。`SubAgentContext::new` 最终 9 个参数。
+5. **状态枚举拆成两个**：`SubAgentStatus`（`Running|Completed|Failed|Cancelled|Timeout`，状态机唯一真相）与 `SubAgentPhase`（多一个 `Started`、把 `Activity` 与 `Running` 分开，只用于事件）。草案里两者混用一个 `SubagentPhase`，落地时发现这会诱导写出 `if phase == Activity` 这种把"可见性"当"状态"的判断。`SubAgentPhase::from_status` 是唯一转换点。
+6. **`SubAgentFrontend` 没有草案里的 `activity_tx` 通道**。多一条内部 channel 就多一个消费者任务，而里程碑条数已被 `MAX_ACTIVITY_EVENTS` + 200 字符双重封顶，直接 `parent_frontend.on_event().await` 就够，"满即丢"的保护由计数承担。**残留风险**（未变）：父前端若阻塞，子会跟着等——这是 `Frontend::on_event` 的固有契约，TUI 的 64 容量通道（`tui/main.rs`:130）是设计上更该被质疑的那一环。
+7. **`subagent_wait` 的去重从"交付时 CAS"改成"预约时 CAS"（§6.3 强化）**。草案写"取到报告时 `swap(true)`"，实现时发现这与驱动协程的完成路径是**平手竞争**：谁先读到终态全看调度，报告可能进历史两次、或一次都没有。改成 wait **在开始等待前**就占位，竞态消成确定序；配套 `release_claim` 只在子仍未落定时归还，否则那份报告会因"所有人以为已交付"而静默丢失。测试 `claimed_report_is_delivered_as_a_short_placeholder` 钉住降级路径。
+8. **`kill` 用一个专属 `CancellationToken`，不只是子的 `TurnCancel`**。`TurnCancel::cancel()` 取消当前 token 后**立刻装填一个新的**（`cancel.rs`:100-110），若此刻子恰在两次回合之间，那一刀砍在空处。所以 `ChildEntry` 同时存 `kill`（驱动协程等它，与子的内部状态无关）和 `turn_cancel`（打断子当前回合），两者一起发。测试 `kill_short_circuits_the_child_and_reports_partial` 用一段"发半句就静默"的流验证 kill 不需要等到超时。
+9. **三个宿主全接了线，不只 TUI（§9 M1 扩了范围）**。原定 K 拍板"TUI 先行"，但 D4「默认开启」让这条变成硬要求：工具由 `bootstrap` 按 config 无条件注册进共享 registry，宿主不附句柄就是**"模型看得见四个工具、每次调用必失败"**。所以 `tui/main.rs`、`gui/state.rs`、`chatbot/manager.rs` 三处都调了 `with_subagent`，并且都排在 `with_max_steps` **之后**——`with_subagent` 读父此刻的 `max_loop_iterations` 烘焙成子的步数上限，顺序反了子就沿用默认 20 而非配置值。**配额语义明确为每会话/每 chat 一份 `SubAgentGroup`**（`MAX_PARALLEL_SUBAGENTS=4` 不是全局），三处注释都写了"不要优化成跨会话共享"。
+10. **C7-GUI 的超时收口新增了一帧 `UiEvent::ConfirmationExpired`（草案没有）**。实现时发现草案对 GUI 缺陷的严重性判断**偏重了**：Agent 在确认返回 false 后到发出 `ToolCallResult` 之间没有 await 点（`agent.rs`:1482→1514），所以卡片今天其实会被那条结果盖成 `error`、不会永远显示按钮。新帧买的是三样不依赖上游不变式的东西：结构保证、正确的终态语义（expired ≠ tool error）、以及 responder 被摘走那条**不会有** `ToolCallResult` 的路径。同时它刻意**不写库**——`update_tool_message` 有个既有的双行污染缺陷（见 §14-1），为一条瞬时状态去碰它风险更大。
+11. **C7-Bot 的序号是"渲染时快照"，会移位**。`[N/M]` 里的 N 在早期条目被答复后会前移，用户照旧截图回 `确认 3` 可能指到别的条目。因此文案同时印 id 前缀（不受移位影响）。彻底消除要永久编号（`确认 #7` 全局单调），语义更硬但对现存用户更陌生——留作 §12 的 UX 开放项。**兼容性**：裸关键词"确认/取消"仍是"答最早一条"，逐字不变。
+12. **TUI 的里程碑渲染成缩进 `SystemNotice` 行，不是卡片内嵌**。`ConversationEntry`（`tui/app.rs`:80）没有 parent/children 字段、全 crate 无折叠能力，递归渲染是 M2 的活。事件天然晚于对应 `subagent` 卡片入列，视觉上就挂在那张卡下面，够 M1 用。
+13. **`SubagentUpdate` 在 Bot 端只 trace、不发消息**（`chatbot/frontend.rs`）。IM 每多一条消息都占出站配额、编辑还受 5 QPS 约束；子的直播在 IM 上没有便宜的落点。`auto_approve=false` 时子的 `ToolCallRequested` 会原样转发（GUI 的确认按钮挂在先到的卡片上，不转发就弹不出可点的卡），这是 §6.5 那条"确认卡片的前置"的实现。
+14. **落地时发现的真实缺陷：取消经 `async_runner` 时会留下一个"假在途"的子，且守卫的第一版写法本身是错的**。
+    - **症状**：`subagent_kill` 之外的另一条取消路径——父被 `/stop`、或父 Agent 被 drop（Bot 会话过期）——走的是 `AsyncTaskRunner::submit` 里的 `biased; select!`，它**直接 drop 掉 work future**（`async_runner.rs`:97-99）并自己合成一条"已取消"结果。于是 `run_child` 末尾的落定代码一行都不执行：并发额度会随 `permit` 自动归还（Semaphore 语义），但子任务状态永远停在 `Running`，`subagent_status` 于是**对主智能体撒谎**——它会以为还占着一个位置而不敢再派。
+    - **修法**：加 `FinalizeOnDrop` 守卫，drop 时若仍未终态就落定为 `Cancelled`（正常路径已是终态，`finish` 返回 false 变 no-op，不会把 `Completed` 改判）。
+    - **踩坑记录（值得留着）**：守卫第一版写在 `run_child` **函数体内部**，测试在全量并行下稳定翻车。原因是 `biased select!` 会**先**轮询取消分支，而令牌可能在 spawn 与首次 poll 之间就已触发（`execute` 里 `submit` 前后没有 yield 点）——此时 work future 是在**从未被 poll 的状态下**被 drop 的，函数体的局部变量压根不存在，守卫形同虚设。改成**参数传入**（它是 future 的字段，无论是否被 poll 都会 drop）才正确。这类"未 poll 的 future 也会 drop 其字段"的细节，注释里写清了。
+    - **验证**：`cancel_via_async_runner_does_not_leave_a_phantom_running_child`；把守卫的 `finish` 调用注释掉后该用例以 `取消后子的状态必须落定，实际仍是 Running` 变红。同一条测试的第一版还有第二个坑：mock 用空 body 让子的请求瞬间失败、走完了正常路径，导致单跑绿、全量红——最终改成 `set_delay(30s)` 让子真的拖住。
+15. **`max_parallel` 由常量改为配置项**（2026-12-20 用户追加，是 D5"配额不配置"的唯一开口）。连带三处不只是"加个键"：
+    - **缺省方向分裂要防**：`enabled` 缺省**真**、`max_parallel` 缺省 4，而 `[app.schedule]` 的 `enabled` 缺省**假**。robit-ai 因此只留两个 resolver 作唯一读取点，宿主一律走它们——手抄 `unwrap_or(false)` 是必然的翻车方式（已写进 `resolve_subagent_enabled` 的 doc 与三处宿主注释）。
+    - **策略不放解析面**：`resolve_subagent_max_parallel` 只回 `Option<usize>` 原值；缺省、`0` 视为未配置、超界钳位全在 `SubAgentGroup::with_capacity` 收口并 WARN。依据是仓库既有分工（`RateLimitSection` 注释："the resolving/validating code lives with the implementation"）。
+    - **配置化把"文案读常量"变成了缺陷**：拒绝原因与 `subagent_status` 的"并发上限 N"原先直接插常量，现在必须读 `group.capacity()`。变异验证：改回读常量后，配成 2 的用例以"拒绝文案要报生效值 2，不是缺省 4"变红——这正是配置化最容易留下的那种静默谎言。
+    - **键名要有用例钉**：`SubAgentConfig` 依惯例不加 `deny_unknown_fields`，写错的键会被静默忽略成死配置（`[channels.*.rate_limit]` 踩过）。新增 `test_parse_subagent_config_and_default_direction` 覆盖全字段 / 部分 / 缺省 / typo 四态，并显式断言"缺省 = 开启"的方向。
+    - 配额语义仍是**每 Agent 实例**（每会话 / 每 chat），没改成全局——一个群跑满就饿死另一个群是更糟的失败模式。进程内总上界 = 活跃会话数 × `max_parallel`，已写进配置文档与 CHANGELOG。
+
+## 14. 落地时发现的相邻缺陷（已核实，未在本次修）
+
+1. **`update_tool_message` 的 WHERE 少 `role` 条件，GUI 回档历史被交叉污染**。`storage.rs`:791 按 `(session_id, tool_call_id)` UPDATE，而 `gui/state.rs`:514-533 给同一个 `tool_call_id` 写了 `assistant` 行与 `tool` 行两行 → ToolCallResult 时两行一起被覆盖：assistant 行 content 从空变成工具输出，tool 行丢掉 `name`/`arguments`/`requires_confirm`。修它要动 agent 侧函数签名或 GUI 的落库键，与子智能体无关，已单独记进 [`docs/roadmap.md`](roadmap.md)。
+2. **`docs/protocol.md` 的 `FrontendMessage` 表**把 `UserInput` 写成 `UserInput(String)`，实际定义是 `{ text, attachments }`（`event.rs`:161-164）。文档陈旧，本次只加了 `SubagentUpdate` 行，没顺手重写那一节。
+3. **GUI 的 `delete_session` 不清 `confirmations` 里属于该会话的 key**（`commands.rs`:200-238）。有了 60s 超时后最多挂 60 秒自愈（此前是永久泄漏），但显式清理仍缺。
+4. **`store.ts` 的 `pendingConfirms` 只按 `tool_call_id` 键、不分会话**，且 `removeToolCard` 全仓无调用点 ⇒ 长会话里只增不减。Rust 侧键是 `session_id:tool_call_id`，两边口径不一致。
+5. **`run_skill_turn` 仍无取消检查点**（§9 M0 未含，`docs/roadmap.md`:95-99 已记）。子智能体这次**没有**踩这个坑（子走 `run_turn` ⇒ 完整 `begin/end`），但那份漂移还在那儿，且 §4.6 新加的 `turn_token` 让它更容易被顺手修掉——技能循环只需在迭代头读一次令牌。
+
+## 15. 参考
+
+- 异步执行机制（本设计的地基）：[`docs/roadmap.md`:58-64](roadmap.md#L58-L64)、`crates/robit-agent/src/tool/async_runner.rs`、`task_registry.rs`、`query_task.rs`
+- 共享句柄注入 `ToolContext` 的先例：[`docs/robit-rfc-scheduled-tasks.md` §7](robit-rfc-scheduled-tasks.md)、`crates/robit-agent/src/tool/schedule.rs`
+- 取消链路与已知边界：`crates/robit-agent/src/cancel.rs`、[`docs/roadmap.md`:84-99](roadmap.md#L84-L99)
+- 确认流程三处现状：`crates/robit-chatbot/src/confirmer.rs`、`crates/robit-web/src/bridge.rs`、`crates/robit-gui/src/frontend.rs`、`crates/robit-tui/src/tui_frontend.rs`
+- 第二份回合循环的反面教材：`agent.rs`:1716 `run_skill_turn` 与 [`docs/roadmap.md`:95-99](roadmap.md#L95-L99)
