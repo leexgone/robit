@@ -409,21 +409,27 @@ struct SubAgentFrontend {
 | `robit-gui` | 等待**无超时**（`frontend.rs`:127 `rx.await.unwrap_or(false)`）；`requires_confirm` 硬编码名单（C8） | ① 加超时（对齐 Bot 的 `confirm_timeout_secs`，缺省 60s 判拒绝），否则一个断线的 WebView 能把子永久挂住；② C8 的名单改成读 `ToolRegistry::requires_confirmation`——子的 `bash`/`write`/`edit` 恰好在名单里所以**不阻塞 M1**，但 `generate_image`/`forget`/`schedule_*` 的既有死等要一并收掉 |
 | `robit-tui` | `request_tool_confirmation` 走 `confirm_tx` + `oneshot`（`tui_frontend.rs`:27-43）；主循环收到请求时**直接给 `input_mode` 赋值**，而 `InputMode::Confirmation` 是单格（`tool_call_id` + `Option<responder>`） | ⚠️ **草案在这里判断错了**（原文写"无需改动、只是观感、M1 接受"）。实情：第二次赋值会 drop 掉前一条的 `oneshot::Sender`，而 `tui_frontend.rs`:39-42 把"发送端消失"翻译成 `Ok(false)` ⇒ **用户从未看见、从未按键，父那次工具调用就被静默判成"拒绝"**。不是观感问题，是静默改写用户决策；而"父卡在确认上 + 子在后台也要确认"恰是 D1+D3 的典型形态。**必修**，见 §13-18 |
 
-## 8. 配置（只剩一个开关，D4/D5）
+## 8. 配置（四个键，D4/D5）
 
 ```toml
 [app.subagent]
 enabled = true   # D4：缺省即开。显式 false 可整体关闭——四个工具不注册、提示词段不追加、
-                 # 已登记的在途子随宿主关停。这是唯一的行为开关，配额是常量（§5.6）
+                 # 已登记的在途子随宿主关停
+max_parallel = 4      # 在途上限；0 = 未配置，>16 钳到 16 并 WARN。语义是每 Agent 实例一份
+timeout_secs = 900    # 单子墙钟；0 = 不限时（与 max_parallel 的 0 相反，刻意跟限制类键口径一致）
+dump_transcripts = false  # 过程转写落盘；缺省关（写盘有副作用，不适用 D4 破例）
 ```
 
-- **只有两个键**：`enabled` 与 `max_parallel`（缺省 4；`0` 视为未配置；超过 16 钳位并 WARN）。
-  `max_parallel` 是 2026-12-20 用户追加的一项——D5 原口径是"配额全不做配置"，唯一被放开的就是这个并发数，
-  因为它是真机上最可能需要按钱包与 `done_tx` 余量调的那个旋钮。其余（超时 900s、报告 16KiB、里程碑 20 条、
-  无角色、无模型覆盖、无 mode）仍是常量 / 不存在（§5.6）。
+- **四个键，且都是"追加"而非原设计**：`enabled` 是唯一原定的开关；`max_parallel`（§13-15）、
+  `timeout_secs`（§13-16）、`dump_transcripts`（§13-27）都是落地后按真机需要逐个放开的。
+  D5 的原口径"配额全不做配置"仍然成立在**报告 16KiB、里程碑 20 条、无角色、无模型覆盖、无 mode 旋钮**上——
+  放开的三个键有一个共同特征：**都是用户在自己机器上才会知道的量**（并发按钱包、超时按任务形状、
+  转写按是否需要远程诊断），而不是模型行为参数。
   分工照仓库既有原则（`RateLimitSection` 的注释）：**robit-ai 只解析原值**（`resolve_subagent_max_parallel`
   返回 `Option<usize>`，不兜缺省不钳位），**策略在实现侧**（`SubAgentGroup::with_capacity` 一次性收口并 WARN）。
   两处各写一份数字就是"两个真相"的起点。
+  ⚠ 唯一例外是 `dump_transcripts`：它的 resolver `resolve_subagent_dump` **返回 bool 而非 Option**，
+  因为"缺省 false"就是行为本身、没有第二层收口可言；这也让它与 `enabled` 的缺省方向相反，别抄错。
 - ⚠ **D4 是对仓库惯例的有意破例**。既有纪律是"新能力缺省 off，不配置行为逐字节不变"（`[app.schedule]` 即如此，其 RFC §8）。默认开启意味着：所有现存部署的系统提示词多四个工具 schema、多一段 subagent 纪律、多一个新失败面（模型可能过度派发）。补偿三条：① 一个 `enabled = false` 的干净回退；② CHANGELOG 在 `## [Unreleased]` 里明写"默认开启"并给出关闭方法；③ 工具 description 写清"不该用"清单（下面这段直接进 schema）。
 - **description 里必须写的"不该用"**：一两步就能做完的事；需要用户来回确认的交互式任务；你已经知道答案的核对；需要看这段对话才懂的活儿（改成你自己做）；**需要同时写同一批文件的多个子**。"该用"：要读大量文件/日志才能回答的问题；可独立验收的子目标；多个互不依赖的方向（并行派）；只需要结论、过程不该留在当前上下文的重活。
 
