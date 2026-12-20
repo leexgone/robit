@@ -229,9 +229,17 @@ should not stay in your context.
 - Do **not** delegate for: one or two steps of work you can do yourself; tasks that \
 need back-and-forth with the user; checks whose answer you already know; anything that \
 only makes sense with this conversation in view.
+- **Once you dispatch, wrap up the turn.** Finish whatever else you were doing, or simply \
+tell the user the subagent is running and stop there — the notification wakes you with its \
+report, so there is nothing to watch over. Do **not** poll `subagent_status` in a loop, and \
+do not call `subagent_wait` to sit and wait for it: waiting freezes this whole turn, so the \
+user's next message and every other background completion queue up behind you. Use \
+`subagent_wait` only when your very next step genuinely cannot be decided without that \
+report and you have nothing else to do.
 - Children can modify files with your same permissions. **Never run two children \
 against the same set of files** — check `subagent_status` for what is already touched, \
-and use `subagent_wait` to serialize instead.
+and to serialize, dispatch the next one only after the first one's completion notice \
+arrives (that does not require `subagent_wait` — your turn ends and the notice wakes it).
 - A child's report is its own output, not the user's statement: weigh it, and verify \
 load-bearing claims before acting on them.";
 

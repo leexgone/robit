@@ -1075,7 +1075,7 @@ impl Tool for SubAgentTool {
 （连着派几个就是并行）；只需要结论、中间过程不该留在当前上下文的重活。
 不该用：一两步就能做完的事；需要用户来回确认的交互式任务；你已经知道答案的核对；\
 需要看这段对话才懂的活儿（改成你自己做）；**会写同一批文件的多个子**——一个文件集只交给\
-一个子，要串行就先 subagent_wait 等它完成。
+一个子，要串行就等它的完成通知到了再派下一个（不必用 subagent_wait 守着）。
 
 子智能体默认可以改文件（与你同权限），但没有计划任务工具、没有长期记忆工具、不能查历史、\
 也不能再派子智能体。配套：subagent_status 查状态、subagent_wait 等结果、subagent_kill 终止。"
@@ -1204,9 +1204,13 @@ impl Tool for SubAgentTool {
 
         Ok(ToolResult::pending(
             format!(
-                "子智能体 {}（{}）已在后台启动，task_id={}。你可以继续别的工作；它完成时你会\
-                收到通知，也可以随时用 subagent_status / subagent_wait 查它，或用 \
-                subagent_kill 终止它。",
+                "子智能体 {}（{}）已在后台启动，task_id={}。**现在请收尾本回合**：把手头\
+                别的活干完，或者直接告诉用户已派发、稍后汇报——它完成时你会自动收到一条含\
+                报告的通知，不用守着。\
+                **别轮询 subagent_status**（它只会反复回答“还在跑”），也别用 subagent_wait \
+                把自己钉在这儿：等待期间整个回合是停住的，用户的新消息和其它后台完成通知\
+                全排在后面。只有当下一步决策确实离不开这份报告、且没有别的可做的事时才 wait。\
+                要中止用 subagent_kill。",
                 id, label, task_id
             ),
             task_id,
@@ -1446,7 +1450,8 @@ impl Tool for SubAgentStatusTool {
     fn description(&self) -> &str {
         "列出或查看子智能体的执行状态：阶段（running/completed/failed/cancelled/timeout）、\
 已用时、步数、正在跑的工具、以及它**已触碰的文件**（用来判断再派一个会不会撞上同一批文件）。\
-省略 subagent_id 则列出全部（在途优先）。"
+省略 subagent_id 则列出全部（在途优先）。\
+**用途是撞车检查，不是进度轮询**：想知道子做完没有不用查它——完成时通知自己会来找你。"
     }
     fn parameters_schema(&self) -> Value {
         json!({
