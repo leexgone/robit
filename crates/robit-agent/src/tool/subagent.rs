@@ -1505,9 +1505,18 @@ impl Tool for SubAgentStatusTool {
 /// `subagent_wait` —— 等结果。
 pub struct SubAgentWaitTool;
 
-/// `subagent_wait` 缺省等待时长（比子的墙钟上限短得多：这是"我现在就要答案"的
-/// 便利，不是让父干等到子超时）。
-const WAIT_DEFAULT_SECS: u64 = 300;
+/// `subagent_wait` 缺省等待时长。
+///
+/// 定得短是**刻意的**，理由有两条，都来自真机首跑（RFC §13-20）：
+/// 1. 这是"我现在就要答案"的便利通道，不是让父把回合交给我保管。原来的 300 秒
+///    配上"模型本来就倾向于当场等完"，实测把一次派发钉成了 103.7 秒的整回合冻结
+///    ——期间用户的新消息和其它后台完成通知全部排在后面。
+/// 2. 到点时返回的是"还在途"+ 一句明确的**结束回合**指令（见下面的 stuck 分支），
+///    所以短默认值的真正作用是**制造一次纠正时机**：等不满就把手还给模型，让它
+///    收尾、由通知在子完成时重新叫醒它。300 秒等于把这次纠正机会抹掉了。
+///
+/// 60 秒够装下"读几个文件就回话"这类短子；装不下的长任务本来就该走通知路径。
+const WAIT_DEFAULT_SECS: u64 = 60;
 /// 等待循环的轮询间隔。用轮询而非 select_all：`all=true` 时要同时盯 N 个 watch
 /// receiver，拼装多路 select 的正确性远不如"每 100ms 读一次快照"直白，而开销可忽略。
 const WAIT_POLL: Duration = Duration::from_millis(100);
@@ -1518,10 +1527,13 @@ impl Tool for SubAgentWaitTool {
         "subagent_wait"
     }
     fn description(&self) -> &str {
+        // 这里的「60 秒」是字面量（`-> &str` 没法插值），由
+        // `wait_wording_states_the_effective_default` 守着：改常量不改文案立刻变红。
         "等待一个（或全部）子智能体完成，把它的完整报告直接返回给你。\
 通常**不需要**它——子完成时你会自动收到通知。只在\"下一步决策必须依赖这份报告、你无法\
-先做别的\"时才等。代价：等待期间本回合停住，用户的新消息与其它后台完成通知都会排队\
-（/stop 仍能掐断本次等待）。"
+先做别的\"时才等。代价：等待期间本回合完全停住，用户的新消息与其它后台完成通知都会\
+排队（/stop 仍能掐断本次等待）。缺省只等 60 秒；到点仍在途就返回\"还在跑\"，那时\
+**正确动作是结束本回合等通知**，不要连着再 wait。"
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -1531,7 +1543,9 @@ impl Tool for SubAgentWaitTool {
                 "all": { "type": "boolean", "description": "等全部在途子智能体。" },
                 "timeout_secs": {
                     "type": "integer",
-                    "description": "本次等待上限（秒），缺省 300。"
+                    // 插值而不要写字面量：文案与常量分头演化 = 用假数字指导模型决策
+                    // （同 RFC §13-15 那条"配额文案要读生效值"的教训）。
+                    "description": format!("本次等待上限（秒），缺省 {}。", WAIT_DEFAULT_SECS)
                 }
             }
         })
@@ -1635,11 +1649,22 @@ impl Tool for SubAgentWaitTool {
             notes.push_str(&format!("（找不到子智能体：{}）\n", unknown.join(", ")));
         }
         if !stuck.is_empty() {
+            // 两种"没等到"必须分开说。被 /stop 掐断时再教模型"结束回合"是废话——回合
+            // 本来就在收尾。而**超时返回是这条路径上唯一的纠正时机**：动作指令不写在这里，
+            // 模型就会把"还在途"读成"再等一轮"，60 秒的短默认值等于白调（RFC §13-20）。
+            let tail = if cancelled {
+                "它们完成时你仍会收到通知；要现在停掉就用 subagent_kill。".to_string()
+            } else {
+                "**现在请结束本回合**——把手交回用户（告诉他已派发、稍后汇报）。\
+**不要**接着再调一次 subagent_wait，也不要轮询 subagent_status：那只会把用户的新消息\
+和其它后台完成通知一直挡在队后。子完成时通知会自己叫醒你；确实要中止才用 subagent_kill。"
+                    .to_string()
+            };
             notes.push_str(&format!(
-                "（{}{}仍在途：{}。它们完成时你仍会收到通知；要现在停掉就用 subagent_kill。）",
-                if cancelled { "本回合被取消，" } else { "" },
-                if cancelled { "" } else { "等待结束，" },
-                stuck.join(", ")
+                "（{}仍在途：{}。{}）",
+                if cancelled { "本回合被取消，" } else { "等待结束，" },
+                stuck.join(", "),
+                tail
             ));
         }
         let body = format!("{}{}", out, notes);
@@ -2901,11 +2926,20 @@ mod tests {
     /// 同时钉一条更容易出事的副作用：中断**必须归还预约**。`wait` 是"先占后等"
     /// （见 `claim`），占而不还 = 这个子的报告日后完成时会被当成"已交付"而永久静默
     /// 丢弃。父被打断、子写完的东西却再也不见，两头都不报错，比卡住更难查。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn stop_interrupts_a_blocking_wait_and_returns_the_claim() {
-        // 子卡在首字节 30 秒。数值间距是刻意的：子的墙钟下面显式设成"不限时"、
-        // wait 自己的上限给到 60 秒，都远大于断言的 3 秒——所以"很快返回"这件事
-        // 只可能来自取消，不可能来自超时，也不可能来自子跑完了。
+    /// 造一个**必定还在跑**的子：卡在首字节 30 秒，且不受子墙钟约束。
+    ///
+    /// 两条 `subagent_wait` 路径的用例（§10-8 被 `/stop` 掐断、§10-5 反向的等待超时）
+    /// 都需要同一个稳态。30 秒的 mock 延迟 + `sc.timeout = None` 保证子不会自己收场，
+    /// 于是任何"提前返回"都只可能来自被测机制本身。
+    ///
+    /// `MockServer` 必须随返回值一起活着（调用方用 `_server` 接住）：它一被 drop，子会
+    /// 立刻拿到连接错误并落终态，稳态就没了——那会让两条用例都退化成"测了个已完成的子"。
+    async fn spawn_stalled_child() -> (
+        MockServer,
+        SubAgentContext,
+        String,
+        tokio::task::JoinHandle<ToolResult>,
+    ) {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
@@ -2938,7 +2972,7 @@ mod tests {
             true,
             MAX_PARALLEL_SUBAGENTS,
         );
-        sc.timeout = None; // 显式"不限时"：本用例里没有任何东西该替子收场
+        sc.timeout = None; // 不限时：没有任何东西该替子收场
 
         let id = SubAgentGroup::new_id();
         let frontend =
@@ -2968,6 +3002,14 @@ mod tests {
             sc.timeout,
         ));
 
+        (server, sc, id, driver)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop_interrupts_a_blocking_wait_and_returns_the_claim() {
+        // 数值间距是刻意的：子还要 30 秒、wait 上限给到 60 秒，断言却要求 3 秒内返回
+        // ——所以"很快返回"只可能来自取消，不可能来自超时，也不可能来自子跑完了。
+        let (_server, sc, id, driver) = spawn_stalled_child().await;
         let group = Arc::clone(&sc.group);
         let ctx = tool_context(Some(sc));
         let turn = ctx.turn_token.clone();
@@ -3018,6 +3060,93 @@ mod tests {
         );
 
         driver.abort(); // 收场：掐掉那条还要睡 30 秒的后台任务
+    }
+
+    /// RFC §10-5 的反向用例 + 短默认值的意义所在：**等待到点**时，返回值必须把
+    /// 模型推向"结束回合"，而不是让它以为"再等一轮"。
+    ///
+    /// 这条测试盯的不是超时机制本身（那由 `timeout_terminates_the_child_and_reports_it`
+    /// 管子的墙钟），而是那句纠正指令。它看起来像可有可无的文案，但 `WAIT_DEFAULT_SECS`
+    /// 从 300 降到 60 的全部价值就在于**多制造几次"把手还给模型"的时机**；那句指令没
+    /// 了，短默认值只会让模型连着调三次 wait，冻结时长一分不少、还多花两次 LLM 往返。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wait_timeout_hands_control_back_instead_of_inviting_another_wait() {
+        let (_server, sc, id, driver) = spawn_stalled_child().await;
+        let group = Arc::clone(&sc.group);
+        let ctx = tool_context(Some(sc));
+
+        let started = tokio::time::Instant::now();
+        let result = SubAgentWaitTool
+            .execute(json!({"subagent_id": id.clone(), "timeout_secs": 1}), &ctx)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "1 秒上限该在 1 秒附近返回，实际 {:?}",
+            elapsed
+        );
+        assert!(
+            result.is_error,
+            "没拿到报告就该报 error，不能把残缺当结论：{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("等待结束") && result.content.contains(&id),
+            "要说明是等待到点、并点名还在途的子：{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("现在请结束本回合"),
+            "到点必须给出动作指令，否则模型会把\"还在途\"读成\"再等一轮\"：{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("不要再调一次 subagent_wait")
+                || result.content.contains("**不要**接着再调一次 subagent_wait"),
+            "要显式劝退重复等待：{}",
+            result.content
+        );
+        assert_eq!(
+            group.state(&id).map(|s| s.status),
+            Some(SubAgentStatus::Running),
+            "返回时子应仍在跑——否则这条测的是完成路径"
+        );
+        assert!(
+            !group.is_claimed(&id),
+            "超时返回同样要归还预约，否则这份报告日后会被当成已交付而永久丢弃"
+        );
+
+        driver.abort();
+    }
+
+    /// `subagent_wait` 面向模型的两处时长文案必须与 `WAIT_DEFAULT_SECS` 一致。
+    ///
+    /// schema 那处是插值（天然同步）；description 那处是字面量（`-> &str` 插不了值），
+    /// 所以要有这条守着。改常量忘改文案 = 用一个假数字指导模型决策，与 RFC §13-15
+    /// 那条"配额文案要读生效值"是同一类静默谎言。
+    #[test]
+    fn wait_wording_states_the_effective_default() {
+        let want = WAIT_DEFAULT_SECS.to_string();
+
+        let d = SubAgentWaitTool.description();
+        assert!(
+            d.contains(&want),
+            "description 要写出生效缺省 {} 秒，当前文案里没有它",
+            want
+        );
+
+        let schema = SubAgentWaitTool.parameters_schema();
+        let arg = schema["properties"]["timeout_secs"]["description"]
+            .as_str()
+            .expect("timeout_secs 应带 description");
+        assert!(
+            arg.contains(&want),
+            "参数说明要写出生效缺省 {} 秒：{}",
+            want,
+            arg
+        );
     }
 
     /// 父前端的记录替身：同时记录**事件**与**确认请求**，用来钉 §10-11 的冒泡契约。

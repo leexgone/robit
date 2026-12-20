@@ -295,11 +295,13 @@ pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
 | --- | --- | --- |
 | `subagent_id` | string? | 等一个 |
 | `all` | bool | 等全部在途子（与 id 互斥；都给 = 参数错误） |
-| `timeout_secs` | int? | 缺省 `SUBAGENT_TIMEOUT` 剩余量，上限同 |
+| `timeout_secs` | int? | 缺省 **60 秒**（`WAIT_DEFAULT_SECS`）；生效值 = `min(本参数, 子墙钟上限)` |
+
+> **草案这里写错了，实现后再次纠正**（2026-12-20 真机首跑）。草案写"缺省 = 子的墙钟剩余量，上限同"，落地时先取成 300 秒。两者都不行：那等于允许一次 `wait` 合法占掉父整个回合（墙钟缺省 900 秒），而 `wait` 的语义只是"我现在就要答案"的便利通道，不该有资格把回合钉住几分钟——实测模型确实这么用了（103.7 秒冻结，见 §13-20）。现取 60 秒，理由见 §13-21。
 
 - 返回：完成子智能体的**完整报告**（等价于它回灌进历史的那份），多 id 时逐份拼接。
 - **实现要点（C4）**：`wait` 必须自己 await `SubAgentGroup` 里的 per-task `watch::Receiver<SubAgentState>`，**不能**等 `done_rx`——`done_rx` 只在父 `run()` 顶层 select 被读，而此刻父正卡在工具里，永远不会读。等 `watch` 才是对的。
-- **重复交付的去向**（必须定死，否则同一份报告进历史两次）：`RunningChild.claimed: Arc<AtomicBool>`。`subagent_wait` 取到报告时 `swap(true)`；work future 结束时若 `claimed` 已为真，就返回 `ToolResult::success("结果已经 subagent_wait 交付，勿重复")` 这样的**短占位**而不再是整份报告。反向也成立：`wait` 超时/被取消而没 `claim`，通知照常回灌，一次不多一次不少。CAS 保证**恰好一条路径**携带全文。
+- **重复交付的去向**（必须定死，否则同一份报告进历史两次）：`RunningChild.claimed: Arc<AtomicBool>`。~~`subagent_wait` 取到报告时 `swap(true)`~~　**实现改为"先占后等"**（§13-7）：`wait` 在**进入等待循环之前**就 `claim(id)`；若退出循环时该子仍未落定（超时或被 `/stop` 掐断），则 `release_claim(id)` 把预约还回去——**否则这份报告日后到达时会被当成"已交付"而永久静默丢弃**，两头都不报错。work future 结束时若 `claimed` 仍为真，返回短占位而不是整份报告。CAS 依旧保证**恰好一条路径**携带全文；两个退出分支各有一条用例钉住：`stop_interrupts_a_blocking_wait_and_returns_the_claim`（取消）与 `wait_timeout_hands_control_back_instead_of_inviting_another_wait`（超时）。
 - **代价要写进 description**：等待期间父回合停住，用户的新消息、`/stop` 之外的交互、其他后台任务的完成通知全部排队（C4）。`/stop` 本身能生效，靠的是 `turn_token`（C6→M0）。
 
 ### 6.4 `subagent_kill`（终止，D1 明要）
@@ -430,7 +432,7 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 - [x] TUI：里程碑渲染成缩进的 `SystemNotice` 行（**不是**草案说的"往 `ToolStatus` 追加预览行"——`ToolStatus::Running` 没有 payload 字段，塞进去要动枚举；而事件天然晚于卡片入列，视觉上就挂在卡下。差异见 §13-12，递归渲染仍留 M2）。
 - [x] 配置 `enabled` 缺省 `true`（`robit_ai::config::SubAgentConfig` + **唯一的**读取入口 `resolve_subagent_enabled`，禁手抄 `unwrap_or`）+ `docs/protocol.md`（`SubagentUpdate` 事件行、`subagent_update` 帧、`confirm_request.origin`）+ `docs/architecture.md`（并发待批一节，并订正了过时的"oneshot 单槽"表述）+ `CLAUDE.md`（工具表两行 + `[app.subagent]` 段 + `enabled_tools` 注释）+ CHANGELOG（Added/Changed/Fixed 三段，明写默认开启与回退方法）。
 - [x] TUI 确认槽由单格改为 FIFO 队列（`App::pending_confirms` + `enqueue_confirmation` / `close_current_confirmation`），状态行显示 `[Y/N·还有 N 条待确认]`。**修掉的是本特性引入的一个静默缺陷**，见 §13-18。
-- [~] 测试（§10）：**15 条里落了 13 条**。`robit-agent` 新增 32 条（`tool::subagent` 27、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 1、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 3 条**；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1042 passed / 0 failed / 3 ignored**（基线 983，净 +59）。
+- [~] 测试（§10）：**15 条里落了 13 条**。`robit-agent` 新增 34 条（`tool::subagent` 29、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 1、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 3 条**；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1044 passed / 0 failed / 3 ignored**（基线 983，净 +61）。
 
   **已覆盖**：§10-1 镜像正确性、-3 无孙、-4 收口不串台（**已做变异验证**：把子的 `TextDelta` 改成转发给父前端，用例立刻以 `子事件泄漏进父通道：["TextDelta"]` 变红）、-5 去重降级、-6 kill 真能杀、-7 **经 `async_runner` 的取消**（补测过程发现并修掉一个真实缺陷，见 §13-14）、-9 配额不排队、-12 报告自截、-15 默认开启/关闭双向；另加一条**全链路 e2e**（真实父 Agent 携 `with_subagent` 跑完"派发 → pending 占位 → 子后台完成 → `handle_async_done` 回灌 → 父被唤醒答第二次"，四断言齐备）。
 
@@ -583,6 +585,15 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
     - **修法（纯文案，零机制变更）**：占位符改成命令式默认动作"**现在请收尾本回合**"+ 明写代价（"等待期间整个回合是停住的，用户的新消息和其它后台完成通知全排在后面"）+ 点名"别轮询 status（它只会反复回答'还在跑'）"；提示词加一条 **Once you dispatch, wrap up the turn**；`subagent_status` description 补"**用途是撞车检查，不是进度轮询**"；把"要串行就先 subagent_wait"（两处）改成"等完成通知到了再派下一个"——原句把 wait 写成串行化的**唯一**手段，而通知路径本来就能串行，这是把副作用当成了工具。
     - **为什么 27 条用例 + 十道变异一个都没抓到**：这不是代码不变式，是**模型面对的激励结构**。测试能证明"`wait` 会阻塞且能被 `/stop` 掐断"，永远证不了"模型不该去调它"。**教训：凡是把选择权交给模型的机制，文案就是它的一半实现**，而这一半此前只被当作说明书写。真机跑一次顶十道变异。
     - 与本 RFC 决策无冲突：D1（派发即返回 + 完成回灌）恰恰要求父不该守着；本次是把实现偏离决策的地方掰回来，不是改决策。
+
+21. **`subagent_wait` 的缺省等待从 300 秒降到 60 秒，并让超时返回变成"纠正时机"而不是"再等一轮的邀请"**（2026-12-20，用户批准）。
+    - **为什么单靠文案不够**：`subagent_wait` 的 description **原本就写着**"通常不需要它 / 只在下一步决策依赖报告时才等 / 代价是本回合停住"（`subagent.rs`:1529-1538），机制、劝退、代价三样齐全，模型还是连着查两次 status 再 wait 满 103.7 秒。所以**不能归因为"模型不知道"**——那条劝退在 schema 里属于冷读，而派发返回的占位符是热读（刚拿到 tool result、正要决定下一步），后者一句"也可以随时用 subagent_status / subagent_wait 查它"就压过了几十行之外的说明。位置与时机，不是内容。
+    - **还有一层不是文案能解释的**：那次是单目标任务，派发之后父**确实无事可做**。对它而言"结束回合让用户干等"像半途而废，"当场等完再答"更像负责——日志支持这个读法：两次 status 之间各输出了 74 / 65 字（在播报进展），到 wait 那步是 **0 字直接调工具**。行为形态是"我在替你盯着"，不是"我以为没人会通知我"。所以新加的那条 `Once you dispatch, wrap up the turn` 不是在补知识，是在**指定动作优先级**。
+    - **短默认值的真正作用**：60 秒不是"少冻一会儿"这么小。它是**制造纠正时机**——等不满就把手还给模型，让它看见那句"现在请结束本回合，别再调 wait 或轮询 status"，由通知在子完成时重新叫醒它。300 秒等于把这次机会抹掉（一等就等到底，正好命中"当场交付"的偏好）。
+    - **两个分支分开写**：被 `/stop` 掐断时不教"结束回合"（回合本就在收尾），只陈述事实；超时才给动作指令。测试各自钉一条，且都断言 `release_claim` 已归还预约。
+    - **文案与常量不许分头演化**：`timeout_secs` 的参数说明用 `format!` 插 `WAIT_DEFAULT_SECS`；`description()` 返回 `&str` 插不了值，留字面量并由 `wait_wording_states_the_effective_default` 守着。**变异验证**：把常量改成 90 → 插值那处自动跟上、字面量那处以"description 要写出生效缺省 90 秒"变红；把超时分支的纠正指令换回旧的中性文案 → `wait_timeout_hands_control_back_...` 变红。这与 §13-15"配额文案要读生效值"是同一类静默谎言。
+    - **仍然存在的缺口（诚实记录）**：模型可以显式传 `timeout_secs: 600`，此时只受子墙钟（缺省 900）约束，照样能钉住十分钟。本次只调**缺省值**（用户批准的范围），没加显式上限。若真机看到模型学会传大数，再收一道 `WAIT_MAX_SECS` 钳位。
+    - 无法证实的部分说清楚：本次日志里 thinking 命中 **0 条**（qwen3.7-plus 那几轮没落思考流），所以"模型为什么这么选"是从时序和行为形态**推**的，不是它自述的。真要定论得做 A/B：同一句任务，旧文案与新文案各跑一遍，比 status/wait 的出现次数。
 
 ## 14. 落地时发现的相邻缺陷（已核实，未在本次修）
 
