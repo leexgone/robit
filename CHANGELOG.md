@@ -8,6 +8,8 @@
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-20
+
 ### Added
 
 - **子智能体（subagent）：把自包含的子任务派给一个独立运行的内层 Agent 在后台执行**（`robit-agent::tool::subagent`，设计见 [`docs/robit-rfc-subagent.md`](docs/robit-rfc-subagent.md)）。四个新工具：`subagent`（派发，立即返回 id）、`subagent_status`（查状态，含**已触碰文件**清单）、`subagent_wait`（等并直接取回完整报告）、`subagent_kill`（终止在途子并回收并发额度）。
@@ -643,7 +645,8 @@ IM 出站 Markdown 表格投影（子木第七轮移交 R17）。需求移交件
 
 > 上述后两条共同导致了「万象生图请求被拦截无响应、智能体得不到超时提醒」的现场现象：截断 panic 发生在异步生图任务里，而该任务无 panic 兜底，于是静默死掉、永不回报。
 
-[Unreleased]: https://github.com/leexgone/robit/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/leexgone/robit/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/leexgone/robit/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/leexgone/robit/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/leexgone/robit/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/leexgone/robit/compare/v0.13.0...v0.14.0
