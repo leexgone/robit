@@ -385,7 +385,7 @@ struct SubAgentFrontend {
 | `robit-web` | `ConfirmSlot = Arc<Mutex<Option<PendingConfirm>>>`（`bridge.rs`:28），注释 :24-27 明写"单槽，替换即把旧 responder drop 掉 ⇒ 旧等待者判为 deny" | 改成 `HashMap<tool_call_id, PendingConfirm>`；`resolve_confirm(id, approved)`（:208-218）**已经按 id 匹配**，改动面很小。**不改的后果**：子的确认把父的顶掉，父那一批工具被静默拒绝 |
 | `robit-chatbot` | `check_confirmation_response` 取"该 chat **第一个**前缀匹配"（`confirmer.rs`:191-194），且 `handle_message` 关键词命中即 `return`（`manager.rs`:438-444） | 确认文案加短序号（`format_confirmation_prompt`，`confirmer.rs`:241-244 现只印"工具/参数/N 秒内有效"）：`⚠️ 需要确认 [3/4] · 子智能体 a1b2 · bash`；回复寻址扩为 `确认` = 最早一条（FIFO，兼容旧行为）、`确认 3` = 按序号、`确认 <id前缀>` = 按 id。**不改的后果**：父子同时待批时答错对象，且答"确认"的人以为在答父的 |
 | `robit-gui` | 等待**无超时**（`frontend.rs`:127 `rx.await.unwrap_or(false)`）；`requires_confirm` 硬编码名单（C8） | ① 加超时（对齐 Bot 的 `confirm_timeout_secs`，缺省 60s 判拒绝），否则一个断线的 WebView 能把子永久挂住；② C8 的名单改成读 `ToolRegistry::requires_confirmation`——子的 `bash`/`write`/`edit` 恰好在名单里所以**不阻塞 M1**，但 `generate_image`/`forget`/`schedule_*` 的既有死等要一并收掉 |
-| `robit-tui` | `request_tool_confirmation` 走 `confirm_tx` + `oneshot`（`tui_frontend.rs`:27-43），Agent 在**独立 tokio task**（`tui/main.rs`:200-202） | **无需改动**：TUI 事件循环与 Agent 并发跑，父子各拿一个 `InputMode::Confirmation` 槽（`app.rs`:49-57 带 `tool_call_id` + `responder`）。只需处理"两个待批同时挂"时后到者覆盖 `input_mode` 的观感——M1 接受（父在 idle 时子的确认是唯一常见情形） |
+| `robit-tui` | `request_tool_confirmation` 走 `confirm_tx` + `oneshot`（`tui_frontend.rs`:27-43）；主循环收到请求时**直接给 `input_mode` 赋值**，而 `InputMode::Confirmation` 是单格（`tool_call_id` + `Option<responder>`） | ⚠️ **草案在这里判断错了**（原文写"无需改动、只是观感、M1 接受"）。实情：第二次赋值会 drop 掉前一条的 `oneshot::Sender`，而 `tui_frontend.rs`:39-42 把"发送端消失"翻译成 `Ok(false)` ⇒ **用户从未看见、从未按键，父那次工具调用就被静默判成"拒绝"**。不是观感问题，是静默改写用户决策；而"父卡在确认上 + 子在后台也要确认"恰是 D1+D3 的典型形态。**必修**，见 §13-18 |
 
 ## 8. 配置（只剩一个开关，D4/D5）
 
@@ -429,12 +429,13 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 - [x] `AgentEvent::SubagentUpdate` + 五处 exhaustive match 加臂（`tui/app.rs`、`gui/frontend.rs`、`chatbot/frontend.rs`、`robit-web/event.rs`、agent 测试桩）。
 - [x] TUI：里程碑渲染成缩进的 `SystemNotice` 行（**不是**草案说的"往 `ToolStatus` 追加预览行"——`ToolStatus::Running` 没有 payload 字段，塞进去要动枚举；而事件天然晚于卡片入列，视觉上就挂在卡下。差异见 §13-12，递归渲染仍留 M2）。
 - [x] 配置 `enabled` 缺省 `true`（`robit_ai::config::SubAgentConfig` + **唯一的**读取入口 `resolve_subagent_enabled`，禁手抄 `unwrap_or`）+ `docs/protocol.md`（`SubagentUpdate` 事件行、`subagent_update` 帧、`confirm_request.origin`）+ `docs/architecture.md`（并发待批一节，并订正了过时的"oneshot 单槽"表述）+ `CLAUDE.md`（工具表两行 + `[app.subagent]` 段 + `enabled_tools` 注释）+ CHANGELOG（Added/Changed/Fixed 三段，明写默认开启与回退方法）。
-- [~] 测试（§10）：**15 条里落了 10 条**。`robit-agent` 新增 26 条（`tool::subagent` 21、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 1、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1032 passed / 0 failed / 3 ignored**（基线 983，净 +49）。
+- [x] TUI 确认槽由单格改为 FIFO 队列（`App::pending_confirms` + `enqueue_confirmation` / `close_current_confirmation`），状态行显示 `[Y/N·还有 N 条待确认]`。**修掉的是本特性引入的一个静默缺陷**，见 §13-18。
+- [~] 测试（§10）：**15 条里落了 12 条**。`robit-agent` 新增 31 条（`tool::subagent` 26、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 1、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 3 条**；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1041 passed / 0 failed / 3 ignored**（基线 983，净 +58）。
 
   **已覆盖**：§10-1 镜像正确性、-3 无孙、-4 收口不串台（**已做变异验证**：把子的 `TextDelta` 改成转发给父前端，用例立刻以 `子事件泄漏进父通道：["TextDelta"]` 变红）、-5 去重降级、-6 kill 真能杀、-7 **经 `async_runner` 的取消**（补测过程发现并修掉一个真实缺陷，见 §13-14）、-9 配额不排队、-12 报告自截、-15 默认开启/关闭双向；另加一条**全链路 e2e**（真实父 Agent 携 `with_subagent` 跑完"派发 → pending 占位 → 子后台完成 → `handle_async_done` 回灌 → 父被唤醒答第二次"，四断言齐备）。
 
   **仍未覆盖，别当成已完成**（按风险排序）：
-  - §10-11 **确认冒泡**：`auto_approve=false` 时子的 `write` 是否真发出**一条**带 `origin`、且 `name` 未被改写的确认请求——只有 GUI 侧的 registry 同源测试间接碰到，子路径本身没测。
+  - ~~§10-11 确认冒泡~~ **已覆盖**：3 条用例钉住"`origin` 必带、`name` 原样、`auto_approve` 时一条都不问、手动模式必须转发子的 `ToolCallRequested`"，并做了变异验证。**而且顺着这条查出一个真缺陷（TUI 单格确认槽静默拒绝）并已修**——见 §13-18。这条从"欠测试"变成"欠测试 + 藏着 bug"，是本次收尾里收益最大的一条。
   - §10-14 **已用更好的办法解决，不是"没测"**。原计划的"源码形状 grep 钉子"针对的是错的问题：`turn_cancel()` 写在 `child.run(..)` 之后是 use-of-moved-value，编译器直接拦。真正会静默失效的是 `with_subagent` 一次性烘焙 `max_steps` 造成的 builder 顺序要求——已改为**在使用点现取**（`Agent::subagent_context_for_call`），不变式被消灭，并由 `subagent_child_step_cap_is_independent_of_builder_order` 双向断言（见 §13-17）。
   - §10-2 记忆隔离：靠 `build_child` 硬编码 `MemoryMode::Off` + 排除集断言保证，**没有**直接断言"子的 system prompt 里没有 `memory.md` 内容"。
   - §10-8 / -10 / -13：`wait` 被 `/stop` 掐断、超时路径、事件限流——超时不可测（900s 常量不可注入），是"配额做成编译期常量"（D5）直接换来的代价，记在这里以免被遗忘。
@@ -516,7 +517,7 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 
 ## 13. M0 + M1 实施注记（与草案的差异）
 
-落地于 v0.17 批次的 M0 + M1（`cargo test --workspace` 1032 passed / 0 failed / 3 ignored，基线 983）。逐条记实现与本文不一致处，**并注明理由**——将来读代码的人需要知道哪个是刻意的。
+落地于 v0.17 批次的 M0 + M1（`cargo test --workspace` 1041 passed / 0 failed / 3 ignored，基线 983）。逐条记实现与本文不一致处，**并注明理由**——将来读代码的人需要知道哪个是刻意的。其中 §13-14 / -17 / -18 三条是**实现推翻草案**的情形（草案给的方案要么多余、要么判断错误），保留原判断是为了让后来者知道错在哪。
 
 1. **`retain_names` 换成 `mirror_excluding`（§4.3 → 落地 §5.2）**。草案里 `retain_names` 是配合 v1 角色体系的"allow 列表最终仲裁"；D5 取消角色后，子的面变成"父的镜像 − 排除集"，语义是**减法**。`ToolRegistry` 内部因此从 `Box<dyn Tool>` 改为 `Arc<dyn Tool>`（`register` / `register_boxed` 签名不变，公开 API 零破坏），并加 `get(name) -> Option<Arc<dyn Tool>>`。回归测试 `mirror_keeps_domain_and_write_tools_and_drops_the_excluded` 就是这条改动的存在理由：**重建**注册表会丢掉宿主 `extra_tools` 的领域工具，镜像不会。
 2. **§5.1 的"只减不增"构造期校验取消了**。草案要求 `role.tools ⊆ parent_tool_names` 并 WARN 点名被剔除项——那是给"allow 列表由用户手写"设计的。改成镜像后，子的面在定义上就是父的子集，**不可能放大权限**，校验成了空话。少一份代码、少一个可能写歪的分支。
@@ -553,6 +554,14 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
     - **测试不需要新增公开 API**：`agent.rs` 的 `mod tests` 就在同一文件，可直接读私有的 `agent.subagent`。`subagent_child_step_cap_is_independent_of_builder_order` 断言正序 / 反序 / 未覆盖 `max_steps` 三种排法都得到同一个值。**变异验证**：把使用点的继承去掉，该用例在第一条断言就红（"子的步数应继承父的 [app] max_steps"）。
     - 顺带订正三处宿主注释与两处 `SubAgentContext` 文档——它们原本写着"顺序是硬要求"，改动后就变成假的。**过时的注释比没有注释更坏**，所以这一步不是可选的收尾。
     - 仍然没测的一处（也决定不测）：若有人给 `group.register()` 传一个新建的 `TurnCancel::new()` 而不是子的那份，编译能过。追了后果：`kill` 令牌仍在 `run_child` 的 select 里被观察，所以 `subagent_kill` 依然能停住子；退化的是"优雅停止"变成"硬 drop"（跳过子 `run()` 的 drain 与回合检查点，少几行归档文本）。功能没坏，只是变粗糙，为它写测试收益不划算。
+
+18. **TUI 的确认槽是单格的：父子并发确认时，前一条会被静默判成"拒绝"。草案把它判成"观感问题、M1 可接受"是错的**。
+    - **链路**：主循环收到 `ConfirmRequest` 时直接 `app.input_mode = InputMode::Confirmation { .. }`。第二次赋值会 drop 掉前一条的 `Option<oneshot::Sender<bool>>`；而 `TuiFrontend::request_tool_confirmation` 把 `rx.await` 的错误分支写成 `Ok(false)`（`tui_frontend.rs`:39-42）。于是不报错、不警告、屏幕上从未出现过那个提示，父 Agent 的历史里却留下一句 `User rejected this tool call`——模型于是以为用户不同意。
+    - **为什么是本特性引入的**：之前一个 TUI 进程只有一个 Agent，工具串行执行（`agent.rs`:1330），结构上不可能有两条并发确认。D1（后台）+ D3（子可写）第一次让它成为常态。我当时写的"父在 idle 时子的确认是唯一常见情形"恰好说反了。
+    - **修法**：`App` 加 `pending_confirms: VecDeque<ConfirmRequest>`；`enqueue_confirmation` 入队并在当前无展示项时上屏；`close_current_confirmation` 答复后提队首；`ui.rs` 状态行显示 `[Y/N·还有 N 条待确认]`——否则用户答完当前条会以为处理完了，而下一条其实还堵着。
+    - **为什么不在子一侧排队**：碰撞的另一方是**父自己的**待批，`SubAgentFrontend` 根本看不见它，锁放不到正确的位置。正确位置是前端按到达顺序排队——这与 Web 的 map 化、Bot 的 `seq` 化同一个方向：三处前端原本都隐含"一个会话 = 一条串行确认流"，现在都显式支持多条。
+    - **测试**：`robit-tui` 的 `app.rs` 此前一条用例都没有，本次 3 条。核心断言不是"哪条上屏"，而是**还没轮到的那些 responder 必须都活着**（`unanswered()` 用 `try_recv() == Err(Empty)` 判——旧行为的全部症状就是它被提前 drop）。**变异验证**：把 `enqueue_confirmation` 退回旧的直接赋值，两条用例同时变红。
+    - 顺带修掉的相邻问题：`is_finished()` 在 `tokio::sync::oneshot::Receiver` 上不存在（mpsc 才有），测试改用 `try_recv`。这是写测试时撞出来的，不是先验知识。
 
 ## 14. 落地时发现的相邻缺陷（已核实，未在本次修）
 

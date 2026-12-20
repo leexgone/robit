@@ -2881,6 +2881,193 @@ mod tests {
         );
     }
 
+    /// 父前端的记录替身：同时记录**事件**与**确认请求**，用来钉 §10-11 的冒泡契约。
+    ///
+    /// 单独一个类型（而不是扩展现有的 `Recorder`）是为了不动那几条已经依赖
+    /// `Recorder { tx }` 字面量构造的用例。
+    struct SpyFrontend {
+        events: Mutex<Vec<&'static str>>,
+        confirms: Mutex<Vec<ToolCallInfo>>,
+        answer: bool,
+    }
+
+    impl SpyFrontend {
+        fn new(answer: bool) -> Arc<Self> {
+            Arc::new(Self {
+                events: Mutex::new(Vec::new()),
+                confirms: Mutex::new(Vec::new()),
+                answer,
+            })
+        }
+        fn event_tags(&self) -> Vec<&'static str> {
+            self.events.lock().unwrap().clone()
+        }
+        fn confirms(&self) -> Vec<ToolCallInfo> {
+            self.confirms.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Frontend for SpyFrontend {
+        async fn on_event(&self, event: AgentEvent) -> Result<()> {
+            let tag = match event {
+                AgentEvent::TextDelta(_) => "text_delta",
+                AgentEvent::ThinkingDelta(_) => "thinking_delta",
+                AgentEvent::ToolCallRequested { .. } => "tool_call_requested",
+                AgentEvent::ToolCallResult { .. } => "tool_call_result",
+                AgentEvent::TurnComplete => "turn_complete",
+                AgentEvent::Error(_) => "error",
+                AgentEvent::SkillTriggered { .. } => "skill_triggered",
+                AgentEvent::AsyncToolCompleted { .. } => "async_tool_completed",
+                AgentEvent::ScheduledTaskFired { .. } => "scheduled_task_fired",
+                AgentEvent::SubagentUpdate { .. } => "subagent_update",
+                AgentEvent::ContextInfo { .. } => "context_info",
+            };
+            self.events.lock().unwrap().push(tag);
+            Ok(())
+        }
+
+        async fn request_tool_confirmation(&self, info: &ToolCallInfo) -> Result<bool> {
+            self.confirms.lock().unwrap().push(info.clone());
+            Ok(self.answer)
+        }
+    }
+
+    /// 手工模式下子要确认时：必须**恰好一条**冒泡到父前端，且
+    /// `origin` 标注来源、**`name` 一个字节都没被改**、`id` 原样透传。
+    ///
+    /// `name` 不能携带来源这件事是硬约束：GUI 按 `name` 查 registry 决定是否渲染
+    /// 按钮（RFC C8），把来源拼进 name 会让确认卡片直接失效——症状比"看不出是谁在问"
+    /// 严重得多。所以这条断言是防未来有人"顺手美化文案"。
+    #[tokio::test]
+    async fn child_confirmation_bubbles_once_tagged_and_with_name_untouched() {
+        let (_server, client) = mock_llm(text_sse("x")).await;
+        let spy = SpyFrontend::new(false);
+        let sc = subagent_context(
+            client,
+            parent_registry(&[("write", true)]),
+            Arc::clone(&spy) as Arc<dyn Frontend>,
+            // 手动模式：子必须问到人。
+            false,
+            MAX_PARALLEL_SUBAGENTS,
+        );
+        let id = "ab12cd34";
+        let frontend = SubAgentFrontend::new(&sc, "tc_parent".into(), id.into(), "改解析器".into());
+
+        let info = ToolCallInfo {
+            id: "call_child_write".into(),
+            name: "write".into(),
+            arguments: r#"{"file_path":"src/p.rs"}"#.into(),
+            origin: None,
+        };
+        let approved = frontend.request_tool_confirmation(&info).await.unwrap();
+
+        assert!(!approved, "父前端答拒绝，子应拿到拒绝");
+        let got = spy.confirms();
+        assert_eq!(got.len(), 1, "应恰好冒泡一条确认请求");
+        assert_eq!(got[0].name, "write", "name 不得携带来源（GUI 按它查 registry）");
+        assert_eq!(got[0].id, "call_child_write", "id 必须原样透传，否则回填找不到等待者");
+        let origin = got[0]
+            .origin
+            .clone()
+            .expect("冒泡的确认必须带 origin，否则用户分不清是谁在问");
+        assert!(
+            origin.contains("subagent") && origin.contains(id),
+            "origin 要能定位到具体是哪个子：{}",
+            origin
+        );
+    }
+
+    /// 自动批准模式下**一条都不问**：既不冒泡确认，也不把子的 `ToolCallRequested`
+    /// 灌进父的会话列表（那会让用户看到一排莫名出现的工具卡片）。
+    #[tokio::test]
+    async fn auto_approve_child_never_bubbles_confirmation_or_tool_cards() {
+        let (_server, client) = mock_llm(text_sse("x")).await;
+        let spy = SpyFrontend::new(true);
+        let sc = subagent_context(
+            client,
+            parent_registry(&[("write", true)]),
+            Arc::clone(&spy) as Arc<dyn Frontend>,
+            true,
+            MAX_PARALLEL_SUBAGENTS,
+        );
+        let frontend = SubAgentFrontend::new(&sc, "tc_parent".into(), "id1".into(), "标签".into());
+
+        frontend
+            .on_event(AgentEvent::ToolCallRequested {
+                tool_call_id: "c1".into(),
+                name: "write".into(),
+                arguments: "{}".into(),
+            })
+            .await
+            .unwrap();
+        let info = ToolCallInfo {
+            id: "c1".into(),
+            name: "write".into(),
+            arguments: "{}".into(),
+            origin: None,
+        };
+        assert!(
+            frontend.request_tool_confirmation(&info).await.unwrap(),
+            "继承父的 auto_approve ⇒ 直接批准"
+        );
+
+        assert!(spy.confirms().is_empty(), "auto_approve 时不该问任何人");
+        let tags = spy.event_tags();
+        assert!(
+            !tags.contains(&"tool_call_requested"),
+            "不该把子的工具卡片灌进父的会话流：{:?}",
+            tags
+        );
+        assert!(
+            tags.contains(&"subagent_update"),
+            "但仍要有可观测的里程碑：{:?}",
+            tags
+        );
+    }
+
+    /// 手动模式的另一半：**必须**转发子的 `ToolCallRequested`。
+    ///
+    /// 这不是美化，是功能正确性的前提：`GuiFrontend::request_tool_confirmation` 只往
+    /// map 里塞一个 oneshot、自己不发任何事件，React 的 Allow/Deny 按钮条挂在**先到的
+    /// 工具卡片**上。少了这条转发，子要求写文件时用户会看到一个永远不出现的弹窗
+    /// （而 GUI 的确认已有超时，症状就是"子的写操作被静默拒绝，谁都不知道为什么"）。
+    #[tokio::test]
+    async fn manual_mode_forwards_child_tool_card_so_confirmation_can_be_answered() {
+        let (_server, client) = mock_llm(text_sse("x")).await;
+        let spy = SpyFrontend::new(true);
+        let sc = subagent_context(
+            client,
+            parent_registry(&[("write", true)]),
+            Arc::clone(&spy) as Arc<dyn Frontend>,
+            false,
+            MAX_PARALLEL_SUBAGENTS,
+        );
+        let frontend = SubAgentFrontend::new(&sc, "tc_parent".into(), "id2".into(), "标签".into());
+
+        frontend
+            .on_event(AgentEvent::ToolCallRequested {
+                tool_call_id: "child_call".into(),
+                name: "edit".into(),
+                arguments: "{}".into(),
+            })
+            .await
+            .unwrap();
+
+        let tags = spy.event_tags();
+        assert!(
+            tags.contains(&"tool_call_requested"),
+            "手动模式必须转发子的卡片，否则确认无处可点：{:?}",
+            tags
+        );
+        // 转发的是原始 id/name（前端靠 id 回填 oneshot）。
+        assert!(
+            tags.contains(&"subagent_update"),
+            "转发之外仍要有里程碑：{:?}",
+            tags
+        );
+    }
+
     #[tokio::test]
     async fn status_tool_surfaces_touched_paths_for_conflict_checks() {
         let group = Arc::new(SubAgentGroup::new());

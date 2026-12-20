@@ -655,9 +655,17 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) {
     };
 
     let mode_indicator = match &app.input_mode {
-        InputMode::Confirmation { .. } => " [Y/N] ",
-        _ if app.input.multi_line => " [Multi-line] ",
-        _ => "",
+        // 排队可见性：父与后台子智能体可能同时要求确认，一次只展示一条，
+        // 必须让用户知道后面还有几条没答（否则答完这条界面"平静"地回到常态，
+        // 用户会以为已经处理完，其实下一条还堵着）。见 RFC §13-18。
+        InputMode::Confirmation { .. } if app.pending_confirmation_count() == 0 => {
+            " [Y/N] ".to_string()
+        }
+        InputMode::Confirmation { .. } => {
+            format!(" [Y/N·还有 {} 条待确认] ", app.pending_confirmation_count())
+        }
+        _ if app.input.multi_line => " [Multi-line] ".to_string(),
+        _ => String::new(),
     };
 
     let block = Block::default()

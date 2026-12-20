@@ -332,10 +332,10 @@ async fn run_event_loop(
                         &req.tool_info.id,
                         crate::app::ToolStatus::AwaitingConfirmation,
                     );
-                    app.input_mode = InputMode::Confirmation {
-                        tool_call_id: req.tool_info.id,
-                        responder: Some(req.responder),
-                    };
+                    // 走队列而不是直接赋值：后台子智能体也可能请求确认，直接赋值会
+                    // drop 掉正在等待的那条的 responder ⇒ 用户没按过键却被判"拒绝"
+                    // （子智能体 RFC §13-18）。
+                    app.enqueue_confirmation(req);
                     needs_draw = true;
                 }
             }
@@ -437,7 +437,8 @@ async fn handle_crossterm_event(
                         // agent sends back is displayed as "Rejected", not "Failed".
                         app.rejected_tool_ids.insert(id);
                     }
-                    app.input_mode = InputMode::Normal;
+                    // 撤下当前这条，并把排队的下一条提上来（如果有）。
+                    app.close_current_confirmation();
                 }
                 return;
             }
