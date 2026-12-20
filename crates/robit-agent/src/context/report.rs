@@ -29,10 +29,23 @@ use crate::event::SessionId;
 /// 否则 `/context` 的分桶与实际触发截断的估算脱钩。
 pub const IMAGE_TOKEN_ESTIMATE: usize = 2000;
 
-/// `downgrade_history_images` 写入的占位标记前缀（agent.rs 侧构造）。
+/// `downgrade_history_images` 写入的占位标记前缀（整句只能由 [`downgraded_image_note`] 构造）。
 /// 报告据此统计「已降级」的历史图片数——这类图片不再计入 live 占用，
 /// 用户看到用量突然下降时需要一个解释出口（RFC §9-T2）。
-pub const DOWNGRADED_IMAGE_MARKER: &str = "[历史图片已省略：";
+///
+/// 这段文本会进模型的请求体，故按 §13-25 口径保持英文；`/context` 里解释它的**界面**文案
+/// 仍是中文（那属于 (b) 类，不进模型）。
+pub const DOWNGRADED_IMAGE_MARKER: &str = "[History images omitted: ";
+
+/// 组装降级说明整句。**不要**在调用点另写一份：计数是按 [`DOWNGRADED_IMAGE_MARKER`]
+/// `find` 之后取紧跟的数字解析的（`count_downgraded_images`），前缀与句子分头演化会让
+/// 统计静默归零——数字错了比没数字更坏。
+pub fn downgraded_image_note(count: usize) -> String {
+    format!(
+        "{DOWNGRADED_IMAGE_MARKER}{count} image(s) were sent to the model and are not resent, \
+         to keep the request small]"
+    )
+}
 
 /// `/context` 的展示粒度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1526,7 +1539,8 @@ mod tests {
             sys("base"),
             user_with_image("图一", "data:image/png;base64,BBB"),
             user_with_image("图二", "data:image/png;base64,CCC"),
-            user("[历史图片已省略：3 张图片已发送给模型，为控制请求体积不再重复发送]"),
+            // 由构造器生成，而不是重写一遍字面量：这样这条用例同时证明「写」与「读」同源
+            user(&downgraded_image_note(3)),
         ];
         let r = report_for(&m, &msgs, None, 0);
 
@@ -1541,13 +1555,18 @@ mod tests {
     #[test]
     fn downgraded_image_parse_is_safe() {
         assert_eq!(count_downgraded_images("无标记"), 0);
-        assert_eq!(count_downgraded_images("[历史图片已省略：7 张"), 7);
         assert_eq!(
-            count_downgraded_images("[历史图片已省略：2 张图片]\n再来一段\n[历史图片已省略：5 张图片]"),
+            count_downgraded_images(&format!("{DOWNGRADED_IMAGE_MARKER}7 image(s)")),
+            7
+        );
+        assert_eq!(
+            count_downgraded_images(&format!(
+                "{DOWNGRADED_IMAGE_MARKER}2 image(s)]\n再来一段\n{DOWNGRADED_IMAGE_MARKER}5 image(s)]"
+            )),
             7
         );
         // 标记后紧跟非数字不应 panic，也不误计
-        assert_eq!(count_downgraded_images("[历史图片已省略：x 张"), 0);
+        assert_eq!(count_downgraded_images(&format!("{DOWNGRADED_IMAGE_MARKER}x image")), 0);
     }
 
     // ── 5. Top-N ─────────────────────────────────────────────

@@ -363,7 +363,7 @@ impl AppState {
                 robit_ai::config::resolve_subagent_max_parallel(&self.config),
                 // 同上：缺省 900s 与 `0 = 不限` 都在 `resolve_timeout` 里解释。
                 robit_ai::config::resolve_subagent_timeout_secs(&self.config),
-            ))
+            ).with_dump_transcripts(robit_ai::config::resolve_subagent_dump(&self.config)))
         } else {
             agent
         };
@@ -543,6 +543,7 @@ impl AppState {
                                         tool_call_id,
                                         content,
                                         is_error,
+                                        is_pending,
                                         ..
                                     } => {
                                         // Flush any pending deltas first
@@ -559,7 +560,10 @@ impl AppState {
                                         let tool_info = if let Some(mut info) = existing_tool_info {
                                             // Merge with existing data
                                             if let serde_json::Value::Object(ref mut map) = info {
-                                                map.insert("status".to_string(), if *is_error { "error".into() } else { "success".into() });
+                                                // pending 时写 running：异步工具（生图 / 子智能体）这条
+                                                // 只是"已提交"。写 success 会让切回会话时又看到假终态，
+                                                // 与实时视图自相矛盾，比不修更糟。
+                                                map.insert("status".to_string(), if *is_pending { "running".into() } else if *is_error { "error".into() } else { "success".into() });
                                                 map.insert("output".to_string(), content.to_string().into());
                                             }
                                             info
@@ -567,7 +571,7 @@ impl AppState {
                                             // Fallback to minimal data if no existing info
                                             serde_json::json!({
                                                 "tool_call_id": tool_call_id,
-                                                "status": if *is_error { "error" } else { "success" },
+                                                "status": if *is_pending { "running" } else if *is_error { "error" } else { "success" },
                                                 "output": content,
                                                 "name": "",
                                                 "arguments": "",

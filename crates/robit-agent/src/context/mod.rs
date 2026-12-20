@@ -13,6 +13,7 @@ pub use report::{
     ContextUsage, ContextWarning, ContextWatcher, Calibration, CompressionState,
     ConversationStats, MessageRoleKind, MessageStat, ReportMeta, SegmentStat, WarnLevel,
     WindowSource, DOWNGRADED_IMAGE_MARKER, IMAGE_TOKEN_ESTIMATE, TOP_MESSAGE_LIMIT,
+    downgraded_image_note,
 };
 
 use async_openai::types::chat::{

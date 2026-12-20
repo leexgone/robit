@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import type { ToolCallInfo } from "@/lib/types";
 import { confirmTool } from "@/lib/commands";
 import { useStore } from "@/lib/store";
+import { SubagentProcessPanel } from "@/components/SubagentProcessPanel";
 import { useState, useCallback } from "react";
 
 interface ToolCardProps {
@@ -88,6 +89,8 @@ export function ToolCard({ info }: ToolCardProps) {
     ? truncateOutput(info.arguments, 500, 20)
     : info.arguments;
 
+  const subagentIds = info.subagents ? Object.keys(info.subagents) : [];
+
   return (
     <div className="my-2 border rounded-lg overflow-hidden bg-card min-w-0 max-w-full">
       <div className="flex items-center gap-2 px-3 py-2 bg-secondary/50 border-b text-xs min-w-0">
@@ -117,6 +120,13 @@ export function ToolCard({ info }: ToolCardProps) {
         <pre className="text-xs bg-muted p-2 rounded overflow-x-auto whitespace-pre-wrap max-w-full">
           {displayArgs}
         </pre>
+
+        {/* 子智能体过程：只有父的 `subagent` 调用才带得到（键为 subagent_id，
+            由 SubagentUpdate 事件累积；见 types.ts 的 ToolCallInfo.subagents——
+            它不回档，所以重载后的历史卡片这一整块自然缺席）。 */}
+        {subagentIds.length > 0 && info.subagents && (
+          <SubagentProcessPanel subagents={info.subagents} />
+        )}
 
         {info.output && (
           <>

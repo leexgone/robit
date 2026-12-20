@@ -187,7 +187,9 @@ fn main() -> Result<()> {
             // `resolve_timeout` 收口。
             robit_ai::config::resolve_subagent_timeout_secs(&config),
         );
-        agent = agent.with_subagent(sub_ctx);
+        agent = agent.with_subagent(
+            sub_ctx.with_dump_transcripts(robit_ai::config::resolve_subagent_dump(&config)),
+        );
     }
 
     // 上下文自省快照句柄必须在 agent 被 move 进 spawn 之前取走。

@@ -51,7 +51,73 @@ export interface ToolCallInfo {
   status: "running" | "success" | "error" | "awaiting_confirmation" | "rejected";
   output?: string;
   requires_confirm: boolean;
+  /**
+   * 子智能体过程轨迹，key 为 `subagent_id`（父一次 `subagent` 调用可以连派多个子，
+   * 所以是 map 而不是单条）。由 `SubagentUpdate` 事件累积，写入点见 `store.ts` 的
+   * `appendSubagentUpdate`。
+   *
+   * **仅实时存在，回档历史里没有**：卡片落库的 JSON 是 Rust 逐字段拼出来的——
+   * `src/state.rs` 的 `ToolCallRequested` 臂只写 tool_call_id / name / arguments /
+   * status / requires_confirm 五个键，`ToolCallResult` 臂只往既有对象里 merge
+   * status 与 output；而 `SubagentUpdate` 命中的是该 match 的 `_` 兜底臂，
+   * 只 `emit` 不写库。因此 WebView 重载或切回历史会话后这张卡片拿不到子活动
+   * （面板随之整块不渲染）——这是数据面的既成事实，不是渲染 bug，前端不做假装复原。
+   */
+  subagents?: Record<string, SubagentTrace>;
 }
+
+/**
+ * 子智能体的一条里程碑，即一次 `SubagentUpdate` 到达时的投影。
+ *
+ * `summary` 是 Rust 侧生成的原文（`subagent.rs` 的 `emit` 已按 200 字符截断，
+ * 并按 `MAX_ACTIVITY_EVENTS` 每子封顶 20 条），前端**不翻译、不改写、不再截断**，
+ * 因此这里也不做虚拟滚动——上限是编译期常量，量级已知。
+ */
+export interface SubagentMilestone {
+  /** 该条里程碑的阶段（小写名，见 `SubagentUpdate` 的注释）。 */
+  phase: string;
+  /** Rust 侧原文，可直接显示。 */
+  summary: string;
+  /** 事件到达前端的时刻（`Date.now()`），只用于展示，不参与状态判定。 */
+  at: number;
+}
+
+/** 一个子智能体在某张父卡片下的完整过程。 */
+export interface SubagentTrace {
+  /** 子任务标签（Rust 侧派发时定，每条里程碑携带同一个值）。 */
+  label: string;
+  /** 最近一次生效的阶段；终态后被冻结（见 `done`）。 */
+  phase: string;
+  /**
+   * 是否已见到终态阶段。存成粘滞位而不是每次从 `phase` 推：终态之后若还漏进
+   * 一条 `activity`（Rust 只按条数封顶，不保证"终态是最后一条"以外的语义），
+   * 卡片不该从"已完成"退回"进行中"。
+   */
+  done: boolean;
+  /** 按到达顺序累积的里程碑，永不覆盖。 */
+  entries: SubagentMilestone[];
+}
+
+/**
+ * Rust `SubAgentPhase` 的终态臂集合（上游 `SubAgentStatus::is_terminal` 的
+ * 非 Running 分支；GUI 侧经 `frontend.rs` 转成小写变体名）。
+ *
+ * 刻意**不**把 `phase` 声明成闭合联合：那等于在前端复制一份上游枚举，违反子智能体
+ * RFC §5.1「唯一状态源」。这里只列"已知哪些算终态"，上游新增阶段时按未终态处理——
+ * 后果仅是折叠面板多转一会儿圈，不会误报成功或失败。
+ */
+export const SUBAGENT_TERMINAL_PHASES: ReadonlySet<string> = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "timeout",
+]);
+
+/** `SubagentUpdate` 除归属键之外的载荷，即 store 动作的入参形状（单一事实来源）。 */
+export type SubagentUpdatePayload = Omit<
+  Extract<UiEvent, { type: "SubagentUpdate" }>,
+  "type" | "session_id" | "parent_tool_call_id"
+>;
 
 export type UiEvent =
   | { type: "TextDelta"; session_id: string; delta: string }  | { type: "ThinkingDelta"; session_id: string; delta: string }
@@ -69,15 +135,18 @@ export type UiEvent =
       tool_call_id: string;
       content: string;
       is_error: boolean;
+      /**
+       * 工具只是**已提交**（异步任务：生图、派发子智能体），结果还没出来。为真时卡片保持
+       * `running`，终态由随后的 `AsyncToolCompleted` 给出。缺这个字段时前端会把"已提交"
+       * 渲染成"已完成"——那不是观感问题，是假信息。Rust 来源：`events.rs` 的
+       * `ToolCallResult.is_pending` ← `robit-agent` 的 `ToolResult::is_pending`。
+       */
+      is_pending: boolean;
     }
   | {
       /**
        * 一次工具确认被后端放弃（等待超时 / responder 失效），`message` 是可直接
        * 显示的中文原因。Rust 侧来源见 `events.rs` 的 `ConfirmationExpired`。
-       *
-       * 注意：这里**故意不**声明 `AsyncToolCompleted`——Rust 已经在发
-       * （`src/frontend.rs` 的 AsyncToolCompleted 臂），但补它属于子智能体 RFC
-       * 的 M2 项，与本次确认流程修复无关。
        */
       type: "ConfirmationExpired";
       session_id: string;
@@ -90,14 +159,18 @@ export type UiEvent =
        *
        * `session_id` 是**事件层唯一的会话归属键**——`AgentEvent` 本身不带会话字段
        * （RFC C1），它由 `GuiFrontend::on_event` 补上；`parent_tool_call_id` 指向父
-       * 那次 `subagent` 调用，M2 据此把子的活动挂到对应卡片下。
+       * 那次 `subagent` 调用，是唯一的父子关联键（M2 靠它把里程碑挂到对应卡片下，
+       * 不能靠时间顺序或 label 猜——父可以连派多个子，它们会交错）。
        *
-       * `phase` 是 Rust `SubAgentPhase` 的小写变体名，当前取值
+       * `phase` 是 Rust `SubAgentPhase` 的小写变体名（`frontend.rs` 里
+       * `format!("{phase:?}").to_lowercase()`），当前取值
        * `started | activity | completed | failed | cancelled | timeout`。这里刻意声明成
-       * `string` 而不是闭合联合：Rust 侧加阶段时前端不该假装知道全集（M1 根本不读它）。
+       * `string` 而不是闭合联合：Rust 侧加阶段时前端不该假装知道全集（终态判定见
+       * `SUBAGENT_TERMINAL_PHASES`）。
        *
-       * **本批只补类型、不补渲染**：`App.tsx` 的 switch 没有对应分支，帧到即被丢弃
-       * （无副作用）。渲染 + ToolCard 折叠过程区属于 RFC §9 的 M2 项。
+       * M2 起由 `App.tsx` 的 `SubagentUpdate` 分支接住，经
+       * `store.appendSubagentUpdate` 累积到父卡片的 `subagents`，由
+       * `SubagentProcessPanel` 折叠渲染。
        */
       type: "SubagentUpdate";
       session_id: string;
@@ -116,6 +189,27 @@ export type UiEvent =
       description: string;
     }
   | { type: "SessionRenamed"; session_id: string; title: string }
+  | {
+      /**
+       * 后台异步任务收口（`generate_image`、`subagent` 这类返回
+       * `ToolResult::pending` 的工具）。字段与 Rust `events.rs` 的
+       * `AsyncToolCompleted` 一一对应，卡片靠 `tool_call_id` 定位。
+       *
+       * 但要把它对既有缺口的判断说准：`agent.rs` 在工具返回 pending 时**照样**发了
+       * 一条 `ToolCallResult`（内容是占位文案，如"图片生成中…"、"子智能体 … 已在
+       * 后台启动"），所以卡片并非一直停在 running——它被乐观地收口成了 success。
+       * 本帧的真实作用是**纠正那次 success**：异步工作最终失败时改回 error，并追加
+       * 一行终态，免得"已提交"被读成"已完成"。
+       *
+       * 事件不带结果正文（Rust 侧只转 `is_error`，报告正文走的是回灌给 LLM 的通知），
+       * 所以前端能显示的摘要只有 task_id 一行；补正文属于要动 Rust 的范围，本批不做。
+       */
+      type: "AsyncToolCompleted";
+      session_id: string;
+      task_id: string;
+      tool_call_id: string;
+      is_error: boolean;
+    }
   | {
       type: "ScheduledTaskFired";
       session_id: string;

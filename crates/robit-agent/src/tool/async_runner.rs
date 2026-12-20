@@ -80,7 +80,7 @@ impl AsyncTaskRunner {
         let task_id = uuid::Uuid::new_v4().to_string();
         let done_tx = self.done_tx.clone();
         let tid = task_id.clone();
-        let cancelled_msg = format!("异步任务 {} 已取消", tid);
+            let cancelled_msg = format!("Async task {} was cancelled", tid);
 
         tokio::spawn(async move {
             // Favor cancellation: if cancelled while still running, return a
@@ -106,7 +106,7 @@ impl AsyncTaskRunner {
                             tid, tool_name, session_id, msg
                         );
                         (
-                            ToolResult::error(format!("异步任务执行时发生 panic: {}", msg)),
+                ToolResult::error(format!("Async task panicked while running: {}", msg)),
                             false,
                         )
                     }
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].task_id, task_id);
         assert!(results[0].result.is_error);
-        assert!(results[0].result.content.contains("已取消"));
+        assert!(results[0].result.content.contains("cancelled"));
         assert!(results[0].cancelled);
     }
 

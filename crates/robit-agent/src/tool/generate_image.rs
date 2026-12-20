@@ -338,8 +338,9 @@ impl Tool for GenerateImageTool {
         );
 
         let placeholder = format!(
-            "图片生成中(异步任务 task_id={})。预计耗时 30-60 秒,完成后会自动通知结果。\
-             你可以继续其他工作,完成后我会收到通知并告知你。",
+            "Image generation started (async task_id={}). Expected 30-60s; the result is \
+             delivered back to you automatically as a completion notification. You can keep \
+             working meanwhile — there is no need to poll for it.",
             task_id
         );
         Ok(ToolResult::pending(placeholder, task_id))

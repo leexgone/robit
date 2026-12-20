@@ -28,7 +28,7 @@
 //! `/stop` 回显还骗用户（`docs/roadmap.md`:95-99 已记账）。
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -641,6 +641,12 @@ pub struct SubAgentContext {
     pub group: Arc<SubAgentGroup>,
     /// 生效的墙钟超时（`None` = 不限），由 [`resolve_timeout`] 从配置解析而来。
     pub timeout: Option<Duration>,
+    /// 是否把子的完整过程落成 JSONL（`[app.subagent] dump_transcripts`，缺省 **false**）。
+    ///
+    /// 走公开字段而不是 `new()` 的第 12 个参数：构造点分布在三个宿主加若干测试里，
+    /// 为一个缺省关闭的诊断开关改一遍签名不值。宿主显式赋值，忘了就是 off——
+    /// 与"不配置行为不变"一致。
+    pub dump_transcripts: bool,
 }
 
 impl SubAgentContext {
@@ -687,7 +693,17 @@ impl SubAgentContext {
             max_steps: crate::agent::DEFAULT_MAX_LOOP_ITERATIONS,
             group: Arc::new(SubAgentGroup::with_capacity(max_parallel)),
             timeout: resolve_timeout(timeout_secs),
+            dump_transcripts: false,
         }
+    }
+
+    /// 打开过程转写落盘（`[app.subagent] dump_transcripts`，缺省关）。
+    ///
+    /// 做成链式方法而不是让宿主改公开字段：GUI 的构造点是内联在
+    /// `agent.with_subagent(SubAgentContext::new(..))` 里的，赋值需要先拆成局部变量。
+    pub fn with_dump_transcripts(mut self, on: bool) -> Self {
+        self.dump_transcripts = on;
+        self
     }
 }
 
@@ -725,10 +741,28 @@ pub struct SubAgentFrontend {
     auto_approve: bool,
     /// 子的最终正文（其最后一条 assistant 消息）。
     text: Mutex<String>,
+    /// 过程记录（`[app.subagent] dump_transcripts`）。`None` = 关闭，此时每个记录点都
+    /// 只是一次锁 + 一次 `as_mut()` 判定，**不产生任何分配**——缺省路径必须零成本。
+    trace: Mutex<Option<TraceBuf>>,
+    /// 落盘目录（`<working_dir>/.robit/subagents/<yyyymmdd>`）。`None` = 关闭。
+    dump_dir: Option<PathBuf>,
     /// 已推给父前端的里程碑条数（`MAX_ACTIVITY_EVENTS` 封顶）。
     emitted: AtomicU64,
     /// 收口只生效一次（子的 `TurnComplete` 可能与超时/终止赛跑）。
     finalized: AtomicBool,
+}
+
+/// 一次性开的过程缓冲（仅 dump 开启时存在）。
+///
+/// 三段状态放同一个 `Mutex` 里而不是拆成三个字段：记录点的顺序必须与事件真实顺序一致，
+/// 分开锁会出现"正文比工具调用先落盘"这类假时序。
+#[derive(Debug)]
+struct TraceBuf {
+    rows: Vec<serde_json::Value>,
+    /// 已折进 `rows` 的 `text` 前缀长度，避免每个边界重抄一遍全文。
+    text_at: usize,
+    /// 自上次边界以来累积的思考文本（平时直接丢，只有 dump 才留）。
+    thinking: String,
 }
 
 impl SubAgentFrontend {
@@ -738,6 +772,16 @@ impl SubAgentFrontend {
         id: String,
         label: String,
     ) -> Arc<Self> {
+        let dump_dir = if ctx.dump_transcripts {
+            Some(
+                ctx.working_dir
+                    .join(".robit")
+                    .join("subagents")
+                    .join(chrono::Local::now().format("%Y%m%d").to_string()),
+            )
+        } else {
+            None
+        };
         Arc::new(Self {
             parent_frontend: Arc::clone(&ctx.parent_frontend),
             group: Arc::clone(&ctx.group),
@@ -747,6 +791,12 @@ impl SubAgentFrontend {
             label,
             auto_approve: ctx.auto_approve,
             text: Mutex::new(String::new()),
+            trace: Mutex::new(
+                dump_dir
+                    .as_ref()
+                    .map(|_| TraceBuf { rows: Vec::new(), text_at: 0, thinking: String::new() }),
+            ),
+            dump_dir,
             emitted: AtomicU64::new(0),
             finalized: AtomicBool::new(false),
         })
@@ -760,6 +810,104 @@ impl SubAgentFrontend {
     fn take_text(&self) -> String {
         let mut g = self.text.lock().expect("subagent text lock poisoned");
         std::mem::take(&mut *g)
+    }
+
+    /// 记一条过程事件。关闭时（`trace` 为 `None`）什么都不做。
+    ///
+    /// 每次记录前先把**自上一边界以来**的正文与思考折成行，这样 `rows` 的顺序就是事件
+    /// 真实顺序；否则一份"全是工具调用、正文堆在末尾"的转写会让人误判子干了什么。
+    fn note(&self, mut row: serde_json::Value) {
+        // 先绑住守卫再取内部可变引用：`self.trace.lock().…as_mut()` 直接写会让守卫在
+        // 语句结束时释放（E0716）。
+        let mut guard = self.trace.lock().expect("subagent trace lock poisoned");
+        let Some(buf) = guard.as_mut() else {
+            return;
+        };
+        let at = buf.text_at;
+        let full = self.text.lock().expect("subagent text lock poisoned").clone();
+        if full.len() > at {
+            buf.rows.push(serde_json::json!({
+                "t": now_rfc3339(),
+                "kind": "text",
+                "text": full[at..],
+            }));
+            buf.text_at = full.len();
+        }
+        if !buf.thinking.is_empty() {
+            buf.rows.push(serde_json::json!({
+                "t": now_rfc3339(),
+                "kind": "thinking",
+                "text": std::mem::take(&mut buf.thinking),
+            }));
+        }
+        // 时间戳在这里统一贴，调用点不必各自记得——漏一处就是一条没有 t 的记录。
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("t".into(), serde_json::json!(now_rfc3339()));
+        }
+        buf.rows.push(row);
+    }
+
+    /// 只在 dump 开启时才做参数截断等准备工作（缺省路径零成本）。
+    fn dumping(&self) -> bool {
+        self.dump_dir.is_some()
+    }
+
+    /// 收口时把过程写成 JSONL。**缺省（关闭）时立刻返回**，不开辟、不触 filesystem。
+    ///
+    /// 失败只 WARN 不上抛：转写是诊断件，它写不进去绝不能把子的报告也一起弄没。
+    async fn write_dump(&self, status: SubAgentStatus, report: &str) {
+        let Some(dir) = self.dump_dir.clone() else {
+            return;
+        };
+        let rows = {
+            let Some(mut buf) = self.trace.lock().expect("subagent trace lock poisoned").take()
+            else {
+                return;
+            };
+            // 末尾那段正文（最后一次工具调用之后的输出）就是报告本体，补进来。
+            let at = buf.text_at;
+            let body = self.text.lock().expect("subagent text lock poisoned").clone();
+            if body.len() > at {
+                buf.rows.push(serde_json::json!({
+                    "t": now_rfc3339(),
+                    "kind": "text",
+                    "text": body[at..],
+                }));
+            }
+            buf.rows
+        };
+
+        let header = serde_json::json!({
+            "kind": "meta",
+            "subagent_id": self.id,
+            "label": self.label,
+            "parent_tool_call_id": self.parent_tool_call_id,
+            "origin": self.origin,
+            "auto_approve": self.auto_approve,
+            "status": status.as_str(),
+            "report_bytes": report.len(),
+            "written_at": now_rfc3339(),
+        });
+        let mut body = format!("{header}\n");
+        for r in rows {
+            body.push_str(&r.to_string());
+            body.push('\n');
+        }
+
+        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+            tracing::warn!("[subagent] transcript dir failed: {dir:?} {e}");
+            return;
+        }
+        let path = dir.join(format!("{}.jsonl", self.id));
+        match tokio::fs::write(&path, body.as_bytes()).await {
+            Ok(()) => tracing::info!(
+                "[subagent] transcript dumped: {} ({} bytes)",
+                path.display(),
+                body.len()
+            ),
+            Err(e) => tracing::warn!("[subagent] transcript write failed: {} {e}", path.display()),
+        }
+        prune_old_transcripts(&dir).await;
     }
 
     /// 发一条转译后的里程碑；超上限就丢弃。
@@ -795,7 +943,7 @@ impl SubAgentFrontend {
 
         let mut out = String::new();
         out.push_str(&format!(
-            "[子智能体 {} · {} · {} · 用时 {} · {} 步 / {} 次工具调用]\n\n",
+            "[Subagent {} · {} · {} · elapsed {} · {} step(s) / {} tool call(s)]\n\n",
             self.id,
             self.label,
             status.as_str(),
@@ -804,18 +952,18 @@ impl SubAgentFrontend {
             calls
         ));
         if body.trim().is_empty() {
-            out.push_str("（子智能体没有产出正文）\n");
+            out.push_str("(the subagent produced no body text)\n");
         } else {
             out.push_str(body.trim_end());
             out.push('\n');
         }
         if !touched.is_empty() {
-            out.push_str("\n—— 已触碰 ——\n");
+            out.push_str("\n—— touched ——\n");
             for p in touched.iter().take(MAX_TRACE_LINES) {
                 out.push_str(&format!("{}\n", p));
             }
             if touched.len() > MAX_TRACE_LINES {
-                out.push_str(&format!("…还有 {} 项\n", touched.len() - MAX_TRACE_LINES));
+                out.push_str(&format!("…and {} more\n", touched.len() - MAX_TRACE_LINES));
             }
         }
         // 自截。`truncate_output` 是"保头不保尾"（context/mod.rs:70），而报告的尾部是
@@ -825,7 +973,7 @@ impl SubAgentFrontend {
             let keep = MAX_REPORT_BYTES.saturating_sub(2048);
             let cut = floor_char_boundary(&out, keep);
             out.truncate(cut);
-            out.push_str("\n…（报告过长，正文已截断）\n");
+            out.push_str("\n…(report exceeded its size cap; body truncated)\n");
             if let Some(tail) = touched_tail(st.as_ref()) {
                 out.push_str(&tail);
             }
@@ -845,12 +993,12 @@ fn touched_tail(st: Option<&SubAgentState>) -> Option<String> {
     if touched.is_empty() {
         return None;
     }
-    let mut s = String::from("\n—— 已触碰（截断后）——\n");
+    let mut s = String::from("\n—— touched (after truncation) ——\n");
     for p in touched.iter().take(MAX_TRACE_LINES) {
         s.push_str(&format!("{}\n", p));
     }
     if touched.len() > MAX_TRACE_LINES {
-        s.push_str(&format!("…还有 {} 项\n", touched.len() - MAX_TRACE_LINES));
+        s.push_str(&format!("…and {} more\n", touched.len() - MAX_TRACE_LINES));
     }
     Some(s)
 }
@@ -912,6 +1060,37 @@ fn floor_char_boundary(s: &str, max: usize) -> usize {
     i
 }
 
+/// 转写行的时间戳（本地时区 RFC3339）。诊断件，精度到秒足够。
+fn now_rfc3339() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+}
+
+/// 转写目录的保留天数。`dump_transcripts` 会往工作区里持续写文件，没有回收就是无限增长；
+/// 目录名即日期（`yyyymmdd`），所以按目录名判龄，不看 mtime（跨盘/容器 mtime 不可靠）。
+const TRANSCRIPT_RETENTION_DAYS: i64 = 14;
+
+/// 清掉过期的日期目录。失败静默——这是回收，不是功能。
+async fn prune_old_transcripts(dir: &Path) {
+    let Some(parent) = dir.parent() else {
+        return;
+    };
+    let cutoff = chrono::Local::now().date_naive() - chrono::Duration::days(TRANSCRIPT_RETENTION_DAYS);
+    let Ok(mut rd) = tokio::fs::read_dir(parent).await else {
+        return;
+    };
+    while let Ok(Some(ent)) = rd.next_entry().await {
+        let name = ent.file_name().to_string_lossy().to_string();
+        // 只认 8 位纯数字的目录名：同级的其他东西（用户手放的、旧格式）一律不碰。
+        if name.len() != 8 || !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let parsed = chrono::NaiveDate::parse_from_str(&name, "%Y%m%d");
+        if matches!(parsed, Ok(d) if d < cutoff) {
+            let _ = tokio::fs::remove_dir_all(ent.path()).await;
+        }
+    }
+}
+
 #[async_trait]
 impl Frontend for SubAgentFrontend {
     async fn on_event(&self, event: AgentEvent) -> Result<()> {
@@ -921,8 +1100,15 @@ impl Frontend for SubAgentFrontend {
                 // `child_stream_never_leaks_into_parent_channel` 专门钉这条。
                 self.push_text(&delta);
             }
-            AgentEvent::ThinkingDelta(_) => {
-                // display-only 且子没有观众；M1 直接丢（落盘是 M2 的 dump_transcripts）。
+            AgentEvent::ThinkingDelta(delta) => {
+                // display-only 且子没有观众，默认丢弃；只有开 dump 时才留（M2）。
+                if self.dumping() {
+                    if let Some(buf) =
+                        self.trace.lock().expect("subagent trace lock poisoned").as_mut()
+                    {
+                        buf.thinking.push_str(&delta);
+                    }
+                }
             }
             AgentEvent::ToolCallRequested {
                 tool_call_id,
@@ -931,6 +1117,14 @@ impl Frontend for SubAgentFrontend {
             } => {
                 let touched = extract_touched_paths(&name, &arguments);
                 self.group.note_tool_call(&self.id, &name, &touched);
+                // 必须在下面 move 之前记（非 auto_approve 分支会把 name/arguments 移走）。
+                if self.dumping() {
+                    self.note(serde_json::json!({
+                        "kind": "tool_call",
+                        "tool": name,
+                        "args": first_line(&arguments, 400),
+                    }));
+                }
                 self.emit(
                     SubAgentPhase::Activity,
                     format!("{} {}", name, first_line(&arguments, 80)),
@@ -953,6 +1147,14 @@ impl Frontend for SubAgentFrontend {
             AgentEvent::ToolCallResult { result, .. } => {
                 self.group.note_tool_result(&self.id);
                 let mark = if result.is_error { "✗" } else { "✓" };
+                if self.dumping() {
+                    self.note(serde_json::json!({
+                        "kind": "tool_result",
+                        "ok": !result.is_error,
+                        "bytes": result.content.len(),
+                        "head": first_line(&result.content, 400),
+                    }));
+                }
                 self.emit(
                     SubAgentPhase::Activity,
                     format!("{} {}", mark, first_line(&result.content, 80)),
@@ -964,6 +1166,13 @@ impl Frontend for SubAgentFrontend {
             AgentEvent::TurnComplete => {
                 if self.finalized.swap(true, Ordering::AcqRel) {
                     return Ok(()); // 超时/终止已抢先收口
+                }
+                // 必须在 build_report 之前记：它会 `take_text()` 把正文搬空，之后再想
+                // 折这段就没了（`note` 内部会把自上一边界以来的正文一并刷成行）。
+                // 必须在 build_report 之前记：它会 `take_text()` 把正文搬空，之后再想折
+                // 这段就没了（`note` 内部会把自上一边界以来的正文一并刷成行）。
+                if self.dumping() {
+                    self.note(serde_json::json!({ "kind": "turn_complete" }));
                 }
                 let body = self.take_text();
                 let report = self.build_report(&body, SubAgentStatus::Completed);
@@ -977,6 +1186,12 @@ impl Frontend for SubAgentFrontend {
             AgentEvent::Error(e) => {
                 if self.finalized.swap(true, Ordering::AcqRel) {
                     return Ok(());
+                }
+                if self.dumping() {
+                    self.note(serde_json::json!({
+                        "kind": "error",
+                        "message": e.to_string(),
+                    }));
                 }
                 let body = self.take_text();
                 let report = self.build_report(&body, SubAgentStatus::Failed);
@@ -1140,7 +1355,8 @@ tools: subagent_status to inspect, subagent_wait to await, subagent_kill to stop
             .to_string();
         if task.is_empty() {
             return Ok(ToolResult::error(
-                "缺少 task：子智能体看不到当前对话，必须给它一份自包含的任务描述。",
+                "Missing `task`: a subagent cannot see this conversation, so it needs a \
+                 self-contained task description.",
             ));
         }
         let label = args
@@ -1154,8 +1370,10 @@ tools: subagent_status to inspect, subagent_wait to await, subagent_kill to stop
         // 驱动协程持有，协程结束即自动归还——不需要额外的登记/注销配对。
         let Some(permit) = sc.group.try_reserve() else {
             return Ok(ToolResult::error(format!(
-                "在途子智能体已达上限（{}）。先 subagent_wait 等其中一个完成，或 \
-                subagent_status 看进度，或把任务拆得更粗。",
+                // 只报事实，不给动作指令（分层口径见 RFC §13-21）；且必须插生效值，
+                // 写死常量就是 §13-15 那条静默谎言。
+                "In-flight subagents reached this session's limit ({}). A slot frees when a \
+                 child finishes.",
                 sc.group.capacity()
             )));
         };
@@ -1225,10 +1443,11 @@ tools: subagent_status to inspect, subagent_wait to await, subagent_kill to stop
                 // **只报事实，不给指令。** 行为指导（派发后收尾回合、别轮询 status、别守着
                 // wait）统一在 `SUBAGENT_PROMPT_SECTION` 里。理由见 RFC §13-21：策略散进
                 // 工具返回值，就会和提示词各说各话、改一处漏一处。
-                "子智能体 {}（{}）已在后台启动，task_id={}。它完成时你会收到一条含报告的\
-                通知。配套工具：subagent_status（状态 + 已触碰文件）、subagent_wait\
-                （阻塞等待并取回报告；等待期间本回合停住，用户的新消息与其它后台完成通知\
-                都会排队）、subagent_kill（终止）。",
+                "Subagent {} (\"{}\") started in the background, task_id={}. You will receive a \
+                notification carrying its report when it finishes. Companion tools: \
+                subagent_status (state + files touched), subagent_wait (blocking await for the \
+                report; while waiting this turn is frozen, so the user's next message and other \
+                background completions queue up behind it), subagent_kill (terminate).",
                 id, label, task_id
             ),
             task_id,
@@ -1291,6 +1510,16 @@ async fn run_child(
     let (msg_tx, msg_rx) = mpsc::channel::<FrontendMessage>(8);
     let run_fut = child.run(msg_rx);
     tokio::pin!(run_fut);
+
+    // 派发行：父给的原文，是子收到的唯一输入（子看不见对话）。
+    // 记在这里而不是 `SubAgentTool::execute`，因为 `execute` 只是路径之一——测试的
+    // `drive_child` 直接进本函数，放上面就会漏；放这里覆盖所有起跑路径。
+    if frontend.dumping() {
+        frontend.note(serde_json::json!({
+            "kind": "dispatch",
+            "task": task.clone(),
+        }));
+    }
 
     // 开回合：一条 UserInput。走 `run_turn` ⇒ 完整的取消检查点、压缩、步数闸门都在。
     let outcome: SubAgentStatus = if msg_tx
@@ -1376,12 +1605,18 @@ async fn run_child(
         }
     };
 
+    // M2：过程转写落盘（缺省关闭，见 `[app.subagent] dump_transcripts`）。放在这里而不是
+    // 各终态分支里，是因为四条收口路径（completed / failed / timeout / cancelled）都要过
+    // 这一点——分散写必漏一条，而漏的那条正好是最需要看过程的 timeout。
+    frontend.write_dump(status, &report).await;
+
     // 预约式去重：`subagent_wait` 已占走这份报告时，后台通知降级成短占位，
     // 同一份全文不会进历史两次（RFC §6.3）。
     if claimed.load(Ordering::Acquire) && status == SubAgentStatus::Completed {
         tracing::info!("[subagent] {} report delivered via subagent_wait", id);
         return ToolResult::success(format!(
-            "[子智能体 {} {}] 完整报告已由 subagent_wait 交付，此处不重复。",
+            "[Subagent {} {}] the full report was already delivered by subagent_wait; \
+             not repeated here.",
             id,
             status.as_str()
         ));
@@ -1390,14 +1625,14 @@ async fn run_child(
     match status {
         SubAgentStatus::Completed => ToolResult::success(report),
         SubAgentStatus::Running | SubAgentStatus::Failed => {
-            ToolResult::error(format!("{}\n（子智能体 {} 未完成）", report, id))
+            ToolResult::error(format!("{}\n(subagent {} did not finish)", report, id))
         }
         SubAgentStatus::Cancelled => ToolResult::error(format!(
-            "{}\n（子智能体 {} 已被主智能体终止）",
+            "{}\n(subagent {} was terminated by the main agent)",
             report, id
         )),
         SubAgentStatus::Timeout => ToolResult::error(format!(
-            "{}\n（子智能体 {} 超时于第 {} 步，已终止）",
+            "{}\n(subagent {} timed out at step {}, terminated)",
             report, id, state.steps
         )),
     }
@@ -1424,10 +1659,10 @@ fn render_status(state: &SubAgentState, elapsed: Duration) -> String {
     let cur = state
         .current_tool
         .as_deref()
-        .map(|t| format!("，正在 {}", t))
+        .map(|t| format!(", running {}", t))
         .unwrap_or_default();
     let mut line = format!(
-        "{} · {} · {} · 用时 {}s · {} 步 / {} 次工具调用{}",
+        "{} · {} · {} · elapsed {}s · {} step(s) / {} tool call(s){}",
         state.id,
         state.status.as_str(),
         state.label,
@@ -1439,7 +1674,7 @@ fn render_status(state: &SubAgentState, elapsed: Duration) -> String {
     if !state.touched.is_empty() {
         let shown: Vec<&str> = state.touched.iter().take(5).map(String::as_str).collect();
         line.push_str(&format!(
-            "\n    已触碰: {}{}",
+            "\n    touched: {}{}",
             shown.join(", "),
             if state.touched.len() > 5 {
                 format!(" …+{}", state.touched.len() - 5)
@@ -1495,19 +1730,19 @@ Omit subagent_id to list everything, in-flight first."
             return Ok(match (group.state(id), group.elapsed(id)) {
                 (Some(s), Some(d)) => ToolResult::success(render_status(&s, d)),
                 _ => ToolResult::error(format!(
-                    "没有 id 为 {} 的子智能体（可能已超出记录上限被淘汰，用不带 id 的 \
-                    subagent_status 看现有记录）",
+                    "No subagent with id {} (it may have been evicted past the tracking cap; \
+                     call subagent_status without an id to see the current records)",
                     id
                 )),
             });
         }
         let all = group.list();
         if all.is_empty() {
-            return Ok(ToolResult::success("当前没有子智能体记录。"));
+            return Ok(ToolResult::success("No subagent records in this session."));
         }
         let running = all.iter().filter(|(s, _)| !s.status.is_terminal()).count();
         let mut out = format!(
-            "子智能体 {} 条记录（在途 {} 个，并发上限 {}）：\n\n",
+            "{} subagent record(s) ({} in flight, concurrency limit {}):\n\n",
             all.len(),
             running,
             group.capacity()
@@ -1586,11 +1821,13 @@ seconds; if a child is still running at that point, the result says so and lists
         } else {
             match args.get("subagent_id").and_then(Value::as_str) {
                 Some(id) => vec![id.to_string()],
-                None => return Ok(ToolResult::error("需要 subagent_id 或 all=true。")),
+                None => {
+                    return Ok(ToolResult::error("Need either subagent_id or all=true."));
+                }
             }
         };
         if ids.is_empty() {
-            return Ok(ToolResult::success("没有在途子智能体，无需等待。"));
+            return Ok(ToolResult::success("No subagent is in flight; nothing to wait for."));
         }
         // `wait` 自己的上限与子的墙钟上限挂钩：等一个不限时的子等到天荒地老没有意义，
         // 但也不能超过用户为子设的超时（那才是"最坏多久有结果"）。子不限时（配 0）时
@@ -1648,7 +1885,7 @@ seconds; if a child is still running at that point, the result says so and lists
         for id in &ids {
             match group.state(id) {
                 Some(st) if st.status.is_terminal() => {
-                    out.push_str(st.report.as_deref().unwrap_or("（无报告）"));
+                    out.push_str(st.report.as_deref().unwrap_or("(no report)"));
                     if !out.ends_with('\n') {
                         out.push('\n');
                     }
@@ -1663,11 +1900,11 @@ seconds; if a child is still running at that point, the result says so and lists
         }
 
         if out.is_empty() && stuck.is_empty() && unknown.is_empty() {
-            return Ok(ToolResult::success("等待结束，没有可交付的报告。"));
+            return Ok(ToolResult::success("Wait finished with no report to deliver."));
         }
         let mut notes = String::new();
         if !unknown.is_empty() {
-            notes.push_str(&format!("（找不到子智能体：{}）\n", unknown.join(", ")));
+            notes.push_str(&format!("(subagent not found: {})\n", unknown.join(", ")));
         }
         if !stuck.is_empty() {
             // **只报事实，不给指令。** 两种"没等到"由前缀区分（被 /stop 掐断 vs 等待到点），
@@ -1675,8 +1912,8 @@ seconds; if a child is still running at that point, the result says so and lists
             // `SUBAGENT_PROMPT_SECTION` 里（RFC §13-21）。返回值是事实信源，策略塞进来就会
             // 和提示词各说各话、改一处漏一处。
             notes.push_str(&format!(
-                "（{}仍在途：{}。子完成时你会收到通知。）",
-                if cancelled { "本回合被取消，" } else { "等待结束，" },
+                "({}still in flight: {}. You will be notified when a child finishes.)",
+                if cancelled { "This turn was cancelled; " } else { "Wait ended; " },
                 stuck.join(", ")
             ));
         }
@@ -1728,11 +1965,13 @@ a turn boundary."
         } else {
             match args.get("subagent_id").and_then(Value::as_str) {
                 Some(id) => vec![id.to_string()],
-                None => return Ok(ToolResult::error("需要 subagent_id 或 all=true。")),
+                None => {
+                    return Ok(ToolResult::error("Need either subagent_id or all=true."));
+                }
             }
         };
         if targets.is_empty() {
-            return Ok(ToolResult::success("没有在途子智能体。"));
+            return Ok(ToolResult::success("No subagent is in flight."));
         }
         let mut done = Vec::new();
         let mut skipped = Vec::new();
@@ -1743,13 +1982,13 @@ a turn boundary."
                 skipped.push(id.clone());
             }
         }
-        let mut msg = format!("已终止 {} 个在途子智能体", done.len());
+        let mut msg = format!("Terminated {} in-flight subagent(s)", done.len());
         if !done.is_empty() {
-            msg.push_str(&format!("：{}", done.join(", ")));
+            msg.push_str(&format!(": {}", done.join(", ")));
         }
         if !skipped.is_empty() {
             msg.push_str(&format!(
-                "\n未能终止（已结束或不存在）：{}",
+                "\ncould not terminate (already finished or unknown): {}",
                 skipped.join(", ")
             ));
         }
@@ -2235,7 +2474,7 @@ mod tests {
             .await
             .unwrap();
         assert!(second.is_error, "超配额应报错，不是排队");
-        assert!(second.content.contains("上限"), "文案要点名上限：{}", second.content);
+        assert!(second.content.contains("limit"), "文案要点名上限：{}", second.content);
         ctx.cancel_token.cancel();
     }
 
@@ -2338,9 +2577,9 @@ mod tests {
         let report = frontend.build_report(&body, SubAgentStatus::Completed);
 
         assert!(report.len() <= MAX_REPORT_BYTES, "报告应自截到上限内");
-        assert!(report.starts_with("[子智能体 trunc1 · 长报告 · completed"), "状态行要在最前");
-        assert!(report.contains("已触碰"), "尾部结构不能被砍掉");
-        assert!(report.contains("f39.rs") || report.contains("还有"), "清单要留下或被如实折叠");
+        assert!(report.starts_with("[Subagent trunc1 · 长报告 · completed"), "状态行要在最前");
+        assert!(report.contains("touched"), "尾部结构不能被砍掉");
+        assert!(report.contains("f39.rs") || report.contains("more"), "清单要留下或被如实折叠");
     }
 
     // ---- 端到端：子跑一整轮 -------------------------------------------------
@@ -2370,7 +2609,7 @@ mod tests {
             result.content
         );
         assert!(
-            result.content.contains(&format!("[子智能体 {}", id)),
+            result.content.contains(&format!("[Subagent {}", id)),
             "报告要带归属头"
         );
 
@@ -2450,7 +2689,7 @@ mod tests {
 
         assert!(!result.is_error);
         assert!(
-            result.content.contains("已由 subagent_wait 交付"),
+            result.content.contains("already delivered by subagent_wait"),
             "占位文案要点明去重：{}",
             result.content
         );
@@ -2551,7 +2790,7 @@ mod tests {
 
         assert!(result.is_error, "终止应报成 error，让父明确知道没跑完");
         assert!(
-            result.content.contains("已被主智能体终止"),
+            result.content.contains("was terminated by the main agent"),
             "文案要写明终止：{}",
             result.content
         );
@@ -2671,7 +2910,7 @@ mod tests {
             let ev = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
             match ev {
                 Ok(Some(AgentEvent::ToolCallResult { result, .. })) => {
-                    if result.is_pending && result.content.contains("子智能体") {
+                    if result.is_pending && result.content.contains("Subagent") {
                         saw_pending_placeholder = true;
                     }
                 }
@@ -2897,18 +3136,18 @@ mod tests {
             .unwrap();
         assert!(third.is_error, "第 3 个应被拒（上限 2）");
         assert!(
-            third.content.contains("上限（2）"),
+            third.content.contains("limit (2)"),
             "拒绝文案要报生效值 2，不是缺省 4：{}",
             third.content
         );
-        assert!(!third.content.contains("（4）"), "不该出现缺省值：{}", third.content);
+        assert!(!third.content.contains("(4)"), "不该出现缺省值：{}", third.content);
 
         let status = SubAgentStatusTool
             .execute(json!({}), &ctx)
             .await
             .unwrap();
         assert!(
-            status.content.contains("并发上限 2"),
+            status.content.contains("concurrency limit 2"),
             "状态表同样报生效值：{}",
             status.content
         );
@@ -3007,7 +3246,7 @@ mod tests {
         );
         assert!(result.is_error, "超时应报成 error，让父知道没跑完");
         assert!(
-            result.content.contains("超时"),
+            result.content.contains("timed out"),
             "报告要点名超时：{}",
             result.content
         );
@@ -3147,7 +3386,7 @@ mod tests {
             result.content
         );
         assert!(
-            result.content.contains("本回合被取消"),
+            result.content.contains("This turn was cancelled"),
             "要说清是取消导致的，而不是含糊的\"等待结束\"：{}",
             result.content
         );
@@ -3202,12 +3441,12 @@ mod tests {
             result.content
         );
         assert!(
-            result.content.contains("等待结束") && result.content.contains(&id),
+            result.content.contains("Wait ended") && result.content.contains(&id),
             "要说清是等待到点、并点名还在途的子：{}",
             result.content
         );
         assert!(
-            result.content.contains("子完成时你会收到通知"),
+            result.content.contains("You will be notified when a child finishes"),
             "要带上那条事实（否则模型不知道结果还会来），但不许带行为指令：{}",
             result.content
         );
@@ -3498,5 +3737,87 @@ mod tests {
         assert!(!killed.is_error);
         assert!(killed.content.contains("d4"));
         assert_eq!(group.state("d4").unwrap().status, SubAgentStatus::Cancelled);
+    }
+
+    /// M2：开 `dump_transcripts` 后子的过程落成 JSONL，且**行序 = 事件真实顺序**。
+    ///
+    /// 断言不止"文件存在"：转写唯一的用处是事后解释"子为什么这么答"，一份顺序错乱
+    /// （正文全堆在末尾）或漏时间戳的转写会误导读它的人，比没有更坏。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dump_transcripts_writes_jsonl_in_event_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_server, client) = mock_llm(text_sse("结论在正文里")).await;
+        let mut sc = subagent_context(
+            client,
+            parent_registry(&[("read", false)]),
+            Arc::new(NoopFrontend),
+            true,
+            MAX_PARALLEL_SUBAGENTS,
+        );
+        sc.dump_transcripts = true;
+        sc.working_dir = dir.path().to_path_buf();
+
+        let (id, result) = drive_child(&sc, "转写用例").await;
+        assert!(!result.is_error, "子应正常收口：{}", result.content);
+
+        let day = chrono::Local::now().format("%Y%m%d").to_string();
+        let path = dir
+            .path()
+            .join(".robit")
+            .join("subagents")
+            .join(&day)
+            .join(format!("{id}.jsonl"));
+        let body = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("应写出转写文件 {path:?}：{e}"));
+
+        let rows: Vec<serde_json::Value> = body
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("每行都必须是合法 JSON"))
+            .collect();
+
+        assert_eq!(rows[0]["kind"], "meta", "首行必须是元信息");
+        assert_eq!(rows[0]["status"], "completed");
+        assert_eq!(rows[0]["subagent_id"], id.as_str());
+        assert_eq!(rows[1]["kind"], "dispatch", "第二行是父给的原文");
+        assert!(
+            rows[1]["task"]
+                .as_str()
+                .is_some_and(|t| t.contains("调研并给出结论")),
+            "转写要能还原子收到的输入：{}",
+            rows[1]
+        );
+        assert!(
+            rows.iter().skip(2).any(|r| r["kind"] == "text"),
+            "子的正文要落进去，实际：{body}"
+        );
+        assert!(
+            rows.iter().skip(1).all(|r| r["t"].is_string()),
+            "除 meta 外每行都要有时间戳——漏贴的记录点从结果上看不出来"
+        );
+    }
+
+    /// 缺省必须**完全不落盘**。写文件进用户工作区是有副作用的能力，不能默认开：
+    /// D4 那次破例只给了 `enabled`，这里走仓库常规的「不配置行为逐字节不变」。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dump_transcripts_is_off_by_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_server, client) = mock_llm(text_sse("x")).await;
+        let mut sc = subagent_context(
+            client,
+            parent_registry(&[("read", false)]),
+            Arc::new(NoopFrontend),
+            true,
+            MAX_PARALLEL_SUBAGENTS,
+        );
+        sc.working_dir = dir.path().to_path_buf();
+        // 刻意不碰 dump_transcripts，让 new() 的缺省值自己说话。
+
+        let (_id, result) = drive_child(&sc, "缺省用例").await;
+        assert!(!result.is_error);
+        assert!(
+            !dir.path().join(".robit").exists(),
+            "未开启时不得在工作区建任何目录"
+        );
     }
 }

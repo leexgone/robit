@@ -541,7 +541,7 @@ mod tests {
             FrontendMessage::ScheduledInput { task_id, title, text } => {
                 assert_eq!(task_id, "st1");
                 assert_eq!(title, "每日日报");
-                assert!(text.contains("[计划任务「每日日报」(id=st1)"));
+                assert!(text.contains("[Scheduled task \"每日日报\" (id=st1)"));
                 assert!(text.contains("生成日报"));
             }
             other => panic!("expected ScheduledInput, got {:?}", other),

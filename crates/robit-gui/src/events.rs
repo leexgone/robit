@@ -57,6 +57,11 @@ pub enum UiEvent {
         tool_call_id: String,
         content: String,
         is_error: bool,
+        /// 工具只是**已提交**（异步任务的 pending 占位，如生图、派发子智能体），结果尚未产生。
+        /// 不带这个字段时前端只能把它当终态渲染，卡片于是显示成"已完成"——这是假信息，
+        /// 真正的终态由随后的 `AsyncToolCompleted` 送达。Rust 侧来源见
+        /// `robit-agent` 的 `ToolResult::is_pending`。
+        is_pending: bool,
     },
     /// 一次工具确认**不是**由用户点按钮结束的：等待超时，或 responder 被摘走
     /// （判据与时长见 `frontend.rs` 的 `CONFIRM_TIMEOUT`）。

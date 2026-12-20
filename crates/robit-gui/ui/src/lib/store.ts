@@ -5,7 +5,10 @@ import type {
   ConfigInfo,
   ToolCallInfo,
   ContextReport,
+  SubagentTrace,
+  SubagentUpdatePayload,
 } from "./types";
+import { SUBAGENT_TERMINAL_PHASES } from "./types";
 
 interface AppStore {
   // Session list
@@ -68,6 +71,19 @@ interface AppStore {
     updates: Partial<ToolCallInfo>
   ) => void;
   removeToolCard: (sessionId: string, toolCallId: string) => void;
+  /**
+   * 把一条 `SubagentUpdate` 累积到父那次 `subagent` 调用的卡片上。
+   *
+   * 定位键是 `parentToolCallId`（父子归属键，来自事件本身）；同一个父卡片下可以有
+   * 多个子，按 `subagent_id` 分桶。`sessionId` 与 `updateToolCard` 一样只是保持
+   * 签名一致——卡片表 `pendingConfirms` 按 tool_call_id 全局索引，不分会话
+   * （已知既有形状，本次不动，见 `updateToolCard`）。
+   */
+  appendSubagentUpdate: (
+    sessionId: string,
+    parentToolCallId: string,
+    update: SubagentUpdatePayload
+  ) => void;
   setConfig: (config: ConfigInfo) => void;
   setSidebarWidth: (width: number) => void;
   toggleSchedulePanel: () => void;
@@ -244,6 +260,43 @@ export const useStore = create<AppStore>((set, get) => ({
       const next = { ...state.pendingConfirms };
       delete next[toolCallId];
       return { pendingConfirms: next };
+    });
+  },
+
+  appendSubagentUpdate: (_sessionId, parentToolCallId, update) => {
+    set((state) => {
+      // 与 updateToolCard 同一套写法：先按 tool_call_id 找卡片，找不到就整体 no-op。
+      // 正常时序下父卡片必然早于里程碑入列（ToolCallRequested 先于工具执行）；
+      // WebView 重载后卡片只来自数据库、不在 pendingConfirms 里，此时子活动没有
+      // 落点，直接丢弃——`subagents` 不回档，理由见 types.ts 的字段注释。
+      const current = state.pendingConfirms[parentToolCallId];
+      if (!current) return {};
+
+      const prior = current.subagents?.[update.subagent_id];
+      const terminal = SUBAGENT_TERMINAL_PHASES.has(update.phase);
+      // 已终态就冻结 phase（粘滞位）：终态后再漏进 activity 不该把它改回"进行中"
+      const done = terminal || prior?.done === true;
+      const next: SubagentTrace = {
+        label: update.label || prior?.label || "",
+        phase: done && !terminal && prior ? prior.phase : update.phase,
+        done,
+        // 逐条累积、永不覆盖：Rust 已按子封顶 20 条 / 每条 200 字符，
+        // 这里既不再截断也不做虚拟滚动。
+        entries: [
+          ...(prior?.entries ?? []),
+          { phase: update.phase, summary: update.summary, at: Date.now() },
+        ],
+      };
+
+      return {
+        pendingConfirms: {
+          ...state.pendingConfirms,
+          [parentToolCallId]: {
+            ...current,
+            subagents: { ...current.subagents, [update.subagent_id]: next },
+          },
+        },
+      };
     });
   },
 

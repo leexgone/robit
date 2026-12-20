@@ -99,6 +99,7 @@ impl Frontend for GuiFrontend {
                 tool_call_id,
                 content: result.content,
                 is_error: result.is_error,
+                is_pending: result.is_pending,
             },
             AgentEvent::TurnComplete => UiEvent::TurnComplete {
                 session_id: self.session_id.clone(),

@@ -235,9 +235,15 @@ ScheduledInput { task_id: String, title: String, prompt: String },
 2. 包装后走 `run_turn`：
 
    ```txt
-   [计划任务「{title}」(id={task_id}) 于 {本地时间} 触发]
+   [Scheduled task "{title}" (id={task_id}) fired at {local time}]
    {prompt}
    ```
+
+   补触发（停机期间错过的）会在方括号内追加 ` (fired late, missed during downtime)`。
+   ⚠ 这段前缀是**跨 crate 契约**：`agent.rs` 的调度纪律段教模型识别它，`robit-web` /
+   `robit-chatbot` 各有断言依赖它。改前缀必须四处同一次提交改完——只改一边等于让模型收到
+   一条它认不出来源的用户消息（会被当成真人发言）。生产者是 `schedule/mod.rs` 的
+   `wrap_prompt`。
 
 3. 档案落库 `source = "scheduler"`（复用 v6 列；GUI/TUI 的落库路径需补 with_source 变体，Bot 侧 inject_message 已支持）；
 4. 发 `AgentEvent::ScheduledTaskFired { task_id, title }` 供前端渲染系统提示条（新事件变体，旧前端 match 加一臂忽略即可）；

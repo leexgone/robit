@@ -243,7 +243,7 @@ max_parallel = 4                       # 在途子智能体上限，缺省 4；0
                                        # 不是全局额度（N 个活跃会话的进程内上界是 N × max_parallel）。
                                        # 封顶的理由：done_tx 容量 32 且 send().await 会阻塞生产方，
                                        # 而 Agent 退出时的 drain 只有 5s 窗口，超配会静默丢结果。
-                                       # 除 enabled / max_parallel / timeout_secs 外无可配项：报告上限、
+                                       # 除 enabled / max_parallel / timeout_secs / dump_transcripts 外无可配项：报告上限、
                                        # 里程碑条数仍是编译期常量；无角色、无模型覆盖、无 mode 旋钮
                                        # （决策 D5，见 docs/robit-rfc-subagent.md §5.6）。宿主侧另需
                                        # Agent::with_subagent 附上运行期句柄，否则工具可见但必失败
@@ -252,6 +252,14 @@ timeout_secs = 900                    # 单个子智能体的墙钟上限，缺�
                                        # （max_output_bytes / max_media_bytes / typing_hold_secs 皆 0 = 不限）。
                                        # 不限时仍受两道约束：父的 /stop 与父 Agent 被 drop 的级联；放弃的是
                                        # "卡住的子自己会停"这条保证
+dump_transcripts = false              # 是否把每个子的完整过程落成 JSONL，缺省**关**。
+                                       # 开启后写 <working_dir>/.robit/subagents/<yyyymmdd>/<子id>.jsonl，
+                                       # 行序即事件序：meta（终态/归属/字节数）→ dispatch（父给的原文）→
+                                       # text / thinking / tool_call / tool_result → turn_complete。
+                                       # 存在的理由：子的实时视图只有里程碑行且封顶 20 条，一份看着不对的报告
+                                       # 否则无从解释。缺省关是有意的——它往用户工作区写文件，走仓库常规的
+                                       # 「不配置行为逐字节不变」，**不适用** enabled 那次 D4 破例。
+                                       # 过期日期目录在每次写入时按目录名（非 mtime）清理，保留 14 天。
 
 # 通信渠道配置（可选，QQ/飞书等 Bot 平台接入）
 [channels.qq_bot]                      # QQ 官方 Bot 渠道

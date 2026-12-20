@@ -666,7 +666,7 @@ mod tests {
     }
 
     fn image_user_msg(label: &str) -> ChatCompletionRequestMessage {
-        user_msg(&format!("[工具返回的图片] {}", label))
+        user_msg(&format!("[Images returned by tool] {}", label))
     }
 
     #[test]

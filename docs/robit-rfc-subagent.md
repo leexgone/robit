@@ -1,6 +1,6 @@
 # RFC：子智能体（Subagent）
 
-- 状态：**M0 + M1 已实现**（子智能体核心 + 四前端加臂 + TUI/GUI/Bot 三处宿主接线）；M2（GUI 内嵌渲染、`dump_transcripts`、Web 渲染分支）与 M3（Bot 进度行、`Bubble`、子会话落库 v9）未开工。差异与落地时发现的相邻缺陷见 §13 / §14
+- 状态：**M0 + M1 已实现，M2 部分完成**（子智能体核心 + 四前端加臂 + TUI/GUI/Bot 三处宿主接线；M2 已落 GUI 内嵌过程区、`AsyncToolCompleted` 接全、`dump_transcripts`，剩 `robit-web` 帧与渲染）；M3（Bot 进度行、`Bubble`、子会话落库 v9）未开工。差异与落地时发现的相邻缺陷见 §13 / §14
 - 日期：2026-12-20（v4：并入实施注记。v3 加 D6；v2 按用户拍板重写，废掉 v1 的 role 体系、`mode` 参数、只读默认、v9 落库方案）
 - 基线：`v0.16.0`（`6b209c8`）
 - 涉及 crate：`robit-agent`（核心）、`robit-ai`（配置位）、`robit-tui` / `robit-gui` / `robit-web` / `robit-chatbot`（接线）
@@ -452,7 +452,7 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 - [x] TUI：里程碑渲染成缩进的 `SystemNotice` 行（**不是**草案说的"往 `ToolStatus` 追加预览行"——`ToolStatus::Running` 没有 payload 字段，塞进去要动枚举；而事件天然晚于卡片入列，视觉上就挂在卡下。差异见 §13-12，递归渲染仍留 M2）。
 - [x] 配置 `enabled` 缺省 `true`（`robit_ai::config::SubAgentConfig` + **唯一的**读取入口 `resolve_subagent_enabled`，禁手抄 `unwrap_or`）+ `docs/protocol.md`（`SubagentUpdate` 事件行、`subagent_update` 帧、`confirm_request.origin`）+ `docs/architecture.md`（并发待批一节，并订正了过时的"oneshot 单槽"表述）+ `CLAUDE.md`（工具表两行 + `[app.subagent]` 段 + `enabled_tools` 注释）+ CHANGELOG（Added/Changed/Fixed 三段，明写默认开启与回退方法）。
 - [x] TUI 确认槽由单格改为 FIFO 队列（`App::pending_confirms` + `enqueue_confirmation` / `close_current_confirmation`），状态行显示 `[Y/N·还有 N 条待确认]`。**修掉的是本特性引入的一个静默缺陷**，见 §13-18。
-- [~] 测试（§10）：**15 条里落了 13 条**。`robit-agent` 新增 36 条（`tool::subagent` 30、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 + 提示词幂等各 1 共 2、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 5 条**（3 条确认队列 + 2 条退出词，见 §13-22）；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1048 passed / 0 failed / 3 ignored**（基线 983，净 +65）。
+- [~] 测试（§10）：**15 条里落了 13 条**。`robit-agent` 新增 38 条（`tool::subagent` 32、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 + 提示词幂等各 1 共 2、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 配置解析用例扩展（新增 `dump_transcripts` 的缺省方向与键名拼错共 5 条断言）；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 5 条**（3 条确认队列 + 2 条退出词，见 §13-22）；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1050 passed / 0 failed / 3 ignored**（基线 983，净 +67）。
 
   **已覆盖**：§10-1 镜像正确性、-3 无孙、-4 收口不串台（**已做变异验证**：把子的 `TextDelta` 改成转发给父前端，用例立刻以 `子事件泄漏进父通道：["TextDelta"]` 变红）、-5 去重降级、-6 kill 真能杀、-7 **经 `async_runner` 的取消**（补测过程发现并修掉一个真实缺陷，见 §13-14）、-9 配额不排队、-12 报告自截、-15 默认开启/关闭双向；另加一条**全链路 e2e**（真实父 Agent 携 `with_subagent` 跑完"派发 → pending 占位 → 子后台完成 → `handle_async_done` 回灌 → 父被唤醒答第二次"，四断言齐备）。
 
@@ -470,9 +470,9 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 
 ### M2：GUI / Web 可见性 + 诊断
 
-- [ ] GUI：`UiEvent::SubagentUpdate` + `types.ts` 补 case（**顺带补 `AsyncToolCompleted` 的既有缺口**：Rust 在 `gui/frontend.rs`:84-93 会发，但 `ui/src/lib/types.ts`:50-91 的联合类型没有它，被静默丢弃）+ `ToolCard` 内嵌可折叠过程区（复用 `ThinkingPanel` 现成范式，`ThinkingPanel.tsx`:23-44）。
-- [ ] `robit-web`：`WebEvent::SubagentUpdate` + 协议文档补 `subagent_update` 帧（C1 的归属键写进协议说明；下游 zimu-server 需同批升级，与 §7.1 的 map 改造一起发）。
-- [ ] `dump_transcripts`：子的完整历史写 `.robit/subagents/<yyyymmdd>/<task_id>.jsonl`，保留策略复用 `[app.bot.media]` 那套 `prune_by_age` 思路（`robit-feishu` 已趟过同款收口）。
+- [x] GUI：Rust 侧 `UiEvent::SubagentUpdate` / `AsyncToolCompleted` 早在 M1 就已在发，本批补的是前端——`types.ts` 补 `AsyncToolCompleted` 变体与 `ToolCallInfo.subagents` 轨迹、`store.ts` 新增 `appendSubagentUpdate`（按 `parent_tool_call_id` 挂卡）、`App.tsx` 补两个 case、新建 `SubagentProcessPanel.tsx` 复用 `ThinkingPanel` 的折叠范式（默认收起）。**顺带修掉一处错误前提**：异步工具的卡片不是"停在 running"，而是 `UiEvent::ToolCallResult` 不带 `is_pending`，提交那一刻就被盖成 success；已补齐 Rust 帧、落库、前端三处（见 §13-27）。
+- [ ] `robit-web`：`WebEvent::SubagentUpdate` + 协议文档补 `subagent_update` 帧（C1 的归属键写进协议说明；下游 zimu-server 需同批升级，与 §7.1 的 map 改造一起发）。**本批未做**；另发现 `WebEvent::ToolResult` 同样丢 `is_pending`（`docs/protocol.md`:69 的三键），补它属帧契约变更，记在 §14-7。
+- [x] `dump_transcripts`：子的过程写 `<working_dir>/.robit/subagents/<yyyymmdd>/<子id>.jsonl`，**缺省关闭**（有写盘副作用，不适用 D4 那次破例）；过期日期目录按**目录名**清理、保留 14 天——没复用 `[app.bot.media]` 的 `prune_by_age`，因为那套按 mtime 判龄，而跨盘/容器下 mtime 不可靠，日期目录名本身才是权威。两个被测试逼出来的实现要点见 §13-27。
 
 ### M3（按需，非承诺）
 
@@ -649,7 +649,26 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
     - 四个工具的 `description()` 与 `parameters_schema()` 全部译成英文（`subagent` / `subagent_status` / `subagent_wait` / `subagent_kill`），`generate_image` 的 `negative_prompt` 示例从 `'低分辨率，肢体畸形'` 换成 `'low resolution, deformed limbs'`（整句说明本就是英文，夹一个中文示例反而不一致；负面提示词中英文都有效）。
     - **核对口径**：扫描脚本要先剔除 `//` 注释再数 CJK，否则会把仓库惯例的中文代码注释算进来（我第一次扫就误报了 90/43，实为注释）。剔注释后**全仓所有 `description()` / `parameters_schema()` 的中文为 0**。
     - **测试同步**：`both_prompts_state_the_child_capability_boundary` 的子侧 5 个 needle 换成英文对应串（其中 `"dispatched by the main agent"` 刻意避开 `**subagent**` 的加粗标记，否则断言会因星号插在中间而假失败）。`wait_wording_states_the_effective_default` 只断言数字，不受影响。
-    - **仍未做，需要单独拍板**：**运行时喂给模型的中文字面量还有约 48 处**（`subagent.rs` 报告模板与工具返回 39 处、`async_runner.rs` 2 处、`agent.rs` 注入进历史的 7 处）。它们和 (b) 类纯 UI 文本（`context/report.rs` 的 `/context` 输出 50 处、`/context` 未识别提示、超时错误文案）**混在同一个"中文"里，但处置相反**：(a) 翻译会改到模型看到的文本、需要重跑真机；(b) 翻译只改界面语言，而这个产品的界面就该是中文。已把这条分类写进 §14 待办，等用户定 (a) 是否做。
+    - **(a) 批已做**（见 §13-26）：运行时喂给模型的中文已统一为英文；(b) 类纯 UI 文本按分类**刻意保持中文**。分类判据始终是同一条——**这串文本会不会进 history/请求体**。
+
+26. **(a) 批翻译：先按"是否进模型"分类，再动手**（2026-12-20，用户拍板）。粗估的"约 48 处"经逐条定性后收敛为 **13 处真该翻 + 一大批不该翻**，这个差值本身就是这条的价值：
+    - **定性方法**：不是看字符串长得像不像提示词，而是看它**是否被写进 `session.history` 或请求体**。按这个判据，`agent.rs` 原列的 11 处里只有 3 处进模型（`[Async task completed]`、`[Images returned by tool]`、历史图片降级占位）；其余 8 处是 `TextDelta` / `AgentError` 直达前端，属于 (b)，**保持中文**——包括 `[⏹ 已取消本回合]`、步数上限提示、`/context` 未识别、超时文案。要是按最初那份清单一把梭，中文界面会凭空冒出一堆英文。
+    - **子的里程碑文本不翻**（`emit(...)` 的 `已启动：` / `完成` / `失败：` / `技能 {}` / `计划任务 {}` 与 `status_label`）：它们走 `SubagentUpdate` → 前端显示，**不进父的 history**（C1 决定了子事件绝不原样入父流）。所以是 (b)。判定依据是读 `SubAgentFrontend::emit` 的去向，不是猜。
+    - **翻了的 13 处**：`subagent.rs` 的报告模板（状态行 / `touched` / 截断标记）、四个工具的全部 `ToolResult` 文本、`async_runner.rs` 的取消与 panic 文案、`generate_image` 的 pending 占位、`agent.rs` 那 3 处注入、`schedule/mod.rs` 的触发前缀。
+    - **`schedule` 前缀是唯一的跨 crate 契约**：`wrap_prompt` 生成的 `[Scheduled task "…" (id=…)]` 被 `agent.rs` 的调度纪律段引用、被 `robit-web` 与 `robit-chatbot` 各一处断言匹配、被 `robit-rfc-scheduled-tasks.md` 记为格式示例。四处同一提交改完；四处都已在源码/文档里互相点名，改任一处漏另一处的症状是"模型把计划任务触发当成用户发言"。
+    - **顺手修掉一个真 bug**：历史图片降级那句此前在 `agent.rs` 里**重写了一遍字面量**，而 `report.rs` 的计数是按 `DOWNGRADED_IMAGE_MARKER` 常量 `find` 的——改常量忘改句子，统计就静默归零。现统一走新增的 `downgraded_image_note()`，构造与解析同源，测试也改为用该构造器造样本。
+    - **测试口径同步**：12 处 needle 由中文改英文（含 `上限（2）`→`limit (2)`、`已由 subagent_wait 交付`→`already delivered by subagent_wait` 等）。另修掉一处我自己引入的错：翻译 `generate_image` 占位时把"完成后**我**会收到通知并告知你"改成第二人称——原文视角是错的（读它的是模型）。
+    - **一个刻意保留的英文例外**：`generate_image` 的 `negative_prompt` 示例改成 `'low resolution, deformed limbs'`。负面提示词中英文对服务商都有效，但整段说明本就是英文，夹一个中文短语属于不一致，不是本地化。
+
+27. **M2 落地：GUI 过程可见性 + 转写落盘**。
+    - **`dump_transcripts`（本 RFC 的 `[app.subagent]` 第四个键）**：`SubAgentFrontend` 在开启时按事件顺序累积 `TraceBuf`，收口时写 `<working_dir>/.robit/subagents/<yyyymmdd>/<子id>.jsonl`，行序 = 事件真实顺序。缺省 **false**，走仓库常规「不配置行为不变」，**不适用** D4 那次破例——它有写盘副作用。过期日期目录按**目录名**（不是 mtime，跨盘/容器不可靠）清理，保留 14 天。
+      两个实现要点：① 收口点放在 `run_child` 末端**一处**，而不是 completed/failed/timeout/cancelled 四条路径各写一次——分散写必漏，而最可能漏的恰是最需要看过程的 timeout；② **正文必须在 `build_report` 之前记**，因为 `build_report` 会 `take_text()` 把缓冲搬空。这一条不是想出来的，是测试先红过一次才发现的（`dump_transcripts_writes_jsonl_in_event_order` 断言"子的正文要落进去"），并做了变异验证：删掉那次记录 → 该断言变红。
+      记录点放在 `run_child` 而不是 `SubAgentTool::execute`，同样是被测试逼出来的：`drive_child` 绕过 `execute` 直接进 `run_child`，放上面就漏。
+    - **GUI 侧（`robit-gui/ui`）**：`types.ts` 补 `AsyncToolCompleted` 变体、`ToolCallInfo.subagents` 轨迹；`store.ts` 新增 `appendSubagentUpdate`（按 `parent_tool_call_id` 挂卡，**单写 `pendingConfirms` 不双写 `messages`**——实时里程碑每轮都来，双写等于每帧整表 map）；`App.tsx` 补两个 case；新建 `SubagentProcessPanel.tsx` 复用 `ThinkingPanel` 的折叠范式，默认收起。
+      **`subagents` 只存在于实时流、不回档**：`state.rs` 落库时 `SubagentUpdate` 与 `AsyncToolCompleted` 都命中末尾的兜底臂（只转发不写库），所以重载后卡片没有子过程。这一点写进了类型注释，没假装能复原。
+    - **顺手纠正一处我给出的错误前提**：我说"异步工具的卡片此前一直停在 running"。实读是 `agent.rs` 在工具返回后**无条件**发 `ToolCallResult`（那处没有 `is_pending` 门），卡片在**提交那一刻就被盖成 success**——真正的问题是"已提交显示成已完成"。顺着这条把根因修了：`UiEvent::ToolCallResult` 之前**不带 `is_pending`**，前端无从判断。现在 Rust 侧带上、`state.rs` 落库时对 pending 写 `running`（否则实时是 running、切回来变 success，比不修更糟）、前端由 `resultStatus()` 单点推导状态，两处消费点不再各写三元。
+    - **同型缺口未修（记 §14-7）**：`robit-web` 的 `WebEvent::ToolResult` 同样只有 `tool_call_id / is_error / content` 三键，即任何基于它的宿主都有同一个假终态问题。补它要动 `docs/protocol.md` 的帧契约（加可选键）并通知宿主，属独立一批，本次没顺手做。
+    - 验证：`npx tsc --noEmit` 退出 0、`npm run build` 成功（2957 modules）、`cargo check -p robit-gui --all-targets` 零告警；新增 2 条 dump 用例 + 4 条配置解析断言；全仓 `cargo test --workspace` 1050 passed / 0 failed / 3 ignored。
 
 ## 14. 落地时发现的相邻缺陷（已核实，未在本次修）
 
@@ -658,10 +677,12 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 3. **GUI 的 `delete_session` 不清 `confirmations` 里属于该会话的 key**（`commands.rs`:200-238）。有了 60s 超时后最多挂 60 秒自愈（此前是永久泄漏），但显式清理仍缺。
 4. **`store.ts` 的 `pendingConfirms` 只按 `tool_call_id` 键、不分会话**，且 `removeToolCard` 全仓无调用点 ⇒ 长会话里只增不减。Rust 侧键是 `session_id:tool_call_id`，两边口径不一致。
 5. **`run_skill_turn` 仍无取消检查点**（§9 M0 未含，`docs/roadmap.md`:95-99 已记）。子智能体这次**没有**踩这个坑（子走 `run_turn` ⇒ 完整 `begin/end`），但那份漂移还在那儿，且 §4.6 新加的 `turn_token` 让它更容易被顺手修掉——技能循环只需在迭代头读一次令牌。
-6. **运行时喂给模型的中文字面量仍未翻译**（§13-25 的未尽部分，需用户拍板后单独做）。必须分两类处置，**不可一把梭**：
-   - **(a) 进模型上下文的**（约 48 处）：`subagent.rs` 的报告模板与四个工具的返回文本 39 处（如 `[子智能体 {id} · {状态} · …]`、`（{}仍在途：{}。子完成时你会收到通知。）`）、`async_runner.rs` 2 处、`agent.rs` 注入进历史的 7 处（`[后台任务完成通知]`、`[⏹ 已取消本回合]`、步数上限提示、`[历史图片已省略：…]`）。翻译会改到模型实际读到的文本，属行为变更，需要重跑真机确认子报告质量与父的后续行为没退化；同时这些串也是 TUI/GUI 工具卡片里直接显示的内容，界面会出现英文片段。
-   - **(b) 纯 UI、不进模型的**（约 52 处）：`context/report.rs` 的 `/context` 报告 50 处、`/context` 未识别子命令提示、连接/SSE 超时错误文案。这些**应当保持中文**——它们是产品界面语言，不是提示词。
-   - 现状是两类混在同一批字面量里，靠肉眼分不出；动手前先用"这条会不会进 history"逐个定性，否则很容易把 (b) 也翻成英文，把中文界面搞坏。
+6. **运行时中文字面量的 (a)/(b) 分类——已按此完成 (a) 批**（原记于 §13-25，实施见 §13-26）。这条分类本身仍是后续改动的判据，保留：
+   - 判据只有一个：**这串文本会不会进 `session.history` / 请求体**。会 = (a) 属模型面；只是 `on_event(TextDelta/Error)` 到前端 = (b) 属界面面。
+   - 粗估曾把 (a) 说成"约 48 处"，逐条定性后**真该翻的只有 13 处**。差值主要来自两处误判：① `agent.rs` 那 11 处里其实只有 3 处进模型，`[⏹ 已取消本回合]`、步数上限提示、`/context` 未识别、超时文案都只是 `TextDelta`/`AgentError` 直达前端，属 (b)；② 子的**里程碑文本**（`emit(...)`、`status_label`）走 `SubagentUpdate` 给 UI 显示、**不进父的 history**（正是 C1 的要求），所以也是 (b)。若按最初那份粗估一把梭，中文界面会凭空冒出一堆英文。
+   - (b) 类保持中文是有意的：`/context` 报告 50 处、`/schedule` 帮助、GUI 面板标题等是产品界面语言，不是提示词。
+
+7. **`robit-web` 的 `tool_result` 帧不带 `is_pending`，所以任何基于它的宿主都会把"已提交"显示成"已完成"**（`docs/protocol.md`:69 的 `tool_result` 三键 = `tool_call_id / is_error / content`，`bridge.rs` 的构造同样丢弃该字段）。GUI 侧本批已修（`UiEvent::ToolCallResult` 带上 `is_pending`、落库对 pending 写 `running`、前端单点推导状态），Web 侧没动，因为补它是**帧契约变更**：要同步 `docs/protocol.md` 并通知所有下游宿主，属独立一批。修法与 GUI 完全同构，判据也相同——凡是"异步工具 + 卡片终态"的前端都必须能区分 submitted 与 done。
 
 ## 15. 参考
 

@@ -164,9 +164,16 @@ pub fn wrap_prompt(task: &ScheduledTask, fire: &FireInfo) -> String {
         .fired_at
         .with_timezone(&chrono::Local)
         .format("%Y-%m-%d %H:%M:%S %:z");
-    let catch_up = if fire.catch_up { "（停机补触发）" } else { "" };
+    // 注入给模型的文本，按 §13-25 口径保持英文。**这段文案是跨 crate 契约**：
+    // `agent.rs` 的调度纪律段教模型识别这个前缀，`robit-web` / `robit-chatbot` 的用例
+    // 按它断言，改前缀必须四处同一提交内改完（只改一边 = 模型收到一条它不认识标记的用户消息）。
+    let catch_up = if fire.catch_up {
+        " (fired late, missed during downtime)"
+    } else {
+        ""
+    };
     format!(
-        "[计划任务「{}」(id={}) 于 {} 触发{}]\n{}",
+        "[Scheduled task \"{}\" (id={}) fired at {}{}]\n{}",
         task.title, task.id, local, catch_up, task.prompt
     )
 }

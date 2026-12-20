@@ -1367,7 +1367,10 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
                 // `[app.subagent] timeout_secs` 原值；缺省 900s 与 `0 = 不限` 在实现侧解释。
                 robit_ai::config::resolve_subagent_timeout_secs(&self.config),
             );
-            agent.with_subagent(sub_ctx)
+            agent.with_subagent(
+                sub_ctx
+                    .with_dump_transcripts(robit_ai::config::resolve_subagent_dump(&self.config)),
+            )
         } else {
             agent
         };
@@ -2324,7 +2327,7 @@ mod tests {
             messages
                 .iter()
                 .any(|m| m.source.as_deref() == Some("scheduler")
-                    && m.content.contains("[计划任务「任务fire-1」")
+                    && m.content.contains("[Scheduled task \"任务fire-1\"")
                     && m.content.contains("生成日报")),
             "expected wrapped scheduler turn, got {:?}",
             messages

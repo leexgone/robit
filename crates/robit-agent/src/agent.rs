@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 use crate::cancel::TurnCancel;
 use crate::context::{
     ContextManager, ContextMode, ContextReport, ContextWatcher, ReportMeta, TruncationAction,
-    TruncationResult,
+    TruncationResult, downgraded_image_note,
 };
 use crate::error::{AgentError, Result};
 use crate::event::{new_session_id, AgentEvent, FrontendMessage, MediaAttachment, SessionId};
@@ -197,10 +197,11 @@ pub const DEFAULT_MAX_LOOP_ITERATIONS: usize = 20;
 
 /// Schedule discipline appended to the system prompt by [`Agent::with_schedule`].
 ///
-/// ⚠ 正文里那句 `A message starting with [计划任务…触发]` 引用的是一段**运行时字面量**，
-/// 由 `schedule/mod.rs`:169 生成。本节已统一为英文，但那条前缀要等"运行时喂给模型的中文"
-/// 这一批一起翻（见 `docs/robit-rfc-subagent.md` §14-6 的 (a)/(b) 分类）——**两处必须同一
-/// 次改完**，只改一边会让提示词去指一个不再存在的标记。
+/// ⚠ 正文里那句 `A message starting with [Scheduled task "…"]` 引用的是**运行时前缀**，
+/// 由 `schedule/mod.rs` 的 `wrap_prompt` 生成。二者必须同一次改完，只改一边等于让提示词去指
+/// 一个不再存在的标记（模型会把那条注入当成用户发言）。契约面共四处：`wrap_prompt`、本节、
+/// `robit-web/src/bridge.rs` 与 `robit-chatbot/src/manager.rs` 的断言、以及
+/// `docs/robit-rfc-scheduled-tasks.md` 的格式示例。
 const SCHEDULE_PROMPT_SECTION: &str = "\
 ## Scheduled tasks
 The schedule_create / schedule_edit / schedule_list / schedule_view tools manage \
@@ -210,8 +211,8 @@ or a recurring job. Never register tasks on your own initiative from things the 
 user merely mentioned.
 - Task prompts must be self-contained: at fire time there is no fresh conversation \
 context to rely on.
-- A message starting with [计划任务…触发] is a scheduled task firing, not the user \
-typing; execute its instruction and report results normally.
+- A message starting with [Scheduled task \"<title>\" (id=…)] is a scheduled task firing, \
+not the user typing; execute its instruction and report results normally.
 - Before editing, read the task with schedule_view and pass its updated_at as \
 expected_updated_at; on conflict, re-read and retry.";
 
@@ -1953,7 +1954,8 @@ impl Agent {
         // placeholder tool message: the LLM may have already acted on it, and
         // rewriting history would break consistency.
         let notice = format!(
-            "[后台任务完成通知] task_id={} (工具: {})\n{}",
+            // 进模型的注入文本，按 §13-25 保持英文（宿主自己的界面文案不受影响）。
+            "[Async task completed] task_id={} (tool: {})\n{}",
             done.task_id, done.tool_name, done.result.content
         );
         if let Some(session) = self.sessions.get_mut(&session_id) {
@@ -2298,7 +2300,7 @@ fn build_image_user_message(images: &[ToolImage]) -> Option<ChatCompletionReques
     let mut parts = vec![ChatCompletionRequestUserMessageContentPart::Text(
         ChatCompletionRequestMessageContentPartText {
             text: format!(
-                "[工具返回的图片] {}",
+                "[Images returned by tool] {}",
                 images
                     .iter()
                     .map(|i| i.label.as_str())
@@ -2420,9 +2422,9 @@ fn downgrade_history_images(history: &mut Vec<ChatCompletionRequestMessage>) -> 
                 if !text.is_empty() {
                     text.push('\n');
                 }
-                text.push_str(&format!(
-                    "[历史图片已省略：{image_count} 张图片已发送给模型，为控制请求体积不再重复发送]"
-                ));
+                // 走构造器而不是就地重写句子：前缀必须与 `DOWNGRADED_IMAGE_MARKER` 一致，
+                // 否则 `count_downgraded_images` 会静默数不到（report.rs 同源）。
+                text.push_str(&downgraded_image_note(image_count));
                 user_msg.content = ChatCompletionRequestUserMessageContent::Text(text);
                 downgraded += 1;
             }
@@ -3698,14 +3700,14 @@ mod tests {
     #[test]
     fn downgrade_history_images_replaces_base64_with_placeholder() {
         let mut history = vec![
-            image_user_message("[工具返回的图片] a.png, b.png", 2),
+            image_user_message("[Images returned by tool] a.png, b.png", 2),
             plain_user_message(),
         ];
         let n = downgrade_history_images(&mut history);
         assert_eq!(n, 1, "exactly one image-bearing message downgraded");
         let text = history_user_text(&history[0]);
         assert!(
-            text.contains("[工具返回的图片] a.png, b.png"),
+            text.contains("[Images returned by tool] a.png, b.png"),
             "original text part must survive, got: {text}"
         );
         assert!(text.contains("2"), "placeholder should mention image count");
@@ -3736,7 +3738,7 @@ mod tests {
 
     #[test]
     fn downgrade_history_images_is_idempotent() {
-        let mut history = vec![image_user_message("[工具返回的图片] a.png", 1)];
+        let mut history = vec![image_user_message("[Images returned by tool] a.png", 1)];
         assert_eq!(downgrade_history_images(&mut history), 1);
         assert_eq!(
             downgrade_history_images(&mut history),

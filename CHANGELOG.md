@@ -8,6 +8,25 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`[app.subagent] dump_transcripts`（缺省 false）：把每个子智能体的完整过程落成 JSONL**。开启后写 `<working_dir>/.robit/subagents/<yyyymmdd>/<子id>.jsonl`，**行序即事件真实顺序**：`meta`（终态、归属键、报告字节数）→ `dispatch`（父给的原文）→ 交错的 `text` / `thinking` / `tool_call` / `tool_result` → `turn_complete`。存在的理由：子的实时视图只有封顶 20 条里程碑，一份看着不对的报告否则无从解释——尤其远程部署无法复现时。
+  **缺省关是有意的**：它有写盘副作用，走仓库常规的「不配置行为逐字节不变」，**不适用** `enabled` 那次 D4 破例；`dump_transcripts_is_off_by_default` 直接断言未开启时**不在工作区建任何目录**。过期日期目录在每次写入后按**目录名**（不是 mtime——跨盘/容器下 mtime 不可靠）清理，保留 14 天，只认 8 位纯数字目录名，同级其他内容一律不碰。
+  两个实现要点都是**被测试逼出来的、不是设计时就想到的**：① 收口点必须放在 `run_child` 末端**一处**，completed / failed / timeout / cancelled 四条路径都过它——分散写必漏，而最可能漏的恰是最需要看过程的 timeout；② **正文要在 `build_report` 之前记录**，因为 `build_report` 会 `take_text()` 把缓冲搬空，之后什么也折不进来。第 ② 条做过变异验证：删掉那次记录，`dump_transcripts_writes_jsonl_in_event_order` 即以「子的正文要落进去」变红。记录点同理从 `execute` 移到 `run_child`——`drive_child` 绕过 `execute`，放上面测试路径就漏采。
+
+### Changed
+
+- **运行时喂给模型的文本统一为英文**（接上一条发布前的 `i18n(prompts)`，把 (a) 批做完）。**关键不是翻译而是分类**：判据只有一条——**这串文本会不会进 `session.history` / 请求体**。按最初粗估的"约 48 处"逐条定性后，真该翻的只有 **13 处**：
+  - 翻了：`subagent.rs` 的报告模板（状态行、`touched` 清单、截断标记）与四个工具的全部 `ToolResult` 文本、`async_runner.rs` 的取消与 panic 文案、`generate_image` 的 pending 占位、`agent.rs` 注入进历史的 3 处（`[Async task completed]`、`[Images returned by tool]`、历史图片降级占位）、`schedule/mod.rs` 的触发前缀。
+  - **没翻（刻意的 (b) 类）**：`[⏹ 已取消本回合]`、步数上限提示、`/context` 未识别子命令、连接与 SSE 超时文案——它们只是 `TextDelta` / `AgentError` 直达前端，不进模型；以及**子的里程碑文本**（`emit(...)` 与 `status_label`），它们走 `SubagentUpdate` 给 UI 显示，而 C1 本来就要求子事件不得原样进父流。若按粗估一把梭，中文界面会凭空冒出一堆英文。
+  - **`schedule` 触发前缀是唯一的跨 crate 契约**：`wrap_prompt` 生成的 `[Scheduled task "…" (id=…)]` 被 `agent.rs` 的调度纪律段引用、被 `robit-web` 与 `robit-chatbot` 各一处断言匹配、被 `docs/robit-rfc-scheduled-tasks.md` 记为格式示例——四处同一提交内改完，只改一边的症状是"模型把计划任务触发当成用户发言"。四处已互相点名。
+  - 测试口径同步 12 处（`上限（2）`→`limit (2)` 等）。另外修掉一处翻译时发现的视角错误：`generate_image` 占位原文写"完成后**我**会收到通知并告知你"，而读它的是模型——已改第二人称。
+
+### Fixed
+
+- **GUI：异步工具的卡片在"刚提交"时就被显示成"已完成"**（`robit-gui`）。这不是观感问题而是假信息：`agent.rs` 在工具返回后**无条件**发 `ToolCallResult`（该处没有 `is_pending` 门），生图与子智能体派发返回的 pending 占位因此被当成终态，卡片立刻变绿；而真正的结果几分钟后才到。根因是 `UiEvent::ToolCallResult` **没带 `is_pending`**，前端无从判断。现三处补齐：Rust 帧带字段（`events.rs` / `frontend.rs`）、**落库对 pending 写 `running`**（否则实时是 running、切回会话又变 success，比不修更糟）、前端由单一 `resultStatus()` 推导状态而不是两处各写一遍三元。同批接上 `App.tsx` 此前完全没有分支的 `SubagentUpdate`（子活动挂到对应父卡片下、新建可折叠过程区）与 `AsyncToolCompleted`，`types.ts` 一并补上这个既有缺口（Rust 早在发、联合类型里没有，帧到即被静默丢弃）。
+  **验证**：`npx tsc --noEmit` 与 `npm run build`（vite，2957 modules）均通过、`cargo check -p robit-gui --all-targets` 零告警；`subagents` 轨迹**只存在于实时流、不回档**（`SubagentUpdate` / `AsyncToolCompleted` 在 `state.rs` 命中兜底臂，只转发不写库），这一点写进类型注释而没有假装能复原。**同型缺口未修**：`WebEvent::ToolResult` 也只有三键、同样丢 `is_pending`，补它属帧契约变更，记进 roadmap 与 RFC §14-7。
+
 ## [0.17.0] - 2026-12-20
 
 ### Added

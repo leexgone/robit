@@ -274,6 +274,15 @@ pub struct SubAgentConfig {
     /// expiry), which cascades into the child. What `0` gives up is the guarantee
     /// that a wedged child stops burning tokens on its own.
     pub timeout_secs: Option<u64>,
+    /// Write each finished subagent's full process to a JSONL transcript under
+    /// `<working_dir>/.robit/subagents/<yyyymmdd>/<id>.jsonl`. **Default false** —
+    /// unlike `enabled`, this follows the repo's normal "new capability is off until
+    /// asked for" rule, because it writes files into the user's workspace.
+    ///
+    /// Why the flag exists at all: a child's live view is only milestone lines
+    /// (capped at `MAX_ACTIVITY_EVENTS`), so a report that looks wrong is otherwise
+    /// unexplainable after the fact. Old date directories are pruned on write.
+    pub dump_transcripts: Option<bool>,
 }
 
 /// Resolve the subagent switch with the D4 default applied.
@@ -316,6 +325,21 @@ pub fn resolve_subagent_timeout_secs(config: &RobitConfig) -> Option<u64> {
         .as_ref()
         .and_then(|a| a.subagent.as_ref())
         .and_then(|s| s.timeout_secs)
+}
+
+/// `[app.subagent] dump_transcripts` — 是否把每个子智能体的完整过程落成 JSONL。
+///
+/// 缺省 **false**：这条走的是仓库「新能力缺省 off、不配置行为逐字节不变」的常规口径，
+/// **不是** `enabled` 那种有意破例。开启后每次子任务会往
+/// `<working_dir>/.robit/subagents/<yyyymmdd>/<id>.jsonl` 写一份过程记录，用于远程部署
+/// 事后诊断（子过程默认只有里程碑行，看不到全量）。
+pub fn resolve_subagent_dump(config: &RobitConfig) -> bool {
+    config
+        .app
+        .as_ref()
+        .and_then(|a| a.subagent.as_ref())
+        .and_then(|s| s.dump_transcripts)
+        .unwrap_or(false)
 }
 
 /// Selector for the `[app] memory_mode` long-term memory mechanism.
@@ -1266,6 +1290,27 @@ mod tests {
             toml::from_str("[providers]\n[app.subagent]\nmax_parallelism = 8\n").unwrap();
         assert_eq!(resolve_subagent_max_parallel(&typo), None);
         assert!(config_app(&typo).subagent.is_some(), "节本身要存在");
+
+        // `dump_transcripts` 的缺省方向与 `enabled` **相反**：它有写盘副作用，走仓库常规的
+        // 「不配置行为不变」。这两个方向相反是刻意的，别被上面那条 D4 破例带跑。
+        assert!(
+            !resolve_subagent_dump(&absent),
+            "转写落盘必须缺省关闭——开启即往用户工作区写文件"
+        );
+        assert!(!resolve_subagent_dump(&full), "写了别的键不该顺带开转写");
+        let dumping: RobitConfig =
+            toml::from_str("[providers]\n[app.subagent]\ndump_transcripts = true\n").unwrap();
+        assert!(resolve_subagent_dump(&dumping));
+        assert!(
+            resolve_subagent_enabled(&dumping),
+            "开转写不该把总开关一起动掉"
+        );
+        let dump_typo: RobitConfig =
+            toml::from_str("[providers]\n[app.subagent]\ndump_transcript = true\n").unwrap();
+        assert!(
+            !resolve_subagent_dump(&dump_typo),
+            "键名写错时静默 false（本解析器不吃未知键），所以只能经 resolver 读"
+        );
     }
 
     fn config_app(config: &RobitConfig) -> &AppConfig {
