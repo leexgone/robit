@@ -136,19 +136,19 @@ impl Tool for MemorizeTool {
                 only_active: true,
                 ..Default::default()
             };
-            if let Ok(existing) = list_memories(&conn, &filter, Some(100)) {
-                if let Some(mut existing) = existing.into_iter().find(|m| m.title == parsed.title) {
-                    existing.content = parsed.content;
-                    existing.memory_type = MemoryType::from_str(&parsed.memory_type);
-                    existing.tags = parsed.tags;
-                    if let Err(e) = update_memory(&conn, &existing) {
-                        return Ok(ToolResult::error(format!("Failed to update memory: {}", e)));
-                    }
-                    return Ok(ToolResult::success(format!(
-                        "Updated memory: {} (ID: {})",
-                        existing.title, existing.id
-                    )));
+            if let Ok(existing) = list_memories(&conn, &filter, Some(100))
+                && let Some(mut existing) = existing.into_iter().find(|m| m.title == parsed.title)
+            {
+                existing.content = parsed.content;
+                existing.memory_type = MemoryType::from_str(&parsed.memory_type);
+                existing.tags = parsed.tags;
+                if let Err(e) = update_memory(&conn, &existing) {
+                    return Ok(ToolResult::error(format!("Failed to update memory: {}", e)));
                 }
+                return Ok(ToolResult::success(format!(
+                    "Updated memory: {} (ID: {})",
+                    existing.title, existing.id
+                )));
             }
         }
 

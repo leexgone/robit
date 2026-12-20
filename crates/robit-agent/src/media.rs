@@ -135,12 +135,8 @@ pub async fn download_media_with_opts(
 
 /// Reject early when the advertised Content-Length exceeds the cap.
 fn check_content_length(response: &reqwest::Response, max_bytes: u64) -> Result<(), MediaError> {
-    if max_bytes > 0 {
-        if let Some(len) = response.content_length() {
-            if len > max_bytes {
-                return Err(MediaError::TooLarge { limit: max_bytes });
-            }
-        }
+    if max_bytes > 0 && let Some(len) = response.content_length() && len > max_bytes {
+        return Err(MediaError::TooLarge { limit: max_bytes });
     }
     Ok(())
 }
@@ -165,11 +161,11 @@ fn sanitize_filename(filename: Option<&str>, content_type: Option<&str>) -> Stri
     if cleaned.is_empty() {
         cleaned = uuid::Uuid::new_v4().to_string();
     }
-    if Path::new(&cleaned).extension().is_none() {
-        if let Some(ext) = extension_from_content_type(content_type) {
-            cleaned.push('.');
-            cleaned.push_str(ext);
-        }
+    if Path::new(&cleaned).extension().is_none()
+        && let Some(ext) = extension_from_content_type(content_type)
+    {
+        cleaned.push('.');
+        cleaned.push_str(ext);
     }
     cleaned
 }

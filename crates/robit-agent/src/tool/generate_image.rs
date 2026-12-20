@@ -187,13 +187,11 @@ impl Tool for GenerateImageTool {
 
         // Validate seed against the provider's accepted range (schema also
         // declares it, but the LLM may still send an out-of-range value).
-        if let Some(seed) = parsed.seed {
-            if seed > MAX_SEED {
-                return Ok(ToolResult::error(format!(
-                    "seed must be in [0, {}], got {}",
-                    MAX_SEED, seed
-                )));
-            }
+        if let Some(seed) = parsed.seed && seed > MAX_SEED {
+            return Ok(ToolResult::error(format!(
+                "seed must be in [0, {}], got {}",
+                MAX_SEED, seed
+            )));
         }
 
         let extra_params = build_extra_params(&parsed);

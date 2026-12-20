@@ -541,50 +541,50 @@ fn render_tool_card(
     )));
 
     // Arguments
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(arguments) {
-        if let Some(obj) = parsed.as_object() {
-            for (k, v) in obj {
-                let val_str = match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                let arg = format!("{}: {}", k, val_str);
-                let arg_w = UnicodeWidthStr::width(arg.as_str());
-                if arg_w > card_width {
-                    let truncated: String = arg
-                        .chars()
-                        .scan(0, |w, c| {
-                            *w += UnicodeWidthChar::width(c).unwrap_or(0);
-                            if *w <= card_width.saturating_sub(1) {
-                                Some(c)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    lines.push(Line::from(vec![
-                        Span::styled("│", Style::default().fg(color)),
-                        Span::styled(
-                            format!(" {}…", truncated),
-                            Style::default().fg(Color::Gray),
-                        ),
-                        Span::styled(
-                            " ".repeat(card_width.saturating_sub(
-                                UnicodeWidthStr::width(truncated.as_str()) + 2,
-                            )),
-                            Style::default().fg(color),
-                        ),
-                        Span::styled("│", Style::default().fg(color)),
-                    ]));
-                } else {
-                    let pad = card_width.saturating_sub(arg_w);
-                    lines.push(Line::from(vec![
-                        Span::styled("│", Style::default().fg(color)),
-                        Span::styled(format!(" {}", arg), Style::default().fg(Color::Gray)),
-                        Span::styled(" ".repeat(pad), Style::default().fg(color)),
-                        Span::styled("│", Style::default().fg(color)),
-                    ]));
-                }
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(arguments)
+        && let Some(obj) = parsed.as_object()
+    {
+        for (k, v) in obj {
+            let val_str = match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let arg = format!("{}: {}", k, val_str);
+            let arg_w = UnicodeWidthStr::width(arg.as_str());
+            if arg_w > card_width {
+                let truncated: String = arg
+                    .chars()
+                    .scan(0, |w, c| {
+                        *w += UnicodeWidthChar::width(c).unwrap_or(0);
+                        if *w <= card_width.saturating_sub(1) {
+                            Some(c)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                lines.push(Line::from(vec![
+                    Span::styled("│", Style::default().fg(color)),
+                    Span::styled(
+                        format!(" {}…", truncated),
+                        Style::default().fg(Color::Gray),
+                    ),
+                    Span::styled(
+                        " ".repeat(card_width.saturating_sub(
+                            UnicodeWidthStr::width(truncated.as_str()) + 2,
+                        )),
+                        Style::default().fg(color),
+                    ),
+                    Span::styled("│", Style::default().fg(color)),
+                ]));
+            } else {
+                let pad = card_width.saturating_sub(arg_w);
+                lines.push(Line::from(vec![
+                    Span::styled("│", Style::default().fg(color)),
+                    Span::styled(format!(" {}", arg), Style::default().fg(Color::Gray)),
+                    Span::styled(" ".repeat(pad), Style::default().fg(color)),
+                    Span::styled("│", Style::default().fg(color)),
+                ]));
             }
         }
     }

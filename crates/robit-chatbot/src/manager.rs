@@ -925,14 +925,12 @@ impl<T: PlatformAdapter> ChatbotManager<T> {
         // 如果已经是当前会话，不需要切换
         {
             let agents = self.agents.lock().await;
-            if let Some(current) = agents.get(chat_id) {
-                if current.session_id == target_id {
-                    let _ = self
-                        .platform_sender
-                        .send(chat_id, "ℹ️ 已经是当前会话")
-                        .await;
-                    return;
-                }
+            if let Some(current) = agents.get(chat_id) && current.session_id == target_id {
+                let _ = self
+                    .platform_sender
+                    .send(chat_id, "ℹ️ 已经是当前会话")
+                    .await;
+                return;
             }
         }
 

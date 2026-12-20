@@ -160,19 +160,17 @@ where
 /// shape (gateway HTML pages, plain-text bodies) falls back to
 /// [`LlmError::from_sse_payload`].
 pub(crate) fn classify_http_status(status: reqwest::StatusCode, raw: &str) -> LlmError {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
-        if let Some(err_obj) = value.get("error") {
-            if let Ok(api_error) =
-                serde_json::from_value::<async_openai::error::ApiError>(err_obj.clone())
-            {
-                return LlmError::from_openai_error(async_openai::error::OpenAIError::ApiError(
-                    async_openai::error::ApiErrorResponse {
-                        status_code: status,
-                        api_error,
-                    },
-                ));
-            }
-        }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw)
+        && let Some(err_obj) = value.get("error")
+        && let Ok(api_error) =
+            serde_json::from_value::<async_openai::error::ApiError>(err_obj.clone())
+    {
+        return LlmError::from_openai_error(async_openai::error::OpenAIError::ApiError(
+            async_openai::error::ApiErrorResponse {
+                status_code: status,
+                api_error,
+            },
+        ));
     }
     LlmError::from_sse_payload(Some(status.as_u16()), raw)
 }

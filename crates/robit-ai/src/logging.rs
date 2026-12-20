@@ -501,10 +501,10 @@ pub fn build_log_filter(
 
         // Also set robit crates to the same level
         for robit_crate in ROBIT_CRATES {
-            if !host_targets.contains(robit_crate) {
-                if let Ok(dir) = format!("{}={}", robit_crate, global_level).parse() {
-                    filter = filter.add_directive(dir);
-                }
+            if !host_targets.contains(robit_crate)
+                && let Ok(dir) = format!("{}={}", robit_crate, global_level).parse()
+            {
+                filter = filter.add_directive(dir);
             }
         }
 

@@ -274,15 +274,11 @@ fn is_process_running(pid: u32) -> bool {
 /// 获取当前用户名（跨平台）
 fn get_username() -> Option<String> {
     // 优先从环境变量获取
-    if let Ok(name) = std::env::var("USER") {
-        if !name.is_empty() {
-            return Some(name);
-        }
+    if let Ok(name) = std::env::var("USER") && !name.is_empty() {
+        return Some(name);
     }
-    if let Ok(name) = std::env::var("USERNAME") {
-        if !name.is_empty() {
-            return Some(name);
-        }
+    if let Ok(name) = std::env::var("USERNAME") && !name.is_empty() {
+        return Some(name);
     }
 
     // 环境变量都不可用时的备选方案

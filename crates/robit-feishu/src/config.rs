@@ -157,15 +157,13 @@ impl FeishuConfig {
         // 未解析的 `${ENV}` 占位符当域名用，失败点会跑到 TLS 里（报 `invalid peer
         // certificate` 一类，完全看不出是配置没填），所以在这里就说清（评审 M-5）。
         // 只检查域名本身，不回显取值（占位符里可能夹着内网主机名）。
-        if let Some(d) = raw_domain {
-            if d.starts_with("${") && d.ends_with('}') {
-                return Err(
-                    "Feishu Bot config `channels.feishu_bot.domain` is still an unresolved \
-                     ${ENV_VAR} placeholder — set the environment variable or remove the key \
-                     to use the default domain"
-                        .to_string(),
-                );
-            }
+        if let Some(d) = raw_domain && d.starts_with("${") && d.ends_with('}') {
+            return Err(
+                "Feishu Bot config `channels.feishu_bot.domain` is still an unresolved \
+                 ${ENV_VAR} placeholder — set the environment variable or remove the key \
+                 to use the default domain"
+                    .to_string(),
+            );
         }
         let domain = raw_domain
             .unwrap_or(FEISHU_DOMAIN)

@@ -149,10 +149,8 @@ impl Tool for FindTool {
                 }
 
                 // Check glob match
-                if let Some(file_name) = path.file_name() {
-                    if glob_set.is_match(file_name) {
-                        matches.push(rel_path.clone());
-                    }
+                if let Some(file_name) = path.file_name() && glob_set.is_match(file_name) {
+                    matches.push(rel_path.clone());
                 }
 
                 // Continue walking directories recursively

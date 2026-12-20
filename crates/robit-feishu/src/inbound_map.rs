@@ -82,10 +82,10 @@ fn open_id_of(event: &Value) -> Option<String> {
 pub(crate) fn chat_id_of(event: &Value) -> Option<String> {
     let message = event.pointer("/event/message")?;
     let chat = string_field(message, "chat_id");
-    if string_field(message, "chat_type").as_deref() == Some("p2p") {
-        if let Some(open) = open_id_of(event) {
-            return Some(format!("user:{open}"));
-        }
+    if string_field(message, "chat_type").as_deref() == Some("p2p")
+        && let Some(open) = open_id_of(event)
+    {
+        return Some(format!("user:{open}"));
     }
     chat.map(|chat| format!("chat:{chat}"))
 }
@@ -225,11 +225,9 @@ fn map_post(content: &Value, post_v2: Option<&Value>) -> (String, Vec<MediaAttac
     let mut line = String::new();
     let mut attachments: Vec<MediaAttachment> = Vec::new();
     walk_rows(rows, &mut parts, &mut line, &mut attachments);
-    if v2_rows.is_some() {
-        if let Some(plain) = plain_rows {
-            // 只为收附件再走一遍 `content`；正文丢弃，重复 key 由下面的去重兜住。
-            walk_rows(plain, &mut Vec::new(), &mut String::new(), &mut attachments);
-        }
+    if v2_rows.is_some() && let Some(plain) = plain_rows {
+        // 只为收附件再走一遍 `content`；正文丢弃，重复 key 由下面的去重兜住。
+        walk_rows(plain, &mut Vec::new(), &mut String::new(), &mut attachments);
     }
     // 扫两轮可能撞到同一个 key，按 url 去重（泵按 key 下载，重复项只会白下第二次）。
     let mut seen_keys: Vec<String> = Vec::new();

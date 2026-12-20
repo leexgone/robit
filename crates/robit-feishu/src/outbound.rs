@@ -842,13 +842,13 @@ impl FeishuPlatformAdapter {
             return Ok(());
         }
         let slot = reserve_edit_slot(prev, now, self.config.edit_min_interval);
-        if let Some(backlog) = edit_backlog(prev, now, self.config.edit_min_interval) {
-            if sleep_or_shutdown(backlog, &self.shutdown).await {
-                return Err(internal(
-                    "feishu: edit wait cancelled by shutdown（进程在下线，不是平台限流）"
-                        .to_string(),
-                ));
-            }
+        if let Some(backlog) = edit_backlog(prev, now, self.config.edit_min_interval)
+            && sleep_or_shutdown(backlog, &self.shutdown).await
+        {
+            return Err(internal(
+                "feishu: edit wait cancelled by shutdown（进程在下线，不是平台限流）"
+                    .to_string(),
+            ));
         }
         self.outbound_msgs
             .lock()
@@ -1184,15 +1184,13 @@ impl FeishuPlatformAdapter {
         } else {
             <Self as PlatformAdapter>::capabilities().max_upload_size
         };
-        if let Ok(meta) = tokio::fs::metadata(file_path).await {
-            if meta.len() > limit {
-                return Err(internal(format!(
-                    "feishu: {}体积超过上传限额（{}B > {}B），未发送上传请求（C12）",
-                    if is_image { "图片" } else { "文件" },
-                    meta.len(),
-                    limit
-                )));
-            }
+        if let Ok(meta) = tokio::fs::metadata(file_path).await && meta.len() > limit {
+            return Err(internal(format!(
+                "feishu: {}体积超过上传限额（{}B > {}B），未发送上传请求（C12）",
+                if is_image { "图片" } else { "文件" },
+                meta.len(),
+                limit
+            )));
         }
 
         // `Form::file` 在 reqwest 里挂在 `stream` feature 上，本 workspace 没开；

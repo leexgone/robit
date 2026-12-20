@@ -259,12 +259,10 @@ impl QqPlatformAdapter {
         // Return cached if still valid (with a 60s safety margin).
         {
             let cache = self.access_token.read().await;
-            if let Some(cached) = cache.as_ref() {
-                if cached.expires_at.duration_since(Instant::now())
-                    > Duration::from_secs(60)
-                {
-                    return Ok(cached.token.clone());
-                }
+            if let Some(cached) = cache.as_ref()
+                && cached.expires_at.duration_since(Instant::now()) > Duration::from_secs(60)
+            {
+                return Ok(cached.token.clone());
             }
         }
 
@@ -880,25 +878,25 @@ async fn process_frame(adapter: &QqPlatformAdapter, msg: Message) -> FrameAction
             match event_name {
                 event_type::READY => {
                     info!("QQ bot is ready");
-                    if let Some(d) = payload.d {
-                        if let Some(sid) = d.get("session_id").and_then(|v| v.as_str()) {
-                            *adapter.session_id.lock().await = Some(sid.to_string());
-                        }
+                    if let Some(d) = payload.d
+                        && let Some(sid) = d.get("session_id").and_then(|v| v.as_str())
+                    {
+                        *adapter.session_id.lock().await = Some(sid.to_string());
                     }
                 }
                 event_type::RESUMED => {
                     debug!("Session resumed event");
                 }
                 event_type::C2C_MESSAGE_CREATE | event_type::GROUP_AT_MESSAGE_CREATE => {
-                    if let Some(d) = payload.d {
-                        if let Ok(ev) = serde_json::from_value::<MessageEvent>(d) {
-                            // Record the inbound msg_id for replies, then forward.
-                            if let Some(chat_id) = chat_id_for_event(event_name, &ev) {
-                                adapter.record_inbound(&chat_id, &ev.id);
-                            }
-                            if let Some(platform_ev) = build_platform_event(event_name, &ev) {
-                                let _ = adapter.event_tx.send(platform_ev).await;
-                            }
+                    if let Some(d) = payload.d
+                        && let Ok(ev) = serde_json::from_value::<MessageEvent>(d)
+                    {
+                        // Record the inbound msg_id for replies, then forward.
+                        if let Some(chat_id) = chat_id_for_event(event_name, &ev) {
+                            adapter.record_inbound(&chat_id, &ev.id);
+                        }
+                        if let Some(platform_ev) = build_platform_event(event_name, &ev) {
+                            let _ = adapter.event_tx.send(platform_ev).await;
                         }
                     }
                 }

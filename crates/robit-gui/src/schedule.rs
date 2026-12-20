@@ -98,10 +98,10 @@ impl ScheduleDelivery for GuiDelivery {
         // Fast path: live Agent in the registry.
         {
             let agents = self.state.agents.lock().await;
-            if let Some(handle) = agents.get(&session_id) {
-                if handle.message_tx.send(make_msg()).await.is_ok() {
-                    return Ok(());
-                }
+            if let Some(handle) = agents.get(&session_id)
+                && handle.message_tx.send(make_msg()).await.is_ok()
+            {
+                return Ok(());
             }
         }
 

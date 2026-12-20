@@ -614,10 +614,10 @@ fn resolve_channel_env_vars(channels: &mut ChannelsConfig) {
         qq_bot.app_id = resolve_env_var(&qq_bot.app_id);
         qq_bot.app_secret = resolve_env_var(&qq_bot.app_secret);
     }
-    if let Some(ref mut wechat_bot) = channels.wechat_bot {
-        if let Some(token) = wechat_bot.bot_token.as_mut() {
-            *token = resolve_env_var(token);
-        }
+    if let Some(ref mut wechat_bot) = channels.wechat_bot
+        && let Some(token) = wechat_bot.bot_token.as_mut()
+    {
+        *token = resolve_env_var(token);
     }
     if let Some(ref mut feishu_bot) = channels.feishu_bot {
         feishu_bot.app_id = resolve_env_var(&feishu_bot.app_id);

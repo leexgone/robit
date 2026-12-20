@@ -321,16 +321,14 @@ impl Agent {
         self.schedule = Some(ctx);
         const MARKER: &str = "## Scheduled tasks (计划任务)";
         for session in self.sessions.values_mut() {
-            if let Some(ChatCompletionRequestMessage::System(sys)) = session.history.first_mut() {
-                if let async_openai::types::chat::ChatCompletionRequestSystemMessageContent::Text(
+            if let Some(ChatCompletionRequestMessage::System(sys)) = session.history.first_mut()
+                && let async_openai::types::chat::ChatCompletionRequestSystemMessageContent::Text(
                     text,
                 ) = &mut sys.content
-                {
-                    if !text.contains(MARKER) {
-                        text.push_str("\n\n");
-                        text.push_str(SCHEDULE_PROMPT_SECTION);
-                    }
-                }
+                && !text.contains(MARKER)
+            {
+                text.push_str("\n\n");
+                text.push_str(SCHEDULE_PROMPT_SECTION);
             }
         }
         self
@@ -1545,14 +1543,14 @@ impl Agent {
         // message — but it must not interleave with the tool responses:
         // providers reject anything between an assistant `tool_calls`
         // message and its tool responses with a 400 error.
-        if self.llm_client.supports_images() {
-            if let Some(image_msg) = build_image_user_message(&batch_images) {
-                let session = self
-                    .sessions
-                    .get_mut(session_id)
-                    .ok_or_else(|| AgentError::InternalError("Session not found".to_string()))?;
-                session.history.push(image_msg);
-            }
+        if self.llm_client.supports_images()
+            && let Some(image_msg) = build_image_user_message(&batch_images)
+        {
+            let session = self
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| AgentError::InternalError("Session not found".to_string()))?;
+            session.history.push(image_msg);
         }
 
         Ok(assembled_tool_calls.len())
@@ -1888,10 +1886,10 @@ impl Agent {
 
             // Inject result images as a multimodal user message (same pattern
             // as sync tool results).
-            if self.llm_client.supports_images() {
-                if let Some(image_msg) = build_image_user_message(&done.result.images) {
-                    session.history.push(image_msg);
-                }
+            if self.llm_client.supports_images()
+                && let Some(image_msg) = build_image_user_message(&done.result.images)
+            {
+                session.history.push(image_msg);
             }
         }
 
@@ -2113,13 +2111,13 @@ Do not simply concatenate — synthesize into a coherent narrative.";
 
     match llm_client.chat(messages, None).await {
         Ok(response) => {
-            if let Some(choice) = response.choices.first() {
-                if let Some(content) = &choice.message.content {
-                    let summary = content.trim().to_string();
-                    if !summary.is_empty() {
-                        tracing::info!("Successfully merged {} summaries (length: {})", summaries.len(), summary.len());
-                        return summary;
-                    }
+            if let Some(choice) = response.choices.first()
+                && let Some(content) = &choice.message.content
+            {
+                let summary = content.trim().to_string();
+                if !summary.is_empty() {
+                    tracing::info!("Successfully merged {} summaries (length: {})", summaries.len(), summary.len());
+                    return summary;
                 }
             }
             tracing::warn!("Summary merge returned empty response, using fallback");
@@ -2264,29 +2262,29 @@ fn sanitize_history_for_model(
 
     let mut sanitized_count = 0usize;
     for msg in history.iter_mut() {
-        if let ChatCompletionRequestMessage::User(user_msg) = msg {
-            if let ChatCompletionRequestUserMessageContent::Array(parts) = &user_msg.content {
-                // Check if this message actually contains image parts
-                let has_image = parts
+        if let ChatCompletionRequestMessage::User(user_msg) = msg
+            && let ChatCompletionRequestUserMessageContent::Array(parts) = &user_msg.content
+        {
+            // Check if this message actually contains image parts
+            let has_image = parts
+                .iter()
+                .any(|p| matches!(p, ChatCompletionRequestUserMessageContentPart::ImageUrl(_)));
+            if has_image {
+                // Concatenate all text parts, skip image parts
+                let text: String = parts
                     .iter()
-                    .any(|p| matches!(p, ChatCompletionRequestUserMessageContentPart::ImageUrl(_)));
-                if has_image {
-                    // Concatenate all text parts, skip image parts
-                    let text: String = parts
-                        .iter()
-                        .filter_map(|p| {
-                            if let ChatCompletionRequestUserMessageContentPart::Text(t) = p {
-                                Some(t.text.as_str())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    .filter_map(|p| {
+                        if let ChatCompletionRequestUserMessageContentPart::Text(t) = p {
+                            Some(t.text.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
 
-                    user_msg.content = ChatCompletionRequestUserMessageContent::Text(text);
-                    sanitized_count += 1;
-                }
+                user_msg.content = ChatCompletionRequestUserMessageContent::Text(text);
+                sanitized_count += 1;
             }
         }
     }
@@ -2315,38 +2313,38 @@ fn sanitize_history_for_model(
 fn downgrade_history_images(history: &mut Vec<ChatCompletionRequestMessage>) -> usize {
     let mut downgraded = 0usize;
     for msg in history.iter_mut() {
-        if let ChatCompletionRequestMessage::User(user_msg) = msg {
-            if let ChatCompletionRequestUserMessageContent::Array(parts) = &user_msg.content {
-                let image_count = parts
+        if let ChatCompletionRequestMessage::User(user_msg) = msg
+            && let ChatCompletionRequestUserMessageContent::Array(parts) = &user_msg.content
+        {
+            let image_count = parts
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p,
+                        ChatCompletionRequestUserMessageContentPart::ImageUrl(_)
+                    )
+                })
+                .count();
+            if image_count > 0 {
+                let mut text: String = parts
                     .iter()
-                    .filter(|p| {
-                        matches!(
-                            p,
-                            ChatCompletionRequestUserMessageContentPart::ImageUrl(_)
-                        )
+                    .filter_map(|p| {
+                        if let ChatCompletionRequestUserMessageContentPart::Text(t) = p {
+                            Some(t.text.as_str())
+                        } else {
+                            None
+                        }
                     })
-                    .count();
-                if image_count > 0 {
-                    let mut text: String = parts
-                        .iter()
-                        .filter_map(|p| {
-                            if let ChatCompletionRequestUserMessageContentPart::Text(t) = p {
-                                Some(t.text.as_str())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(&format!(
-                        "[历史图片已省略：{image_count} 张图片已发送给模型，为控制请求体积不再重复发送]"
-                    ));
-                    user_msg.content = ChatCompletionRequestUserMessageContent::Text(text);
-                    downgraded += 1;
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    text.push('\n');
                 }
+                text.push_str(&format!(
+                    "[历史图片已省略：{image_count} 张图片已发送给模型，为控制请求体积不再重复发送]"
+                ));
+                user_msg.content = ChatCompletionRequestUserMessageContent::Text(text);
+                downgraded += 1;
             }
         }
     }
@@ -2615,10 +2613,8 @@ mod tests {
             // 每条命令应有 ContextInfo + TurnComplete 两个事件
             let mut got_info = false;
             for _ in 0..2 {
-                if let Some(ev) = rx.recv().await {
-                    if matches!(ev, AgentEvent::ContextInfo { .. }) {
-                        got_info = true;
-                    }
+                if let Some(ev) = rx.recv().await && matches!(ev, AgentEvent::ContextInfo { .. }) {
+                    got_info = true;
                 }
             }
             assert!(got_info, "{} 未产生 ContextInfo 回执", cmd);

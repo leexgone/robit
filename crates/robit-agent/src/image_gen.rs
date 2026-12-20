@@ -240,11 +240,11 @@ impl ImageGenClient {
             body["n"] = json!(n);
         }
         // Merge any extra params (caller-provided overrides)
-        if let Value::Object(ref extra) = req.extra_params {
-            if let Value::Object(body_map) = &mut body {
-                for (k, v) in extra {
-                    body_map.insert(k.clone(), v.clone());
-                }
+        if let Value::Object(ref extra) = req.extra_params
+            && let Value::Object(body_map) = &mut body
+        {
+            for (k, v) in extra {
+                body_map.insert(k.clone(), v.clone());
             }
         }
 
@@ -442,11 +442,11 @@ impl ImageGenClient {
             parameters["n"] = json!(n);
         }
         // Merge extra params into parameters (e.g. watermark, thinking_mode)
-        if let Value::Object(ref extra) = req.extra_params {
-            if let Value::Object(p) = &mut parameters {
-                for (k, v) in extra {
-                    p.insert(k.clone(), v.clone());
-                }
+        if let Value::Object(ref extra) = req.extra_params
+            && let Value::Object(p) = &mut parameters
+        {
+            for (k, v) in extra {
+                p.insert(k.clone(), v.clone());
             }
         }
 

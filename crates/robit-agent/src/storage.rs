@@ -1264,13 +1264,11 @@ fn build_memory_query<'a>(
     }
 
     // Tags filter (any match)
-    if let Some(tags) = &filter.tags {
-        if !tags.is_empty() {
-            let tag_conditions: Vec<_> = tags.iter().map(|_| "tags LIKE ?").collect();
-            conditions.push(format!("({})", tag_conditions.join(" OR ")));
-            for tag in tags {
-                params.push(format!("%{}%", tag).into());
-            }
+    if let Some(tags) = &filter.tags && !tags.is_empty() {
+        let tag_conditions: Vec<_> = tags.iter().map(|_| "tags LIKE ?").collect();
+        conditions.push(format!("({})", tag_conditions.join(" OR ")));
+        for tag in tags {
+            params.push(format!("%{}%", tag).into());
         }
     }
 

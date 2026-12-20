@@ -211,10 +211,8 @@ impl WebBridge {
             .as_ref()
             .map(|p| p.tool_call_id == tool_call_id)
             .unwrap_or(false);
-        if matched {
-            if let Some(pending) = guard.take() {
-                let _ = pending.responder.send(approved);
-            }
+        if matched && let Some(pending) = guard.take() {
+            let _ = pending.responder.send(approved);
         }
         matched
     }

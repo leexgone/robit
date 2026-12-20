@@ -307,10 +307,8 @@ impl ScheduleStore {
         let mut updated = task.updated_at;
         // Compare at STORED precision: two edits inside one millisecond must
         // still bump, even though the raw nanosecond clocks differ.
-        if fmt_ts(updated).as_str() <= expected {
-            if let Ok(old) = parse_ts(expected) {
-                updated = old + chrono::TimeDelta::milliseconds(1);
-            }
+        if fmt_ts(updated).as_str() <= expected && let Ok(old) = parse_ts(expected) {
+            updated = old + chrono::TimeDelta::milliseconds(1);
         }
         let conn = self.lock();
         let changed = conn.execute(

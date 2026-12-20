@@ -83,16 +83,15 @@ impl Tool for WriteTool {
         let existed = path.exists();
 
         // Create parent directories if needed
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                if let Err(e) = tokio::fs::create_dir_all(parent).await {
-                    return Ok(ToolResult::error(format!(
-                        "Failed to create directory '{}': {}",
-                        parent.display(),
-                        e
-                    )));
-                }
-            }
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+            && let Err(e) = tokio::fs::create_dir_all(parent).await
+        {
+            return Ok(ToolResult::error(format!(
+                "Failed to create directory '{}': {}",
+                parent.display(),
+                e
+            )));
         }
 
         // Write file

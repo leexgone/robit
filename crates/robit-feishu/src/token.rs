@@ -257,10 +257,10 @@ impl TokenCache {
         // callers still cost exactly one request.
         let mut cached = self.cached.lock().await;
         let epoch = self.epoch.load(Ordering::Acquire);
-        if let Some(hit) = cached.as_ref().filter(|entry| entry.epoch == epoch) {
-            if hit.expires_at > Instant::now() {
-                return Ok(hit.token.clone());
-            }
+        if let Some(hit) = cached.as_ref().filter(|entry| entry.epoch == epoch)
+            && hit.expires_at > Instant::now()
+        {
+            return Ok(hit.token.clone());
         }
 
         let fresh = self.fetch(epoch).await?;

@@ -8,7 +8,16 @@
 
 ## [Unreleased]
 
-_暂无。新变更先记在这里（按 `### Added` / `### Changed` / `### Fixed` 分组），发版时整节改名成 `## [X.Y.Z] - YYYY-MM-DD`，再在文件头补回一个空的 `[Unreleased]`、并把底部 compare link 块加上本版那一行——漏了那行，版本标题在 GitHub 上就渲染成字面量而不是链接（0.2.x ~ 0.15.x 曾这样断掉，见 `bfb4db9`）。流程见 `CLAUDE.md` 发版步骤 2。_
+### Changed
+
+- **收掉 edition 2024 解锁的全部 `collapsible_if`：40 处嵌套 `if` 合成 let 链（`style` 提交，零行为变更、零 API 变更）**。把 `if let P = x { if Q { … } }` 写成 `if let P = x && Q { … }`，取值与校验挤在同一行，读起来是一句完整的前置条件而不是两层缩进。
+  **数字更正**：`[0.16.0]` 的 Notes 里写的「41 条 / 2021 基线只有 1 条」**两个数都不准**。实测是 **40 条唯一位置、2021 基线 0 条**——把根 `Cargo.toml` 临时改回 `edition = "2021"` 跑全量 clippy，`collapsible_if` 归零，而其余 9 类 lint 的数量与分布**逐项一字未变**（39 raw ↔ 39 raw；2024 下的 120 raw 里正好多出 81 条 `collapsible_if`，那是 `--all-targets` 把同一份源码按 lib/bin/test 重复编译所致，去重后 40）。40 条里有 4 组是同一个三层嵌套被外层、内层各报一遍（`agent.rs:324/325`、`media.rs:138/139`、`tool/write.rs:86/87`、`ai/stream.rs:163/164`），所以真实合并机会是 36 处。散布：`robit-agent` 23、`robit-feishu` 6、`robit-ai` 4、`robit-qq` 3，`chatbot`/`gui`/`tui`/`web` 各 1，共 23 个文件。
+  **为什么必须手工整形而不能 `cargo fmt`**：`cargo clippy --fix` 只把条件合上、**不会把 body 往前减一层缩进**，产出语法合法但格式全歪。而这个仓库**根本不是 rustfmt-canonical 的**——在 HEAD 的独立 worktree 上跑 `cargo fmt --all --check` 报 **634 个文件、8499 行 diff**，主因是 `reorder_imports`（大括号内 import 未排序）和 rustfmt 1.100 新增的长属性字符串折行；23 个受影响文件里 21 个本身就有漂移（`agent.rs` 单文件 66 处）。所以跑 fmt 会把几千行无关 churn 掺进一个 style 提交。做法是照 rustfmt 的 let 链约定手写每一处（100 列内单行写完；塞不下则每个 `&&` 起一行、续行缩进 +4、`{` 独占一行），**验证方式**：对每个改动文件单独跑 `rustfmt --edition 2024 --check`，把报出的 hunk 行号与本次 diff 的行号区间求交集——交集为空，即我改过的每一行 rustfmt 都无异议，且没顺手动别人的行。
+  **一处判断修正**：原计划跳过 body 超过 15 行的 4 处（`tui/ui.rs:544` 47 行、`agent.rs:2318` 34 行、`agent.rs:2267` 25 行、`context/mod.rs:215` 22 行）以免空白 churn 打死 `git blame`，实做后改为**全部转换**：这 4 处全是「同一个值连续解构两次」这一 let 链的教科书场景，且与已转换的同形代码必须一致——留成「36 改 4 不改、又不写 `#[allow]` 说明」是最糟的混合状态。空白改动用 `git blame -w` 可穿透。也没加任何 `#[allow]`：CI 无 clippy / `-D warnings` 门禁，压制注释在这里纯属噪音。
+  **vendored 层零改动**：`crates/robit-feishu/src/feishu_ws/` 与 `crates/robit-wechat/src/weixin_agent/` 一条都没命中（`git diff --name-only` 过滤确证），与上游的逐字可比性完好。
+  **验证**：`cargo check --workspace --all-targets` 0 warning 0 error；`cargo clippy --workspace --all-targets` raw 39 条、`collapsible_if` 归零、九类计数与 edition 2021 基线逐类相同；`cargo test --workspace` **983 passed / 0 failed / 3 ignored**，与发版基线完全一致。净 `+76 / −117`。
+
+_维护提示：新变更按 `### Added` / `### Changed` / `### Fixed` 分组记在本节，发版时整节改名成 `## [X.Y.Z] - YYYY-MM-DD`，再在文件头补回一个空的 `[Unreleased]`、并把底部 compare link 块加上本版那一行——漏了那行，版本标题在 GitHub 上就渲染成字面量而不是链接（0.2.x ~ 0.15.x 曾这样断掉，见 `bfb4db9`）。流程见 `CLAUDE.md` 发版步骤 2。_
 
 ## [0.16.0] - 2026-12-19
 
