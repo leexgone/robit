@@ -643,6 +643,14 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
     - **顺带纠正两处文档陈旧**（都是"第二份副本过期"的实例，正是本次搬移要根治的毛病）：§5.5 原本把子提示词**又抄了一遍**，且抄的是三条、实际已是四条（D7 的边界全缺）→ 改为指向文件 + 只写摘要；M1 清单里写着 `with_subagent`"在这里烘焙父的 `max_loop_iterations`"，那是 `341975e` 就废掉的说法 → 改为指向 §13-17。
     - **未决，交给用户**：`prompts/` 现有文件一律**英文**（memory 重构方案明文要求"模板与注入系统提示词的运行时文本一律用英文"），而 `subagent.md` 是中文（它此前活在 Rust 字面量里，没撞上这条惯例）。翻译成英文是模型可见文本的实质变更、需要重跑真机，本次搬移刻意保持行为中性，没有顺手做。
 
+25. **提示词与工具说明统一为英文**（2026-12-20 用户拍板）。`prompts/` 目录的既有惯例是英文（`default.md` / `system.md` / `memory.md` 皆然，memory 重构方案里还明文要求"模板与注入系统提示词的运行时文本一律用英文"），而子智能体这两段是中文——因为它们最初活在 Rust 字面量里，没撞上这条惯例。本次拉平：
+    - `prompts/subagent.md` 全文重写为英文，**四条纪律的语义逐条对齐**（身份与目标 / 无用户面 / 交付契约 / 能力边界含 D7 三件），没有借翻译顺手增删内容。
+    - `prompts/subagent-delegation.md` 首行由 `## Subagents (子智能体)` 改为 `## Subagents`。**这条改动的安全性正是 §13-24 那个推导换来的**：去重锚点从常量首行取，改标题不会让 `with_subagent` 的幂等判定静默失效。
+    - 四个工具的 `description()` 与 `parameters_schema()` 全部译成英文（`subagent` / `subagent_status` / `subagent_wait` / `subagent_kill`），`generate_image` 的 `negative_prompt` 示例从 `'低分辨率，肢体畸形'` 换成 `'low resolution, deformed limbs'`（整句说明本就是英文，夹一个中文示例反而不一致；负面提示词中英文都有效）。
+    - **核对口径**：扫描脚本要先剔除 `//` 注释再数 CJK，否则会把仓库惯例的中文代码注释算进来（我第一次扫就误报了 90/43，实为注释）。剔注释后**全仓所有 `description()` / `parameters_schema()` 的中文为 0**。
+    - **测试同步**：`both_prompts_state_the_child_capability_boundary` 的子侧 5 个 needle 换成英文对应串（其中 `"dispatched by the main agent"` 刻意避开 `**subagent**` 的加粗标记，否则断言会因星号插在中间而假失败）。`wait_wording_states_the_effective_default` 只断言数字，不受影响。
+    - **仍未做，需要单独拍板**：**运行时喂给模型的中文字面量还有约 48 处**（`subagent.rs` 报告模板与工具返回 39 处、`async_runner.rs` 2 处、`agent.rs` 注入进历史的 7 处）。它们和 (b) 类纯 UI 文本（`context/report.rs` 的 `/context` 输出 50 处、`/context` 未识别提示、超时错误文案）**混在同一个"中文"里，但处置相反**：(a) 翻译会改到模型看到的文本、需要重跑真机；(b) 翻译只改界面语言，而这个产品的界面就该是中文。已把这条分类写进 §14 待办，等用户定 (a) 是否做。
+
 ## 14. 落地时发现的相邻缺陷（已核实，未在本次修）
 
 1. **`update_tool_message` 的 WHERE 少 `role` 条件，GUI 回档历史被交叉污染**。`storage.rs`:791 按 `(session_id, tool_call_id)` UPDATE，而 `gui/state.rs`:514-533 给同一个 `tool_call_id` 写了 `assistant` 行与 `tool` 行两行 → ToolCallResult 时两行一起被覆盖：assistant 行 content 从空变成工具输出，tool 行丢掉 `name`/`arguments`/`requires_confirm`。修它要动 agent 侧函数签名或 GUI 的落库键，与子智能体无关，已单独记进 [`docs/roadmap.md`](roadmap.md)。
@@ -650,6 +658,10 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 3. **GUI 的 `delete_session` 不清 `confirmations` 里属于该会话的 key**（`commands.rs`:200-238）。有了 60s 超时后最多挂 60 秒自愈（此前是永久泄漏），但显式清理仍缺。
 4. **`store.ts` 的 `pendingConfirms` 只按 `tool_call_id` 键、不分会话**，且 `removeToolCard` 全仓无调用点 ⇒ 长会话里只增不减。Rust 侧键是 `session_id:tool_call_id`，两边口径不一致。
 5. **`run_skill_turn` 仍无取消检查点**（§9 M0 未含，`docs/roadmap.md`:95-99 已记）。子智能体这次**没有**踩这个坑（子走 `run_turn` ⇒ 完整 `begin/end`），但那份漂移还在那儿，且 §4.6 新加的 `turn_token` 让它更容易被顺手修掉——技能循环只需在迭代头读一次令牌。
+6. **运行时喂给模型的中文字面量仍未翻译**（§13-25 的未尽部分，需用户拍板后单独做）。必须分两类处置，**不可一把梭**：
+   - **(a) 进模型上下文的**（约 48 处）：`subagent.rs` 的报告模板与四个工具的返回文本 39 处（如 `[子智能体 {id} · {状态} · …]`、`（{}仍在途：{}。子完成时你会收到通知。）`）、`async_runner.rs` 2 处、`agent.rs` 注入进历史的 7 处（`[后台任务完成通知]`、`[⏹ 已取消本回合]`、步数上限提示、`[历史图片已省略：…]`）。翻译会改到模型实际读到的文本，属行为变更，需要重跑真机确认子报告质量与父的后续行为没退化；同时这些串也是 TUI/GUI 工具卡片里直接显示的内容，界面会出现英文片段。
+   - **(b) 纯 UI、不进模型的**（约 52 处）：`context/report.rs` 的 `/context` 报告 50 处、`/context` 未识别子命令提示、连接/SSE 超时错误文案。这些**应当保持中文**——它们是产品界面语言，不是提示词。
+   - 现状是两类混在同一批字面量里，靠肉眼分不出；动手前先用"这条会不会进 history"逐个定性，否则很容易把 (b) 也翻成英文，把中文界面搞坏。
 
 ## 15. 参考
 

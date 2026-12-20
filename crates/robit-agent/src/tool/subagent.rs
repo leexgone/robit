@@ -1081,18 +1081,22 @@ impl Tool for SubAgentTool {
 
     fn description(&self) -> &str {
         "\
-把一个**自包含**的子任务交给子智能体在后台执行，立即返回它的 id（不阻塞你继续工作）。\
-子智能体有独立上下文、**看不到当前对话**——目标、涉及路径、判定标准、期望返回形式都要写进 task。\
-它完成时你会收到一条含报告的通知。
+Delegate a **self-contained** subtask to a subagent that works on it in the background; \
+returns its id immediately, without blocking your work.
+A subagent has its own context and **cannot see this conversation** — put the goal, the \
+paths involved, the acceptance criteria and the expected output shape into `task`.
+You receive a notification carrying its report when it finishes.
 
-该用：需要读大量文件/日志才能回答的问题；可独立验收的子目标；多个互不依赖的方向\
-（连着派几个就是并行）；只需要结论、中间过程不该留在当前上下文的重活。
-不该用：一两步就能做完的事；需要用户来回确认的交互式任务；你已经知道答案的核对；\
-需要看这段对话才懂的活儿（改成你自己做）；**会写同一批文件的多个子**——一个文件集只交给\
-一个子，要串行就等它的完成通知到了再派下一个。
+Good fit: questions that need many files or logs read before they can be answered; \
+independently verifiable subgoals; several mutually independent directions (dispatch several \
+and they run in parallel); heavy work whose intermediate output should not stay in your context.
+Poor fit: one or two steps you can do yourself; tasks that need back-and-forth with the user; \
+checks whose answer you already know; anything that only makes sense with this conversation in \
+view; **several children writing the same set of files** — give one file set to one child, and \
+to serialize, dispatch the next one after the first one's completion notice arrives.
 
-子能做什么、不能做什么见系统提示词的 Subagents 一节；配套工具：subagent_status 查状态、\
-subagent_wait 等结果、subagent_kill 终止。"
+What a child can and cannot do is in the Subagents section of your system prompt; companion \
+tools: subagent_status to inspect, subagent_wait to await, subagent_kill to stop."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -1101,11 +1105,11 @@ subagent_wait 等结果、subagent_kill 终止。"
             "properties": {
                 "task": {
                     "type": "string",
-                    "description": "自包含的任务描述：目标、涉及路径、判定标准、期望的返回形式。子智能体看不到当前对话。"
+                    "description": "Self-contained task description: goal, paths involved, acceptance criteria, expected output shape. The subagent cannot see this conversation."
                 },
                 "label": {
                     "type": "string",
-                    "description": "可选。给用户看的一句话说明，出现在进度事件与状态表里；缺省取 task 首行。"
+                    "description": "Optional. A one-line description shown to the user in progress events and the status table; defaults to the first line of task."
                 }
             },
             "required": ["task"]
@@ -1462,9 +1466,10 @@ impl Tool for SubAgentStatusTool {
         "subagent_status"
     }
     fn description(&self) -> &str {
-        "列出或查看子智能体的执行状态：阶段（running/completed/failed/cancelled/timeout）、\
-已用时、步数、正在跑的工具、以及它**已触碰的文件**（用来判断再派一个会不会撞上同一批文件）。\
-省略 subagent_id 则列出全部（在途优先）。"
+        "List or inspect subagent execution state: phase (running/completed/failed/cancelled/\
+timeout), elapsed time, step count, the tool currently running, and the **files it has \
+already touched** (to judge whether another child would collide with the same file set). \
+Omit subagent_id to list everything, in-flight first."
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -1472,7 +1477,7 @@ impl Tool for SubAgentStatusTool {
             "properties": {
                 "subagent_id": {
                     "type": "string",
-                    "description": "可选。省略 = 列出本会话全部子智能体。"
+                    "description": "Optional. Omit = list all subagents in this session."
                 }
             }
         })
@@ -1546,21 +1551,22 @@ impl Tool for SubAgentWaitTool {
         // 只写「这个工具是什么 + 什么代价」，不写「你该不该用它」——后者是策略，归
         // `SUBAGENT_PROMPT_SECTION`（RFC §13-21）。原先这里有"通常不需要它 / 只在…才等"
         // 两句，和提示词逐字重复；重复的策略一定会分头演化。
-        "等待一个（或全部）子智能体完成，把它的完整报告直接返回给你。\
-代价：等待期间本回合完全停住，用户的新消息与其它后台完成通知都会排队\
-（/stop 能掐断本次等待）。缺省只等 60 秒；到点仍在途就返回\"还在跑\"并列出仍在途的 id。"
+        "Wait for one (or all) subagents to finish and get their full reports back directly. \
+Cost: this turn is completely frozen while waiting — the user's next message and every other \
+background completion queue up behind it (/stop can still interrupt the wait). Defaults to 60 \
+seconds; if a child is still running at that point, the result says so and lists the ids."
     }
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "subagent_id": { "type": "string", "description": "等这一个。与 all 互斥。" },
-                "all": { "type": "boolean", "description": "等全部在途子智能体。" },
+                "subagent_id": { "type": "string", "description": "Wait for this one. Mutually exclusive with all." },
+                "all": { "type": "boolean", "description": "Wait for all in-flight subagents." },
                 "timeout_secs": {
                     "type": "integer",
                     // 插值而不要写字面量：文案与常量分头演化 = 用假数字指导模型决策
                     // （同 RFC §13-15 那条"配额文案要读生效值"的教训）。
-                    "description": format!("本次等待上限（秒），缺省 {}。", WAIT_DEFAULT_SECS)
+                    "description": format!("Upper bound for this wait, in seconds. Default {}.", WAIT_DEFAULT_SECS)
                 }
             }
         })
@@ -1693,15 +1699,17 @@ impl Tool for SubAgentKillTool {
         "subagent_kill"
     }
     fn description(&self) -> &str {
-        "终止一个（或全部）在途子智能体：中断它的回合、回收并发额度，并把它已获得的部分\
-作为终局交付给你。走子自己的取消令牌，**立即生效**，不等回合边界。"
+        "Terminate one (or all) in-flight subagents: interrupts its turn, releases the \
+concurrency slot, and delivers whatever it had already gathered as the final result. It \
+signals the child's own cancellation token, so it takes effect **immediately** rather than at \
+a turn boundary."
     }
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "subagent_id": { "type": "string", "description": "终止这一个。与 all 互斥。" },
-                "all": { "type": "boolean", "description": "终止全部在途子智能体。" }
+                "subagent_id": { "type": "string", "description": "Terminate this one. Mutually exclusive with all." },
+                "all": { "type": "boolean", "description": "Terminate all in-flight subagents." }
             }
         })
     }
@@ -2051,11 +2059,11 @@ mod tests {
         }
         // 子侧
         for needle in [
-            "独立完成一项任务",
-            "没有对话历史",
-            "向用户发文件或消息",
-            "生成图片",
-            "查异步任务进度",
+            "dispatched by the main agent",
+            "no conversation history",
+            "sending files or messages to a real person is not yours to do",
+            "generating images",
+            "polling async task status",
         ] {
             assert!(
                 SUBAGENT_SYSTEM_PROMPT.contains(needle),

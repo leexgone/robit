@@ -144,7 +144,7 @@ impl Tool for GenerateImageTool {
                 "negative_prompt": {
                     "type": "string",
                     "description": "Optional negative prompt: content to avoid in the generated \
-                                    image (e.g. '低分辨率，肢体畸形'). Max 500 characters."
+                                    image (e.g. 'low resolution, deformed limbs'). Max 500 characters."
                 },
                 "prompt_extend": {
                     "type": "boolean",

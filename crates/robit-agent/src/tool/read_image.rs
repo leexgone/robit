@@ -23,7 +23,10 @@ use crate::media;
 
 /// Default instruction sent to the vision model when the LLM does not provide
 /// one. Chinese matches the project's prompt language.
-const DEFAULT_PROMPT: &str = "详细描述这张图片的内容。如果图片中包含文字，请完整提取。";
+/// 发给视觉模型的默认指令。与其余提示词一样统一为英文（服务商与模型对中英文都可用，
+/// 但提示词面要保持单一语言）；调用方可通过 `prompt` 参数覆盖成任意语言。
+const DEFAULT_PROMPT: &str =
+    "Describe the content of this image in detail. If it contains any text, transcribe it completely.";
 
 /// Supported image formats (same set as the `read` tool).
 const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];

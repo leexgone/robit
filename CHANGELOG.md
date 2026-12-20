@@ -44,6 +44,15 @@
 
 ### Changed
 
+- **提示词与工具说明统一为英文**（对齐 `prompts/` 既有惯例：`default.md` / `system.md` / `memory.md` 本就是英文，memory 重构方案亦明文要求"模板与注入系统提示词的运行时文本一律用英文"）。
+  - `prompts/subagent.md`（子的 system prompt）全文重写为英文，四条纪律语义逐条对齐，未借翻译增删内容。
+  - `prompts/subagent-delegation.md` 首行 `## Subagents (子智能体)` → `## Subagents`。**这一步的安全性正是"去重锚点从常量首行推导"换来的**：锚点若仍是硬编码副本，改标题会让 `with_subagent` 的幂等判定静默失效。
+  - `subagent` / `subagent_status` / `subagent_wait` / `subagent_kill` 四个工具的 `description()` 与 `parameters_schema()` 全部英文化。
+  - `with_schedule` 的纪律段首行去掉中文后缀 → `## Scheduled tasks`（同步改其锚点常量与幂等用例断言）。该段正文里 `A message starting with [计划任务…触发]` **刻意保留中文**：它引用的是 `schedule/mod.rs`:169 生成的运行时前缀字面量，两处必须同一次改完，只改一边会让提示词去指一个不再存在的标记——已在常量上留 ⚠ 注释钉住这条耦合。
+  - `generate_image` 的 `negative_prompt` 示例 `'低分辨率，肢体畸形'` → `'low resolution, deformed limbs'`（整句说明本就是英文，夹中文示例反而不一致；负面提示词中英文皆有效）。
+  - `read_image` 发给视觉模型的 `DEFAULT_PROMPT` 改为英文（此前是最后一处藏在提示词常量里的中文；调用方仍可用 `prompt` 参数传任意语言覆盖）。
+  - **核对口径**：扫描必须先剔除 `//` 注释再数 CJK，否则会把仓库惯例的中文代码注释误算进来（我第一次扫就误报 90/43）。剔注释后全仓所有 `description()` / `parameters_schema()` / `prompts/*.md` 的中文为 **0**。测试 needle 同步换英文（其中一项刻意避开 `**subagent**` 的加粗星号，防假失败）。
+  - **未做，需另行拍板**：运行时喂给模型的约 48 处中文字面量——子的报告模板与四个工具的返回文本（39 处）、`[后台任务完成通知]`、`[⏹ 已取消本回合]`、步数上限提示、`[历史图片已省略：…]`、`async_runner` 的取消/panic 文案。它们与纯 UI 文本（`/context` 报告 50 处、`/schedule` 帮助、超时错误）**处置相反**：前者属行为变更、需重跑真机，且会连带把 TUI/GUI 工具卡片里的中文换成英文；后者本就该是中文。分类与清单见 `docs/robit-rfc-subagent.md` §13-25 与 §14-6。
 - **收掉 edition 2024 解锁的全部 `collapsible_if`：40 处嵌套 `if` 合成 let 链（`style` 提交，零行为变更、零 API 变更）**。把 `if let P = x { if Q { … } }` 写成 `if let P = x && Q { … }`，取值与校验挤在同一行，读起来是一句完整的前置条件而不是两层缩进。
   **数字更正**：`[0.16.0]` 的 Notes 里写的「41 条 / 2021 基线只有 1 条」**两个数都不准**。实测是 **40 条唯一位置、2021 基线 0 条**——把根 `Cargo.toml` 临时改回 `edition = "2021"` 跑全量 clippy，`collapsible_if` 归零，而其余 9 类 lint 的数量与分布**逐项一字未变**（39 raw ↔ 39 raw；2024 下的 120 raw 里正好多出 81 条 `collapsible_if`，那是 `--all-targets` 把同一份源码按 lib/bin/test 重复编译所致，去重后 40）。40 条里有 4 组是同一个三层嵌套被外层、内层各报一遍（`agent.rs:324/325`、`media.rs:138/139`、`tool/write.rs:86/87`、`ai/stream.rs:163/164`），所以真实合并机会是 36 处。散布：`robit-agent` 23、`robit-feishu` 6、`robit-ai` 4、`robit-qq` 3，`chatbot`/`gui`/`tui`/`web` 各 1，共 23 个文件。
   **为什么必须手工整形而不能 `cargo fmt`**：`cargo clippy --fix` 只把条件合上、**不会把 body 往前减一层缩进**，产出语法合法但格式全歪。而这个仓库**根本不是 rustfmt-canonical 的**——在 HEAD 的独立 worktree 上跑 `cargo fmt --all --check` 报 **634 个文件、8499 行 diff**，主因是 `reorder_imports`（大括号内 import 未排序）和 rustfmt 1.100 新增的长属性字符串折行；23 个受影响文件里 21 个本身就有漂移（`agent.rs` 单文件 66 处）。所以跑 fmt 会把几千行无关 churn 掺进一个 style 提交。做法是照 rustfmt 的 let 链约定手写每一处（100 列内单行写完；塞不下则每个 `&&` 起一行、续行缩进 +4、`{` 独占一行），**验证方式**：对每个改动文件单独跑 `rustfmt --edition 2024 --check`，把报出的 hunk 行号与本次 diff 的行号区间求交集——交集为空，即我改过的每一行 rustfmt 都无异议，且没顺手动别人的行。

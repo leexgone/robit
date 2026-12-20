@@ -196,8 +196,13 @@ struct PendingTask {
 pub const DEFAULT_MAX_LOOP_ITERATIONS: usize = 20;
 
 /// Schedule discipline appended to the system prompt by [`Agent::with_schedule`].
+///
+/// ⚠ 正文里那句 `A message starting with [计划任务…触发]` 引用的是一段**运行时字面量**，
+/// 由 `schedule/mod.rs`:169 生成。本节已统一为英文，但那条前缀要等"运行时喂给模型的中文"
+/// 这一批一起翻（见 `docs/robit-rfc-subagent.md` §14-6 的 (a)/(b) 分类）——**两处必须同一
+/// 次改完**，只改一边会让提示词去指一个不再存在的标记。
 const SCHEDULE_PROMPT_SECTION: &str = "\
-## Scheduled tasks (计划任务)
+## Scheduled tasks
 The schedule_create / schedule_edit / schedule_list / schedule_view tools manage \
 scheduled tasks that deliver a prompt to this session at configured times.
 - Only create a task when the user EXPLICITLY asks for a reminder, a timed action, \
@@ -221,8 +226,9 @@ expected_updated_at; on conflict, re-read and retry.";
 ///
 /// 正文在 `prompts/subagent-delegation.md`（`include_str!` 编译期内嵌，与 `default.md` /
 /// `system.md` / `memory.md` 同目录同惯例）。文件内容逐字节进提示词，**里面不许写注释或
-/// 说明**；第一行必须保持 `## Subagents (子智能体)` 这一节标题——`with_subagent` 的去重
-/// 判定是从本常量的首行推导的，不再另写一份字面量。
+/// 说明**；首行是节标题（当前为 `## Subagents`），`with_subagent` 的去重锚点就从本常量的
+/// 首行推导，不再另写一份字面量——所以改标题本身是安全的，把首行改成空行才致命
+/// （`contains("")` 恒真 ⇒ 这段永不追加）。断言见 `both_prompts_state_the_child_capability_boundary`。
 pub(crate) const SUBAGENT_PROMPT_SECTION: &str = include_str!("../prompts/subagent-delegation.md");
 
 impl Agent {
@@ -340,7 +346,9 @@ impl Agent {
     /// (M2; idempotent) — the creation gate's prompt-side half.
     pub fn with_schedule(mut self, ctx: crate::schedule::ScheduleContext) -> Self {
         self.schedule = Some(ctx);
-        const MARKER: &str = "## Scheduled tasks (计划任务)";
+        // 锚点必须与 SCHEDULE_PROMPT_SECTION 的首行逐字一致（该段正文仍在代码里，未外移，
+        // 所以此处仍是字面量；正文搬进 prompts/ 时改成推导，见子智能体 §13-24）。
+        const MARKER: &str = "## Scheduled tasks";
         for session in self.sessions.values_mut() {
             if let Some(ChatCompletionRequestMessage::System(sys)) = session.history.first_mut()
                 && let async_openai::types::chat::ChatCompletionRequestSystemMessageContent::Text(
@@ -3360,7 +3368,7 @@ mod tests {
         match &session.history[0] {
             ChatCompletionRequestMessage::System(sys) => match &sys.content {
                 async_openai::types::chat::ChatCompletionRequestSystemMessageContent::Text(t) => {
-                    assert_eq!(t.matches("## Scheduled tasks (计划任务)").count(), 1);
+                    assert_eq!(t.matches("## Scheduled tasks").count(), 1);
                     assert!(t.contains("EXPLICITLY"));
                 }
                 _ => panic!("expected text system content"),
