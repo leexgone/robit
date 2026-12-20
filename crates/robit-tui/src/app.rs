@@ -338,6 +338,19 @@ impl App {
         text: String,
         message_tx: &mpsc::Sender<FrontendMessage>,
     ) {
+        // 裸 `exit` / `quit` 在本地退出，不当作消息发给 Agent。
+        //
+        // 终端里的肌肉记忆就是敲 `exit`，而旧行为会把它当普通输入送进模型：一次
+        // LLM 往返、模型回一句"请用 /exit"，程序照旧不退，用户只能 Ctrl+C。
+        // 只认**整行恰好等于**这两个词（大小写与首尾空白不敏感），不做前缀或包含
+        // 匹配——否则"怎么在 bash 里 exit 一个循环"这类真话会被吃掉。
+        // 代价：想真的把单词 exit 发给模型时得带上别的字（多行输入即可）。
+        let word = text.trim();
+        if word.eq_ignore_ascii_case("exit") || word.eq_ignore_ascii_case("quit") {
+            self.should_quit = true;
+            return;
+        }
+
         if text.starts_with('/') {
             self.handle_slash_command(&text, message_tx).await;
         } else {
@@ -640,5 +653,53 @@ mod tests {
         assert!(unanswered(&mut rx));
         app.close_current_confirmation();
         assert!(matches!(app.input_mode, InputMode::Normal));
+    }
+
+    /// 裸 `exit` / `quit` 必须**本地退出**，而不是当消息发给 Agent。
+    ///
+    /// 旧行为的实测代价：一次 LLM 往返（qwen4-max，3.9k tokens）换来一句
+    /// "你可以用 /exit 退出"，而程序照旧不退，用户只能 Ctrl+C。
+    #[tokio::test]
+    async fn bare_exit_and_quit_quit_locally_without_reaching_the_agent() {
+        let (tx, mut rx) = mpsc::channel::<FrontendMessage>(4);
+
+        for word in ["exit", "Exit", "EXIT", "  quit ", "Quit"] {
+            let mut app = app();
+            app.handle_user_input(word.to_string(), &tx).await;
+
+            assert!(app.should_quit, "整行 {:?} 应触发本地退出", word);
+            assert!(
+                app.conversation.is_empty(),
+                "不该把退出词当成用户消息上屏：{:?}",
+                word
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "不该发给 Agent——那是白烧一次 LLM 往返：{:?}",
+                word
+            );
+        }
+    }
+
+    /// 只认**整行恰好**是这两个词：句子里的 exit 是真话，必须照常发给模型。
+    ///
+    /// 这条守的是上一条的边界。前缀/包含匹配会把"怎么在 bash 里 exit 一个循环"
+    /// 这类正常提问吃掉，那是比"退不出去"更糟的失败模式。
+    #[tokio::test]
+    async fn exit_inside_a_sentence_is_still_a_message() {
+        let (tx, mut rx) = mpsc::channel::<FrontendMessage>(4);
+        let mut app = app();
+
+        app.handle_user_input("怎么在 bash 里 exit 一个循环".to_string(), &tx)
+            .await;
+
+        assert!(!app.should_quit, "句子里的 exit 不该被当成退出命令");
+        assert_eq!(app.conversation.len(), 1, "应作为用户消息上屏");
+        match rx.try_recv() {
+            Ok(FrontendMessage::UserInput { text, .. }) => {
+                assert!(text.contains("exit"), "原话应完整送达 Agent：{}", text);
+            }
+            other => panic!("应把原话发给 Agent，实际 {:?}", other),
+        }
     }
 }

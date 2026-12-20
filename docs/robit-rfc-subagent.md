@@ -432,7 +432,7 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 - [x] TUI：里程碑渲染成缩进的 `SystemNotice` 行（**不是**草案说的"往 `ToolStatus` 追加预览行"——`ToolStatus::Running` 没有 payload 字段，塞进去要动枚举；而事件天然晚于卡片入列，视觉上就挂在卡下。差异见 §13-12，递归渲染仍留 M2）。
 - [x] 配置 `enabled` 缺省 `true`（`robit_ai::config::SubAgentConfig` + **唯一的**读取入口 `resolve_subagent_enabled`，禁手抄 `unwrap_or`）+ `docs/protocol.md`（`SubagentUpdate` 事件行、`subagent_update` 帧、`confirm_request.origin`）+ `docs/architecture.md`（并发待批一节，并订正了过时的"oneshot 单槽"表述）+ `CLAUDE.md`（工具表两行 + `[app.subagent]` 段 + `enabled_tools` 注释）+ CHANGELOG（Added/Changed/Fixed 三段，明写默认开启与回退方法）。
 - [x] TUI 确认槽由单格改为 FIFO 队列（`App::pending_confirms` + `enqueue_confirmation` / `close_current_confirmation`），状态行显示 `[Y/N·还有 N 条待确认]`。**修掉的是本特性引入的一个静默缺陷**，见 §13-18。
-- [~] 测试（§10）：**15 条里落了 13 条**。`robit-agent` 新增 34 条（`tool::subagent` 29、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 1、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 3 条**；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1044 passed / 0 failed / 3 ignored**（基线 983，净 +61）。
+- [~] 测试（§10）：**15 条里落了 13 条**。`robit-agent` 新增 34 条（`tool::subagent` 29、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 1、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 5 条**（3 条确认队列 + 2 条退出词，见 §13-22）；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1046 passed / 0 failed / 3 ignored**（基线 983，净 +63）。
 
   **已覆盖**：§10-1 镜像正确性、-3 无孙、-4 收口不串台（**已做变异验证**：把子的 `TextDelta` 改成转发给父前端，用例立刻以 `子事件泄漏进父通道：["TextDelta"]` 变红）、-5 去重降级、-6 kill 真能杀、-7 **经 `async_runner` 的取消**（补测过程发现并修掉一个真实缺陷，见 §13-14）、-9 配额不排队、-12 报告自截、-15 默认开启/关闭双向；另加一条**全链路 e2e**（真实父 Agent 携 `with_subagent` 跑完"派发 → pending 占位 → 子后台完成 → `handle_async_done` 回灌 → 父被唤醒答第二次"，四断言齐备）。
 
@@ -598,6 +598,8 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
     - **测试**：`wait_timeout_reports_still_running_and_returns_the_claim`（上限生效 + 超时分支也 `release_claim` + **只断言事实句、不断言任何指令**）；`stop_interrupts_a_blocking_wait_and_returns_the_claim`（取消分支）。两者的"卡住的子"夹具共用 `spawn_stalled_child`——`MockServer` 必须随返回值存活，否则子瞬间拿到连接错误落终态，两条用例会双双退化成"测了个已完成的子"。**变异验证**：把超时返回里的纠正指令换回中性文案时 `wait_timeout_...` 曾以"到点必须给出动作指令"变红——那次验证是在分层被纠正**之前**做的；指令现已删除，该断言随之删除，改由"只断言事实句"守住返回值不掺策略。
     - **仍然存在的缺口（诚实记录）**：模型可以显式传 `timeout_secs: 600`，此时只受子墙钟（缺省 900）约束，照样能钉住十分钟。本次只调**缺省值**（批准范围内），没加显式上限。若真机看到模型学会传大数，再收一道 `WAIT_MAX_SECS` 钳位。
     - 无法证实的部分说清楚：两次真机日志的 thinking 命中都是 **0 条**（qwen3.7-plus 与 qwen4-max 各一次都没落思考流），所以"模型为什么这么选"始终是从时序和行为形态**推**的，不是它自述的。真要定论得做 A/B：同一句任务，旧文案与新文案各跑一遍，比 status/wait 的出现次数。
+
+22. **TUI：裸 `exit` / `quit` 不退出程序**（与子智能体无关，同一次真机测试撞出来的）。旧行为把它当普通输入发给模型——实测换来一次 LLM 往返（qwen4-max，3.9k tokens、87 字回答教用户"请用 /exit"），程序照旧不退，只能 Ctrl+C（日志 18:20:13 发消息 → 18:20:17 回答 → 18:20:22 才释放目录锁）。`/exit` `/quit` 一直都在（`app.rs`:365），缺的只是不带斜杠的形态。现于 `handle_user_input` 入口拦截，**只认整行恰好等于**这两个词（大小写与首尾空白不敏感）：前缀或包含匹配会把"怎么在 bash 里 exit 一个循环"这类真话吃掉，那是比"退不出去"更糟的失败模式，故 `exit_inside_a_sentence_is_still_a_message` 专门守这条边界。**变异验证**：把拦截条件短路掉，`bare_exit_and_quit_quit_locally_without_reaching_the_agent` 以「整行 "exit" 应触发本地退出」变红，而边界用例照绿——两条各守一半。代价说清楚：想真把单词 `exit` 发给模型时得带上别的字（多行输入即可）。
 
 ## 14. 落地时发现的相邻缺陷（已核实，未在本次修）
 
