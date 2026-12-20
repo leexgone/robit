@@ -1204,13 +1204,13 @@ impl Tool for SubAgentTool {
 
         Ok(ToolResult::pending(
             format!(
-                "子智能体 {}（{}）已在后台启动，task_id={}。**现在请收尾本回合**：把手头\
-                别的活干完，或者直接告诉用户已派发、稍后汇报——它完成时你会自动收到一条含\
-                报告的通知，不用守着。\
-                **别轮询 subagent_status**（它只会反复回答“还在跑”），也别用 subagent_wait \
-                把自己钉在这儿：等待期间整个回合是停住的，用户的新消息和其它后台完成通知\
-                全排在后面。只有当下一步决策确实离不开这份报告、且没有别的可做的事时才 wait。\
-                要中止用 subagent_kill。",
+                // **只报事实，不给指令。** 行为指导（派发后收尾回合、别轮询 status、别守着
+                // wait）统一在 `SUBAGENT_PROMPT_SECTION` 里。理由见 RFC §13-21：策略散进
+                // 工具返回值，就会和提示词各说各话、改一处漏一处。
+                "子智能体 {}（{}）已在后台启动，task_id={}。它完成时你会收到一条含报告的\
+                通知。配套工具：subagent_status（状态 + 已触碰文件）、subagent_wait\
+                （阻塞等待并取回报告；等待期间本回合停住，用户的新消息与其它后台完成通知\
+                都会排队）、subagent_kill（终止）。",
                 id, label, task_id
             ),
             task_id,
@@ -1450,8 +1450,7 @@ impl Tool for SubAgentStatusTool {
     fn description(&self) -> &str {
         "列出或查看子智能体的执行状态：阶段（running/completed/failed/cancelled/timeout）、\
 已用时、步数、正在跑的工具、以及它**已触碰的文件**（用来判断再派一个会不会撞上同一批文件）。\
-省略 subagent_id 则列出全部（在途优先）。\
-**用途是撞车检查，不是进度轮询**：想知道子做完没有不用查它——完成时通知自己会来找你。"
+省略 subagent_id 则列出全部（在途优先）。"
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -1529,11 +1528,13 @@ impl Tool for SubAgentWaitTool {
     fn description(&self) -> &str {
         // 这里的「60 秒」是字面量（`-> &str` 没法插值），由
         // `wait_wording_states_the_effective_default` 守着：改常量不改文案立刻变红。
+        //
+        // 只写「这个工具是什么 + 什么代价」，不写「你该不该用它」——后者是策略，归
+        // `SUBAGENT_PROMPT_SECTION`（RFC §13-21）。原先这里有"通常不需要它 / 只在…才等"
+        // 两句，和提示词逐字重复；重复的策略一定会分头演化。
         "等待一个（或全部）子智能体完成，把它的完整报告直接返回给你。\
-通常**不需要**它——子完成时你会自动收到通知。只在\"下一步决策必须依赖这份报告、你无法\
-先做别的\"时才等。代价：等待期间本回合完全停住，用户的新消息与其它后台完成通知都会\
-排队（/stop 仍能掐断本次等待）。缺省只等 60 秒；到点仍在途就返回\"还在跑\"，那时\
-**正确动作是结束本回合等通知**，不要连着再 wait。"
+代价：等待期间本回合完全停住，用户的新消息与其它后台完成通知都会排队\
+（/stop 能掐断本次等待）。缺省只等 60 秒；到点仍在途就返回\"还在跑\"并列出仍在途的 id。"
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -1649,22 +1650,14 @@ impl Tool for SubAgentWaitTool {
             notes.push_str(&format!("（找不到子智能体：{}）\n", unknown.join(", ")));
         }
         if !stuck.is_empty() {
-            // 两种"没等到"必须分开说。被 /stop 掐断时再教模型"结束回合"是废话——回合
-            // 本来就在收尾。而**超时返回是这条路径上唯一的纠正时机**：动作指令不写在这里，
-            // 模型就会把"还在途"读成"再等一轮"，60 秒的短默认值等于白调（RFC §13-20）。
-            let tail = if cancelled {
-                "它们完成时你仍会收到通知；要现在停掉就用 subagent_kill。".to_string()
-            } else {
-                "**现在请结束本回合**——把手交回用户（告诉他已派发、稍后汇报）。\
-**不要**接着再调一次 subagent_wait，也不要轮询 subagent_status：那只会把用户的新消息\
-和其它后台完成通知一直挡在队后。子完成时通知会自己叫醒你；确实要中止才用 subagent_kill。"
-                    .to_string()
-            };
+            // **只报事实，不给指令。** 两种"没等到"由前缀区分（被 /stop 掐断 vs 等待到点），
+            // 而"该怎么做"——结束回合、别连着再 wait、别轮询 status——属于策略，统一写在
+            // `SUBAGENT_PROMPT_SECTION` 里（RFC §13-21）。返回值是事实信源，策略塞进来就会
+            // 和提示词各说各话、改一处漏一处。
             notes.push_str(&format!(
-                "（{}仍在途：{}。{}）",
+                "（{}仍在途：{}。子完成时你会收到通知。）",
                 if cancelled { "本回合被取消，" } else { "等待结束，" },
-                stuck.join(", "),
-                tail
+                stuck.join(", ")
             ));
         }
         let body = format!("{}{}", out, notes);
@@ -3062,15 +3055,17 @@ mod tests {
         driver.abort(); // 收场：掐掉那条还要睡 30 秒的后台任务
     }
 
-    /// RFC §10-5 的反向用例 + 短默认值的意义所在：**等待到点**时，返回值必须把
-    /// 模型推向"结束回合"，而不是让它以为"再等一轮"。
+    /// RFC §10-5 的反向用例：**等待到点**时如实报"还在跑"，并归还预约。
     ///
-    /// 这条测试盯的不是超时机制本身（那由 `timeout_terminates_the_child_and_reports_it`
-    /// 管子的墙钟），而是那句纠正指令。它看起来像可有可无的文案，但 `WAIT_DEFAULT_SECS`
-    /// 从 300 降到 60 的全部价值就在于**多制造几次"把手还给模型"的时机**；那句指令没
-    /// 了，短默认值只会让模型连着调三次 wait，冻结时长一分不少、还多花两次 LLM 往返。
+    /// 这条测试盯的是两件事：① 上限真的生效（1 秒附近返回，不是等子自然结束）；
+    /// ② 超时分支也 `release_claim`——与取消分支一样，占而不还 = 报告日后被当成
+    /// "已交付"而永久静默丢弃。
+    ///
+    /// **不断言任何行为指导**：返回值只报事实，"该结束回合、别连着再等"是策略，
+    /// 归 `SUBAGENT_PROMPT_SECTION`（RFC §13-21）。上一版把纠正指令写进返回值并为此
+    /// 断言，属于分层搞错——策略散进工具文案就会和提示词各说各话、改一处漏一处。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn wait_timeout_hands_control_back_instead_of_inviting_another_wait() {
+    async fn wait_timeout_reports_still_running_and_returns_the_claim() {
         let (_server, sc, id, driver) = spawn_stalled_child().await;
         let group = Arc::clone(&sc.group);
         let ctx = tool_context(Some(sc));
@@ -3094,18 +3089,12 @@ mod tests {
         );
         assert!(
             result.content.contains("等待结束") && result.content.contains(&id),
-            "要说明是等待到点、并点名还在途的子：{}",
+            "要说清是等待到点、并点名还在途的子：{}",
             result.content
         );
         assert!(
-            result.content.contains("现在请结束本回合"),
-            "到点必须给出动作指令，否则模型会把\"还在途\"读成\"再等一轮\"：{}",
-            result.content
-        );
-        assert!(
-            result.content.contains("不要再调一次 subagent_wait")
-                || result.content.contains("**不要**接着再调一次 subagent_wait"),
-            "要显式劝退重复等待：{}",
+            result.content.contains("子完成时你会收到通知"),
+            "要带上那条事实（否则模型不知道结果还会来），但不许带行为指令：{}",
             result.content
         );
         assert_eq!(
