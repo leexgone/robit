@@ -430,16 +430,21 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 - [x] TUI：里程碑渲染成缩进的 `SystemNotice` 行（**不是**草案说的"往 `ToolStatus` 追加预览行"——`ToolStatus::Running` 没有 payload 字段，塞进去要动枚举；而事件天然晚于卡片入列，视觉上就挂在卡下。差异见 §13-12，递归渲染仍留 M2）。
 - [x] 配置 `enabled` 缺省 `true`（`robit_ai::config::SubAgentConfig` + **唯一的**读取入口 `resolve_subagent_enabled`，禁手抄 `unwrap_or`）+ `docs/protocol.md`（`SubagentUpdate` 事件行、`subagent_update` 帧、`confirm_request.origin`）+ `docs/architecture.md`（并发待批一节，并订正了过时的"oneshot 单槽"表述）+ `CLAUDE.md`（工具表两行 + `[app.subagent]` 段 + `enabled_tools` 注释）+ CHANGELOG（Added/Changed/Fixed 三段，明写默认开启与回退方法）。
 - [x] TUI 确认槽由单格改为 FIFO 队列（`App::pending_confirms` + `enqueue_confirmation` / `close_current_confirmation`），状态行显示 `[Y/N·还有 N 条待确认]`。**修掉的是本特性引入的一个静默缺陷**，见 §13-18。
-- [~] 测试（§10）：**15 条里落了 12 条**。`robit-agent` 新增 31 条（`tool::subagent` 26、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 1、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 3 条**；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1041 passed / 0 failed / 3 ignored**（基线 983，净 +58）。
+- [~] 测试（§10）：**15 条里落了 13 条**。`robit-agent` 新增 32 条（`tool::subagent` 27、`tool::tests` 镜像与共享 3、`agent::tests` 同步工具取消端到端 1、`bootstrap::tests` 开关双向 1），另改写 1 条既有用例（`whitelist_gates_general_tools_but_not_system_tools` 的精确名单要含 `subagent*`）；`robit-ai` 新增 1 条配置解析用例；**`robit-tui` 的 `app.rs` 此前无任何用例，本次新增 3 条**；`robit-chatbot` confirmer 现 19 条、`robit-web` 17 条、`robit-gui` lib 4 条。全工作区 **1042 passed / 0 failed / 3 ignored**（基线 983，净 +59）。
 
   **已覆盖**：§10-1 镜像正确性、-3 无孙、-4 收口不串台（**已做变异验证**：把子的 `TextDelta` 改成转发给父前端，用例立刻以 `子事件泄漏进父通道：["TextDelta"]` 变红）、-5 去重降级、-6 kill 真能杀、-7 **经 `async_runner` 的取消**（补测过程发现并修掉一个真实缺陷，见 §13-14）、-9 配额不排队、-12 报告自截、-15 默认开启/关闭双向；另加一条**全链路 e2e**（真实父 Agent 携 `with_subagent` 跑完"派发 → pending 占位 → 子后台完成 → `handle_async_done` 回灌 → 父被唤醒答第二次"，四断言齐备）。
 
+  - §10-8 **`/stop` 掐断阻塞中的 `subagent_wait`** 已覆盖（`stop_interrupts_a_blocking_wait_and_returns_the_claim`），并做**双向变异验证**：拔掉 `select!` 里的 `turn_token` 分支 → 用例等满 **30.11 秒**（正是子响应落地的时刻）后以 elapsed 断言变红；拔掉 `release_claim` → 以"要归还预约"变红。这条是 §12-3 那句"`/stop` 能生效"从**断言**变成**证据**的唯一途径。
+
+  - §10-10 超时路径已覆盖（`timeout_secs` 配置化之后才写得出来，见 §13-16）。
+
+  - §10-11 确认冒泡已覆盖（3 条用例 + 变异验证），且顺着它查出一个真缺陷并修掉，见 §13-18。
+
+  - §10-14 原计划的"源码形状 grep 钉子"针对的是错的问题（编译器本来就拦得住）；真正会静默失效的 builder 顺序不变式已被**消灭**并由行为测试双向钉住，见 §13-17。
+
   **仍未覆盖，别当成已完成**（按风险排序）：
-  - ~~§10-11 确认冒泡~~ **已覆盖**：3 条用例钉住"`origin` 必带、`name` 原样、`auto_approve` 时一条都不问、手动模式必须转发子的 `ToolCallRequested`"，并做了变异验证。**而且顺着这条查出一个真缺陷（TUI 单格确认槽静默拒绝）并已修**——见 §13-18。这条从"欠测试"变成"欠测试 + 藏着 bug"，是本次收尾里收益最大的一条。
-  - §10-14 **已用更好的办法解决，不是"没测"**。原计划的"源码形状 grep 钉子"针对的是错的问题：`turn_cancel()` 写在 `child.run(..)` 之后是 use-of-moved-value，编译器直接拦。真正会静默失效的是 `with_subagent` 一次性烘焙 `max_steps` 造成的 builder 顺序要求——已改为**在使用点现取**（`Agent::subagent_context_for_call`），不变式被消灭，并由 `subagent_child_step_cap_is_independent_of_builder_order` 双向断言（见 §13-17）。
   - §10-2 记忆隔离：靠 `build_child` 硬编码 `MemoryMode::Off` + 排除集断言保证，**没有**直接断言"子的 system prompt 里没有 `memory.md` 内容"。
-  - §10-8 / -10 / -13：`wait` 被 `/stop` 掐断、超时路径、事件限流——超时不可测（900s 常量不可注入），是"配额做成编译期常量"（D5）直接换来的代价，记在这里以免被遗忘。
-  （**已部分推翻**：`timeout_secs` 配置化之后 §10-10 超时路径已可测并已覆盖，见 §13-16。剩下 -8 与 -13 仍未覆盖。）
+  - §10-13 事件限流。**核对时发现草案这条描述的是一个没被实现的机制**：它写"`activity_tx` 满时 `try_send` 丢弃且不阻塞子"，而本文件里 `try_send` **零命中**——实际落地是 `SubAgentFrontend::emitted: AtomicU64` 计数封顶（`subagent.rs`:753，超 `MAX_ACTIVITY_EVENTS = 20` 直接 return）。两条后果值得记下来：其一，反压靠的是"最多只发 20 次"而非"发送本身不阻塞"，每次 `on_event` 仍是 `.await`，所以**父前端若拖住，子会等它**（最多 20 次），"UI 落后绝不反压子"这句注释只在条数意义上成立；其二，剩下要测的前半句（条数 ≤ 20）其实是**便宜**的——`emit` 是同文件私有方法，直接拿 `Recorder` 当前端连发 25 条、数收到的 `SubagentUpdate` 即可，不需要造"事件比读得快"的泵。本次未写（超出 §10-8 范围），留在此处以免按草案原文去测一个不存在的东西。
 
 ### M2：GUI / Web 可见性 + 诊断
 
@@ -490,7 +495,7 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 10. **超时**：`SUBAGENT_TIMEOUT` 触顶 → 报告含"超时于第 N 步"、子被收、状态 `timeout`。
 11. **确认冒泡（§7）**：子调 `write` 且父 `auto_approve = false` → 断言父前端收到**一条** `request_tool_confirmation`、`ToolCallInfo.origin` 非空、`name` 仍是 `"write"`（**不能被改名**：GUI 的 registry 查询与卡片按钮依赖它，C8/§6.5）；**且确认之前已有一条子的 `ToolCallRequested` 到达父前端**（GUI 靠它渲染可点的卡）；父 `auto_approve = true` → 确认一条都不发、子的 `ToolCallRequested` 也不外发。
 12. **报告自截**：超 `MAX_REPORT_BYTES` 的报告在进父截断**之前**已自截，且尾部结构没被削掉。
-13. **事件限流**：子跑 50 步 → `SubagentUpdate` 条数 ≤ `MAX_ACTIVITY_EVENTS`；`activity_tx` 满时 `try_send` 丢弃且不阻塞子。
+13. **事件限流**：子跑 50 步 → `SubagentUpdate` 条数 ≤ `MAX_ACTIVITY_EVENTS`；~~`activity_tx` 满时 `try_send` 丢弃且不阻塞子~~（**草案写的是没被实现的机制**：实现里没有 `activity_tx`、`try_send` 全文件零命中，限流是 `SubAgentFrontend::emitted` 计数器封顶。别照后半句去测，核对结果见 §10 末"仍未覆盖"）。
 14. ~~源码形状钉子：断言 `turn_cancel()` 早于 `child.run(..)` 被 move。~~ **草案写错了，实现时纠正**——那个顺序违反是 use-of-moved-value，编译器本来就拦得住，不需要测试。真正会静默失效的是 `with_subagent` 与 `with_max_steps` 的先后（写反了不报错、不警告，子的步数悄悄退回 20，且 `subagent` 字段私有、外部无从断言）。落地做法不是加 grep，而是把取值推迟到使用点，让顺序彻底无含义，再用行为测试双向钉住（§13-17）。
 15. **默认开启（D4）**：`[app]` 完全缺省的 config ⇒ 四个工具**在** registry 里；`enabled = false` ⇒ 四个都**不在**且提示词无 subagent 段。
 
@@ -509,6 +514,7 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
 1. **多子并写同一文件**：D3 + D4 的直接后果，**不靠锁解决**。缓解 = `subagent_status` 暴露 `touched_paths` + description 明写纪律（§5.6 末注）。根治需要文件级协调，不在本期。
 2. **幻觉性完成**：子说"已检查 12 个文件无问题"，实际读了 3 个。报告里的执行痕迹与 `touched_paths` 是缓解，不是根治。
 3. **`subagent_wait` 期间父回合冻结**（C4）：用户消息、其他后台完成通知全排队。`/stop` 能生效（靠 C6 的 `turn_token`），其余不能。这是 D1 之外的既有缺陷，本 RFC 不修。
+   （**已验证，不再是断言**：`stop_interrupts_a_blocking_wait_and_returns_the_claim` + 双向变异，见 §13-19。这条之所以必须验——整条"父冻结可接受"的论证就挂在这半句上，如果 `/stop` 也掐不断，那 M1 交付的就不是"有代价的便利"而是"无法中断的死等"。）
 4. **子随父死**：父 Agent 被 drop（Bot 空闲过期 `session_timeout_minutes`，`manager.rs`:212）⇒ `Drop for Agent` 取消在途子（`agent.rs`:1932），报告永久丢失，与现有异步工具同语义（`async_runner.rs`:131-136 记 error）。不做重放：重放要持久化子任务状态，正是 §9 M3 的东西。
 5. **成本翻倍是结构性的**：子的调用**不计入**父的 `max_steps` / `max_tool_calls_per_turn`（每 Agent 实例独立计数，`docs/roadmap.md` 已写明两套闸门的独立性）。一个用户回合的 LLM 调用上界从 20 变成 `20 × (1 + 4×20)` 量级，实际由 `MAX_PARALLEL_SUBAGENTS` + `SUBAGENT_TIMEOUT` 双重压住。真机按钱包调常量。
 6. **子过程不可回看**（M1/M2）：TUI/GUI 只有里程碑行，`dump_transcripts` 才有全量。诊断远程部署够用，追问细节不够。
@@ -562,6 +568,12 @@ D3/D1 把确认改造从 M3 提到 M1 门槛，所以 M0 变长。落地情况�
     - **为什么不在子一侧排队**：碰撞的另一方是**父自己的**待批，`SubAgentFrontend` 根本看不见它，锁放不到正确的位置。正确位置是前端按到达顺序排队——这与 Web 的 map 化、Bot 的 `seq` 化同一个方向：三处前端原本都隐含"一个会话 = 一条串行确认流"，现在都显式支持多条。
     - **测试**：`robit-tui` 的 `app.rs` 此前一条用例都没有，本次 3 条。核心断言不是"哪条上屏"，而是**还没轮到的那些 responder 必须都活着**（`unanswered()` 用 `try_recv() == Err(Empty)` 判——旧行为的全部症状就是它被提前 drop）。**变异验证**：把 `enqueue_confirmation` 退回旧的直接赋值，两条用例同时变红。
     - 顺带修掉的相邻问题：`is_finished()` 在 `tokio::sync::oneshot::Receiver` 上不存在（mpsc 才有），测试改用 `try_recv`。这是写测试时撞出来的，不是先验知识。
+
+19. **§10-8 补测时顺手查出两条"看着像在测"的死语句**。
+    - **补的测试**：`stop_interrupts_a_blocking_wait_and_returns_the_claim`。数值间距是刻意的——子的 mock 延迟 30 秒、子的墙钟显式设成 `None`（不限时）、`wait` 自己的上限给到 60 秒，断言却要求 3 秒内返回。这样"提前返回"只可能有一个来源。取消延时 300ms 发出，**必须大于 `WAIT_POLL` 的 100ms**：否则测的是"开局就揣着已取消令牌"那条平凡路径，掐不断阻塞中的等待也照样绿。
+    - **顺带钉住的第二条不变式**（写用例时才想到，比第一条更要紧）：中断**必须归还预约**。`wait` 是"先占后等"，若在 `/stop` 这条退出路径上漏掉 `release_claim`，这个子的报告日后完成时会被当成"已交付"而永久静默丢弃——父被打断、子写完的东西再也不见，**两头都不报错**。这比"卡住三十秒"难查一个量级，且只有把 `/stop` 与预约机制放在一起看才会想到。变异验证：拔掉 `release_claim` 后用例以"要归还预约"变红。
+    - **查出的问题**：`tools_report_unavailable_without_context_handle` 与 `status_tool_surfaces_touched_paths_for_conflict_checks` 两条用例的**末尾**各有一句 `ctx.turn_token.cancel();`，后面没有任何断言。它们是我在早期草稿里试探取消路径留下的，后来改了写法却忘了删。危害不在于多跑一行，而在于**后来人 grep `turn_token` 会命中这两处、误以为取消行为已有覆盖**——而当时全仓确实没有任何一条用例测过"`/stop` 掐断阻塞中的 `wait`"。已删。无断言的语句比没有语句更坏：它在搜索里长得像覆盖，实际是零。
+    - **一处做法上的自我纠正**：本次没有再用脚本原地重写源文件做变异，改用定点 `edit` 逐条替换 + 事后 `git diff` 核对改动面（确认生产代码 0 改动）。原因是 CHANGELOG 里记的那两条未归因偶发都紧随原地重写之后（见该节"一处未归因的观察"）；换成定点替换后，本次收尾的一轮全量（1042 passed）与一次 `--all-targets` 检查（0 warning）皆绿。**样本量是 1，这不构成排除了那个怀疑**，只是把可疑变量从这次操作里摘掉了。
 
 ## 14. 落地时发现的相邻缺陷（已核实，未在本次修）
 

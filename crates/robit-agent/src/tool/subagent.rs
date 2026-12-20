@@ -2121,7 +2121,6 @@ mod tests {
                 r.content
             );
         }
-        ctx.turn_token.cancel();
     }
 
     // ---- 报告与文本处理 ------------------------------------------------------
@@ -2881,6 +2880,141 @@ mod tests {
         );
     }
 
+    /// RFC §10-8 / C6：`/stop` 必须掐得断**正阻塞在 `subagent_wait` 里**的父回合。
+    ///
+    /// 这条是 §12-3 那句"`/stop` 能生效（靠 C6 的 `turn_token`），其余不能"的凭据——
+    /// 写得出那句话不等于做得到。机制上：父在跑工具期间 `run()` 的顶层 select **不读**
+    /// `message_rx`（C4），`/stop` 转成的取消信号根本走不到工具内部，等待循环里唯一的
+    /// 逃生口就是 `ctx.turn_token` 那一支。拔掉它，本用例要一直等到子那 30 秒的响应落地
+    /// 才返回，用户看到的症状就是"按了停止，界面还冻着"。
+    ///
+    /// 与 `agent.rs` 的 `sync_tool_observes_turn_cancellation_mid_batch` **不重复**：
+    /// 那条走真父 Agent，用一个自己轮询令牌的替身工具，证明的是**接线**（`turn_token`
+    /// 确实是父本轮的快照，不是新建的）；接线对了而 `subagent_wait` 的循环里没接这一支，
+    /// 那条照样是绿的。这条测的是这个具体工具的消费面 + 下面那条预约归还。
+    ///
+    /// 同时钉一条更容易出事的副作用：中断**必须归还预约**。`wait` 是"先占后等"
+    /// （见 `claim`），占而不还 = 这个子的报告日后完成时会被当成"已交付"而永久静默
+    /// 丢弃。父被打断、子写完的东西却再也不见，两头都不报错，比卡住更难查。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop_interrupts_a_blocking_wait_and_returns_the_claim() {
+        // 子卡在首字节 30 秒。数值间距是刻意的：子的墙钟下面显式设成"不限时"、
+        // wait 自己的上限给到 60 秒，都远大于断言的 3 秒——所以"很快返回"这件事
+        // 只可能来自取消，不可能来自超时，也不可能来自子跑完了。
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let client = Arc::new(LlmClient::from_resolved(ResolvedModel {
+            profile_name: "test".into(),
+            model_id: "test-model".into(),
+            base_url: server.uri(),
+            api_key: "sk-test".into(),
+            max_tokens: None,
+            temperature: None,
+            context_window: Some(65536),
+            supports_images: false,
+            supports_tools: true,
+            thinking: robit_ai::ThinkingMode::Auto,
+        }));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let recorder = Arc::new(Recorder { tx });
+        let mut sc = subagent_context(
+            client,
+            parent_registry(&[("read", false)]),
+            recorder as Arc<dyn Frontend>,
+            true,
+            MAX_PARALLEL_SUBAGENTS,
+        );
+        sc.timeout = None; // 显式"不限时"：本用例里没有任何东西该替子收场
+
+        let id = SubAgentGroup::new_id();
+        let frontend =
+            SubAgentFrontend::new(&sc, "tc_parent".into(), id.clone(), "卡住的子".into());
+        let child = build_child(
+            &sc,
+            sc.parent_tools.mirror_excluding(SUBAGENT_EXCLUDED_TOOLS),
+            Arc::clone(&frontend),
+        );
+        let turn_cancel = child.turn_cancel();
+        let (claimed, rx, kill) = sc
+            .group
+            .register(id.clone(), "卡住的子".into(), turn_cancel.clone());
+        let permit = sc.group.try_reserve().expect("permit");
+        let driver = tokio::spawn(run_child(
+            child,
+            turn_cancel,
+            frontend,
+            Arc::clone(&sc.group),
+            id.clone(),
+            claimed,
+            rx,
+            kill,
+            "跑不完的任务".into(),
+            permit,
+            FinalizeOnDrop::new(&sc.group, &id),
+            sc.timeout,
+        ));
+
+        let group = Arc::clone(&sc.group);
+        let ctx = tool_context(Some(sc));
+        let turn = ctx.turn_token.clone();
+
+        let wait = SubAgentWaitTool.execute(
+            json!({"subagent_id": id, "timeout_secs": 60}),
+            &ctx,
+        );
+        let canceller = async {
+            // 300ms > 轮询周期 100ms：确保 wait 已经**进到循环里**在睡，而不是开局
+            // 就揣着一个已取消的令牌——那是另一条路径，测不出"掐断阻塞中的等待"。
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            turn.cancel();
+        };
+        let started = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(wait, canceller);
+        let elapsed = started.elapsed();
+        let result = result.unwrap();
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "/stop 之后 wait 应立刻返回，实际等了 {:?}（子的响应此时还剩约 29 秒）",
+            elapsed
+        );
+        assert!(
+            result.is_error,
+            "没拿到报告就该报 error，不能把残缺当结论：{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("本回合被取消"),
+            "要说清是取消导致的，而不是含糊的\"等待结束\"：{}",
+            result.content
+        );
+        assert!(
+            result.content.contains(&id),
+            "要点名还在途的是哪个子：{}",
+            result.content
+        );
+        assert_eq!(
+            group.state(&id).map(|s| s.status),
+            Some(SubAgentStatus::Running),
+            "wait 返回时子必须**还在跑**——否则上面那条 elapsed 断言毫无意义"
+        );
+        assert!(
+            !group.is_claimed(&id),
+            "被打断的等待要归还预约，否则这份报告日后会被当成已交付而永久丢弃"
+        );
+
+        driver.abort(); // 收场：掐掉那条还要睡 30 秒的后台任务
+    }
+
     /// 父前端的记录替身：同时记录**事件**与**确认请求**，用来钉 §10-11 的冒泡契约。
     ///
     /// 单独一个类型（而不是扩展现有的 `Recorder`）是为了不动那几条已经依赖
@@ -3127,6 +3261,5 @@ mod tests {
         assert!(!killed.is_error);
         assert!(killed.content.contains("d4"));
         assert_eq!(group.state("d4").unwrap().status, SubAgentStatus::Cancelled);
-        ctx.turn_token.cancel();
     }
 }
